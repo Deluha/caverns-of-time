@@ -620,6 +620,29 @@ def test_a_dump_is_refused_for_a_row_that_is_not_a_baseline_row(ledger_conn: Any
     assert query(ledger_conn, STORED_DUMPS_SQL) == stored
 
 
+def test_a_dump_attaches_to_the_last_row_of_a_baseline_run_only(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    install(ledger_conn)
+    execute(ledger_conn, SOURCE_SQL)
+    run = Changeset("app_run", [Step("a", "SELECT 1"), Step("b", "SELECT 2"), Step("c", "SELECT 3")])
+    baseline(ledger_conn, run)
+    first, middle, last = (entry.version for entry in reversed(history(ledger_conn, changeset=run.name)))
+    path = write_dump(tmp_path)
+
+    for early in (first, middle):
+        hint = f"version {early} is not the last row of its baseline run: attach the dump to version {last}"
+        with pytest.raises(TimewalkRefused) as refused:
+            record_dump(ledger_conn, early, path)
+        assert refused.value.reasons == (hint,)
+    assert query(ledger_conn, STORED_DUMPS_SQL) == []
+
+    record_dump(ledger_conn, last, path)
+
+    assert [row[0] for row in query(ledger_conn, STORED_DUMPS_SQL)] == [last]
+    assert timewalk(ledger_conn, scratch_conn, last).dump_version == last
+
+
 def test_a_dump_is_refused_for_an_unknown_version(ledger_conn: Any, tmp_path: Path) -> None:
     install(ledger_conn)
     with pytest.raises(VersionNotFound):

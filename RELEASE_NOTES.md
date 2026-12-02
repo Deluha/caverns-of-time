@@ -17,8 +17,9 @@ database is brought to any ledger version. **Upgrade:** run `install()` once, as
 - `baseline(..., dump=None)` takes a `pathlib.Path` to a plain-format, schema-only `pg_dump` file and stores it
   verbatim in `caverns.schema_dump` (own step `schema_dump`, append-only), at the baseline's last row. Refused
   (`BaselineRefused`) before anything is written: an unreadable, custom-format or non-UTF-8 file, data (`COPY`,
-  `INSERT`), `CREATE SUBSCRIPTION`, a user mapping, a `caverns` schema or a psql command other than the `\restrict`
-  and `\unrestrict` lines of `pg_dump` 18. Recommended: `pg_dump --schema-only --no-owner --no-privileges
+  `INSERT`), `CREATE SUBSCRIPTION`, a user mapping, a `caverns` schema, a role switch (`SET ROLE`,
+  `SET SESSION AUTHORIZATION`, `RESET` of either; `pg_dump --use-set-session-authorization` is not supported) or a
+  psql command other than the `\restrict` and `\unrestrict` lines of `pg_dump` 18. Recommended: `pg_dump --schema-only --no-owner --no-privileges
   --no-subscriptions --exclude-schema=caverns --format=plain`. A dump is kept for good and is not redacted: it must
   not carry secrets.
 - `timewalking.timewalk(source, scratch, version, *, changesets=())` rebuilds the schema as it was at a ledger version in
@@ -30,7 +31,8 @@ database is brought to any ledger version. **Upgrade:** run `install()` once, as
   source or not empty. A step whose SQL the database rejects raises `TimewalkFailed` and leaves the scratch database as
   it is; any other error (a lost connection) propagates. `LedgerNotInstalled` until every own step is applied, for
   `baseline(dump=)` too.
-  `timewalking.record_dump(connection, version, path)` attaches a dump, once, to a `baseline` row taken without one.
+  `timewalking.record_dump(connection, version, path)` attaches a dump, once, to the last row of a `baseline` run taken
+  without one (an earlier row of the run is refused, naming the last).
   New exceptions `VersionNotFound`, `TimewalkRefused` and `TimewalkFailed`.
 - A timewalk compares the rebuilt schema, as `drift` compares, with the fingerprint recorded at exactly the version
   (`Timewalk.fingerprint_version`, `Timewalk.schemas`, `Timewalk.differences`; none recorded there compares nothing). `chromie timewalk

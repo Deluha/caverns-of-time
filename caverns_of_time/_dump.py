@@ -75,8 +75,9 @@ def problems(dump: str) -> list[str]:
     """Why a restore may not run *dump*, one fixed reason per offending statement, numbered; empty when it may.
 
     Refused: a statement the lexer cannot read (an unterminated quote or comment, a psql meta-command other than
-    the restrict lines), data (`COPY`, `INSERT`), `CREATE SUBSCRIPTION`, a user mapping and a `caverns` schema. A
-    reason never quotes the dump beyond the statement's leading keywords.
+    the restrict lines), data (`COPY`, `INSERT`), `CREATE SUBSCRIPTION`, a user mapping, a `caverns` schema and a
+    switch of role (`SET ROLE`, `SET SESSION AUTHORIZATION`, with or without `SESSION` / `LOCAL`, and their `RESET`:
+    the restore would run as another role). A reason never quotes the dump beyond the statement's leading keywords.
     """
     found = []
     for number, statement in enumerate(split(restorable(dump)), start=1):
@@ -94,6 +95,8 @@ def _reason(statement: Statement) -> str | None:
     """Why this statement may not be restored, else None."""
     if statement.broken:
         return statement.broken
+    if role := _role_switch([token.keyword for token in statement.tokens[:4]]):
+        return f"{role} (the restore would run as another role)"
     words = [token.keyword for token in statement.tokens[:3]]
     if words[:1] in (["COPY"], ["INSERT"]):
         return f"{words[0]} (data)"
@@ -104,6 +107,24 @@ def _reason(statement: Statement) -> str | None:
     if words[:2] == ["CREATE", "SCHEMA"] and _schema_name(statement) == _OWN_SCHEMA:
         return f"CREATE SCHEMA {_OWN_SCHEMA}"
     return None
+
+
+def _role_switch(words: list[str]) -> str | None:
+    """The statement that switches the session's role, named by its verb and target, else None.
+
+    *words* are the statement's first four keywords: `SET [SESSION | LOCAL] ROLE`,
+    `SET [SESSION | LOCAL] SESSION AUTHORIZATION` or `RESET ROLE` / `RESET SESSION AUTHORIZATION`.
+    """
+    verb, rest = words[:1], words[1:]
+    if verb == ["SET"] and rest[:1] in (["SESSION"], ["LOCAL"]) and rest[1:2] != ["AUTHORIZATION"]:
+        rest = rest[1:]  # the modifier; `SET SESSION AUTHORIZATION` has none
+    if rest[:1] == ["ROLE"]:
+        target = "ROLE"
+    elif rest[:2] == ["SESSION", "AUTHORIZATION"]:
+        target = "SESSION AUTHORIZATION"
+    else:
+        return None
+    return f"{verb[0]} {target}" if verb in (["SET"], ["RESET"]) else None
 
 
 def _schema_name(statement: Statement) -> str | None:

@@ -286,8 +286,11 @@ baseline. Recommended: `pg_dump --schema-only --no-owner --no-privileges --no-su
 `\restrict` and `\unrestrict` lines `pg_dump` 18 writes (a whole line, `\restrict KEY`) are the only psql commands
 accepted, and they are not part of what a restore runs. `BaselineRefused`, naming the file's name and never its text,
 when the file cannot be read, is a custom-format dump (`PGDMP`) or is not UTF-8, or when a statement is data (`COPY`,
-`INSERT`), `CREATE SUBSCRIPTION`, `CREATE USER MAPPING` or `ALTER USER MAPPING`, `CREATE SCHEMA caverns`, any other psql
-`\` command, or an unterminated quote or comment; each is listed with its statement's number (`statement 12: COPY (data)`).
+`INSERT`), `CREATE SUBSCRIPTION`, `CREATE USER MAPPING` or `ALTER USER MAPPING`, `CREATE SCHEMA caverns`, a switch of
+role (`SET [SESSION | LOCAL] ROLE`, `SET [SESSION | LOCAL] SESSION AUTHORIZATION`, `RESET ROLE`,
+`RESET SESSION AUTHORIZATION`: the restore would run as another role, so `pg_dump --use-set-session-authorization` is
+not supported), any other psql `\` command, or an unterminated quote or comment; each is listed with its statement's
+number (`statement 12: COPY (data)`).
 Until `install()` has applied every own step, `schema_dump` included, `baseline` raises `LedgerNotInstalled` (with or
 without a dump), as for any own step; nothing is written. Without `dump` the baseline behaves as before.
 
@@ -581,8 +584,12 @@ database (a `COPY ... PROGRAM`, a call to another database) runs there too. `chr
 dumps existed, or without one): `dump` is a `pathlib.Path` (a `ChangesetError` for anything else) to a plain-format,
 schema-only `pg_dump` file, read and scanned as `baseline(dump=)` does it (`BaselineRefused` for a file that cannot be
 used) and stored, once and verbatim, in `caverns.schema_dump` in one transaction under the advisory lock, through the
-same writer. `VersionNotFound` for a version no row has; `TimewalkRefused` for a row that is not a `baseline` row, a
-version that has a dump already (it is never replaced); `LedgerNotInstalled` unless every own step is applied; `CavernsError` on a standby or a read-only session. Nothing is written when it refuses.
+same writer. `VersionNotFound` for a version no row has; `TimewalkRefused`, checked in this order, for a row that is
+not a `baseline` row, a `baseline` row that is not the last of its run (no fingerprint is recorded at it; the reason
+names the last row, `version V is not the last row of its baseline run: attach the dump to version L`: the dump of a
+baseline sits at its last row, as `baseline(dump=)` stores it) and a version that has a dump already (it is never
+replaced); `LedgerNotInstalled` unless every own step is applied; `CavernsError` on a standby or a read-only session.
+Nothing is written when it refuses.
 
 **Showing a step's SQL.** `show(connection, version, *, changesets=()) -> ArchivedStep` returns the ledger row at
 `version` and the SQL of its step, for any outcome (`applied`, `failed`, `accepted`, `baseline`, Caverns' own).

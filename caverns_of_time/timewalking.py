@@ -84,7 +84,12 @@ _SELECT_ENTRY_SQL = (
     "SELECT version, changeset, label, checksum, outcome, fingerprint, error, duration_ms,"
     " recorded_at, recorded_by, caverns_version FROM caverns.ledger WHERE version = %s"
 )
-_LEDGER_OUTCOME_SQL = "SELECT outcome FROM caverns.ledger WHERE version = %s"
+_LEDGER_OUTCOME_SQL = "SELECT outcome, changeset FROM caverns.ledger WHERE version = %s"
+# The last row of a baseline run, where its fingerprint (and so its dump) is recorded: the next one with a fingerprint
+_BASELINE_RUN_LAST_SQL = (
+    "SELECT f.version FROM caverns.fingerprint f JOIN caverns.ledger l ON l.version = f.version"
+    " WHERE f.version > %s AND l.changeset = %s AND l.outcome = %s ORDER BY f.version LIMIT 1"
+)
 _LATEST_DUMP_SQL = "SELECT version, dump FROM caverns.schema_dump WHERE version <= %s ORDER BY version DESC LIMIT 1"
 _DUMP_STORED_SQL = "SELECT EXISTS (SELECT 1 FROM caverns.schema_dump WHERE version = %s)"
 _SELECT_ARCHIVE_SQL = "SELECT checksum, sql FROM caverns.step_archive WHERE checksum = ANY(%s::text[])"
@@ -472,9 +477,10 @@ def record_dump(connection: Connection, version: int, dump: Path) -> None:
     For a baseline taken without a dump; stored once, verbatim, in `caverns.schema_dump` (as `baseline(dump=)` does)
     after the same scan. `ChangesetError` for a *version* that is not a positive integer or a *dump* that is not a
     `Path`; `BaselineRefused` for a dump that is unusable (see `nozdormu.baseline`); `LedgerNotInstalled` unless
-    every own step is applied; `VersionNotFound` for a version no row has; `TimewalkRefused` for a row that is not
-    a `baseline` row and a version that has a dump already (a dump is never replaced). Nothing is written when it
-    refuses; `CavernsError` on a standby or a read-only session.
+    every own step is applied; `VersionNotFound` for a version no row has; `TimewalkRefused`, in this order, for a
+    row that is not a `baseline` row, a `baseline` row that is not the last of its run (no fingerprint is recorded
+    at it; the reason names the last row to attach the dump to) and a version that has a dump already (a dump is
+    never replaced). Nothing is written when it refuses; `CavernsError` on a standby or a read-only session.
     """
     _validate_version(version)
     check_connection(connection)
@@ -491,6 +497,11 @@ def record_dump(connection: Connection, version: int, dump: Path) -> None:
             raise TimewalkRefused(
                 [f"version {version} is not a baseline row ({row[0]}): a dump attaches to a baseline row only"]
             )
+        if fingerprint_at(cursor, version) is None:
+            cursor.execute(_BASELINE_RUN_LAST_SQL, (version, row[1], OUTCOME_BASELINE))
+            last = cursor.fetchone()
+            hint = "" if last is None else f": attach the dump to version {last[0]}"
+            raise TimewalkRefused([f"version {version} is not the last row of its baseline run{hint}"])
         if exists(cursor, _DUMP_STORED_SQL, (version,)):
             raise TimewalkRefused([f"version {version} has a dump already: a dump is never replaced"])
         _dump.record(cursor, version, text)

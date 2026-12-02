@@ -11,6 +11,7 @@ from caverns_of_time import _dump
 from caverns_of_time._sql import META_COMMAND, UNTERMINATED
 
 TOKEN = "fixture"  # pg_dump writes a random token here
+ROLE_NOTE = " (the restore would run as another role)"
 # What `pg_dump --schema-only --no-owner --no-privileges --format=plain` writes (PostgreSQL 18), in short.
 REALISTIC = f"""--
 -- PostgreSQL database dump
@@ -87,6 +88,17 @@ def test_only_a_whole_restrict_line_is_stripped(line: str) -> None:
         ('CREATE SCHEMA "caverns";', "CREATE SCHEMA caverns"),
         ("CREATE SCHEMA AUTHORIZATION caverns;", "CREATE SCHEMA caverns"),
         ("CREATE SCHEMA caverns AUTHORIZATION owner;", "CREATE SCHEMA caverns"),
+        ("SET ROLE app;", f"SET ROLE{ROLE_NOTE}"),
+        ("set role none", f"SET ROLE{ROLE_NOTE}"),
+        ("SET SESSION ROLE app;", f"SET ROLE{ROLE_NOTE}"),
+        ("SET LOCAL ROLE app;", f"SET ROLE{ROLE_NOTE}"),
+        ("SET SESSION AUTHORIZATION app;", f"SET SESSION AUTHORIZATION{ROLE_NOTE}"),
+        ("set session authorization default;", f"SET SESSION AUTHORIZATION{ROLE_NOTE}"),
+        ("SET LOCAL SESSION AUTHORIZATION app;", f"SET SESSION AUTHORIZATION{ROLE_NOTE}"),
+        ("SET SESSION SESSION AUTHORIZATION app;", f"SET SESSION AUTHORIZATION{ROLE_NOTE}"),
+        ("RESET ROLE;", f"RESET ROLE{ROLE_NOTE}"),
+        ("reset role", f"RESET ROLE{ROLE_NOTE}"),
+        ("RESET SESSION AUTHORIZATION;", f"RESET SESSION AUTHORIZATION{ROLE_NOTE}"),
         ("SELECT 'unterminated;", UNTERMINATED),
         ("SELECT 1 /* never closed;", UNTERMINATED),
         ("\\connect other", META_COMMAND),
@@ -105,6 +117,15 @@ def test_each_refusal(dump: str, reason: str) -> None:
         "CREATE SCHEMA app AUTHORIZATION caverns;",
         "CREATE TABLE caverns.t (id int);",
         "CREATE USER app;",
+        "SET search_path = app, public;",
+        "SET statement_timeout = 0;",
+        "SET SESSION statement_timeout = 0;",
+        "SET LOCAL lock_timeout = 0;",
+        "RESET search_path;",
+        "RESET ALL;",
+        "SELECT 'SET ROLE app';",
+        "CREATE ROLE app;",
+        "COMMENT ON ROLE app IS 'SET ROLE x';",
         "SELECT 'COPY';",
         "COMMENT ON TABLE t IS 'INSERT INTO x';",
         "CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ INSERT INTO t VALUES (1) $$;",

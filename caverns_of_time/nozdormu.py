@@ -1327,7 +1327,8 @@ def baseline(
     a bare string included), stored verbatim in `caverns.schema_dump` at the last row's version, in the same
     transaction, for Timewalking to restore. Read and scanned before anything is written; `BaselineRefused` when
     it is unreadable, custom-format or not UTF-8, holds data (`COPY`, `INSERT`), a subscription, a user mapping, a
-    `caverns` schema or a psql command other than `\\restrict` / `\\unrestrict`. `LedgerNotInstalled` before
+    `caverns` schema, a role switch (`SET ROLE`, `SET SESSION AUTHORIZATION`, `RESET` of either) or a psql command
+    other than `\\restrict` / `\\unrestrict`. `LedgerNotInstalled` before
     `install()` has applied every own step, `schema_dump` included. The dump is kept for good: it must not carry
     secrets.
     """

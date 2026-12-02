@@ -2843,6 +2843,7 @@ def test_baseline_refuses_a_dump_that_is_not_a_path(ledger_conn: Any, tmp_path: 
         ("CREATE SUBSCRIPTION s CONNECTION 'host=x' PUBLICATION p;", "statement 1: CREATE SUBSCRIPTION"),
         ("CREATE USER MAPPING FOR u SERVER s;", "statement 1: CREATE USER MAPPING"),
         ("CREATE SCHEMA caverns;", "statement 1: CREATE SCHEMA caverns"),
+        ("SET statement_timeout = 0;\nSET ROLE other;", r"statement 2: SET ROLE \(the restore would run as another"),
         ("\\connect other\n", "statement 1: psql meta-command"),
         ("SELECT 'never closed;", "statement 1: unterminated quote or comment"),
         (b"PGDMP\x01\x0e", "custom-format dump; supply a plain-format dump"),
