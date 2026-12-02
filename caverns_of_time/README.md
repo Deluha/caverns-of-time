@@ -25,7 +25,7 @@ Timewalking, the rebuild of the schema at a past ledger version in a scratch dat
 | `infinite.py` | Infinite: `fingerprint` and the `Fingerprint` it returns, `drift` and the `Drift` and `Difference` it returns |
 | `murozond.py` | Murozond: `classify` and the `Classification`, `Finding` and `Risk` it returns; pure, no database and no Nozdormu import |
 | `epochs.py` | Epochs: the registry of tracked tables (`register`, `unregister`, `tracked`, `TrackedTable`) in `caverns.epoch_table`, `snapshot`, `catalog`, `as_of`, `diff`, `delete` and the `Epoch`, `EpochTable`, `Column`, `TableAt` and `EpochDiff` (with `TableDiff`, `ColumnChange`, `RowChange`) they return |
-| `timewalking.py` | Timewalking: `timewalk` (the schema at a ledger version rebuilt in a scratch database) and the `Timewalk`, `Replayed` and `Skipped` it returns, and `record_dump` (a dump attached to a baseline row) |
+| `timewalking.py` | Timewalking: `timewalk` (the schema at a ledger version rebuilt in a scratch database) and the `Timewalk`, `Replayed` and `Skipped` it returns, `show` (the archived SQL of a ledger row, an `ArchivedStep`) and `record_dump` (a dump attached to a baseline row) |
 
 ## How it works
 
@@ -262,7 +262,9 @@ row for every outcome (`applied`, `accepted`, `failed`, `baseline`), with `ON CO
 archived stays as it was, so the table holds each distinct step once. The step's check SQL is not archived. Steps
 recorded before the table existed are not backfilled, and the own steps before `archive` are not archived (the table
 did not exist when they ran). It is append-only like the ledger (triggers reject UPDATE, DELETE and TRUNCATE through
-`caverns.append_only()`). No function or command reads it in this release: query the table. **Upgrade:** run
+`caverns.append_only()`) and revoked from `PUBLIC`. **The SQL is kept for good and stored as it is, with no
+redaction: a step's SQL must not carry secrets**; `show` and `chromie show` print it as stored. `timewalk` and `show`
+read it (below); nothing else does: query the table. **Upgrade:** run
 `install()` once after upgrading, as the schema's owner; it applies `archive`. Until then `preflight`, `apply` and
 `baseline` raise `LedgerNotInstalled`, and a runner role needs the grant above on `caverns.step_archive`.
 
@@ -580,6 +582,20 @@ same writer. `VersionNotFound` for a version no row has; `TimewalkRefused` for a
 version that has a dump already (it is never replaced) and an install without the step archive or the schema dump table;
 `LedgerNotInstalled`; `CavernsError` on a standby or a read-only session. Nothing is written when it refuses.
 
+**Showing a step's SQL.** `show(connection, version, *, changesets=()) -> ArchivedStep` returns the ledger row at
+`version` and the SQL of its step, for any outcome (`applied`, `failed`, `accepted`, `baseline`, Caverns' own).
+`ArchivedStep(entry, sql, source)` is frozen: `entry` the `LedgerEntry`, `sql` the SQL exactly as stored (the step
+archive's text; the marker line of a non-transactional step included), `source` `"archive"`
+(`timewalking.SOURCE_ARCHIVE`) or `"changeset"` (`SOURCE_CHANGESET`). The SQL comes from the archive by the row's
+checksum, else from the step with that checksum of a supplied changeset (`changesets`, a collection of `Changeset`
+values) or of Caverns' own changeset, which is always supplied: the own steps before `archive` predate the archive, so
+only the changeset shows them. A row with neither (recorded before the archive existed) has `sql` and `source` `None`:
+the row is still returned. It reads the row and the archive in one read-only transaction and writes nothing. It refuses
+as `timewalk` does: `ChangesetError` for a `version` that is not a positive integer or `changesets` that is not a
+collection of `Changeset` values, `CavernsError` for a connection with autocommit on, `LedgerNotInstalled`,
+`TimewalkRefused` on an install without the step archive or the schema dump table, `VersionNotFound` for a version no
+row has. `chromie show` is the command.
+
 **Chromie, the command line.** `chromie` is installed with the `cli` extra
 (`pip install 'caverns-of-time[cli]'`), which brings its driver, psycopg 3; the library itself imports
 none. The connection string is required, from `--dsn`, else the `CAVERNS_DSN` environment variable: with neither
@@ -588,7 +604,7 @@ client does, so name the host and database in the string. Every command takes
 `--format text|json` (default `text`). Results go to stdout, warnings and errors to stderr. Exit codes:
 0 success, 1 a finding the command exists to report, 2 a usage or environment error (bad arguments, no
 connection string, a refused connection, a Caverns error); any other error, a driver or OS one included, is
-also exit 2, never a finding. Every command only reads (`timewalk` writes the scratch database alone) except `delete-epoch`, which deletes epochs' rows and asks
+also exit 2, never a finding. Every command only reads (`timewalk` writes the scratch database alone, `show` nothing) except `delete-epoch`, which deletes epochs' rows and asks
 first.
 
 `chromie log [--changeset NAME] [--limit N]` shows the ledger, newest first, as a table (`--limit` defaults to
@@ -744,6 +760,20 @@ the schema was rebuilt and nothing differs, or nothing was compared; 1 on any di
 is `failed` or `accepted` (a skipped Caverns row does not count: it never changes a consumer's schema) and on a failed
 replay (`TimewalkFailed`: an error line with its message, the scratch database left as it is); 2 on a usage or
 environment error, an unknown version or a refusal (`TimewalkRefused`: the error line lists every reason).
+
+`chromie show VERSION` prints the SQL archived for the ledger row at `VERSION` (a positive integer, else a usage
+error), from the step archive or, for Caverns' own early steps, from the own changeset (`timewalking.show`; there is no
+`--changeset`). Text output is the SQL **as stored, undecorated**: no icon, no heading, nothing else on stdout, with
+one newline added when the SQL does not end in one (SQL that ends in a newline is printed unchanged), so a redirect
+(`chromie show 7 > step.sql`) writes the step's SQL. **It is printed with no redaction**, as it is archived: step SQL
+must not carry secrets. `--format json` prints `{"version", "changeset", "label", "checksum", "outcome", "source",
+"sql"}` (`source` `"archive"` or `"changeset"`). Exit 0 when the SQL is shown; 2 on a usage or environment error, an
+unknown version, a refusal and a row with no SQL archived (recorded before the step archive existed; nothing on stdout,
+also with `--format json`):
+
+```text
+❌ Version 3 (changeset app, step users) has no archived SQL — the row predates the step archive.
+```
 
 ## Interfaces & contracts
 
@@ -903,11 +933,12 @@ environment error, an unknown version or a refusal (`TimewalkRefused`: the error
   that proceeded past drift) are append-only own tables, created by the own steps `acknowledgement` and `drift`;
   their columns are documented above, and no function reads them in this release: query them.
 - `timewalking.timewalk(source, scratch, version, *, changesets=()) -> Timewalk` and
+  `timewalking.show(connection, version, *, changesets=()) -> ArchivedStep` and
   `timewalking.record_dump(connection, version, dump) -> None`: see Timewalking. `Timewalk(version, dump_version,
   replayed, skipped, fingerprint_version, differences)`, `Replayed(entry, source)` and `Skipped(entry, reason)` are
-  frozen dataclasses.
+  frozen dataclasses, as is `ArchivedStep(entry, sql, source)`.
 - The public names are `Connection`, `LedgerEntry`, `Status`, `StepStatus`, `Step`, `Changeset`, `Fingerprint`,
-  `Difference`, `Drift`, `Classification`, `Finding`, `Risk`, `TrackedTable`, `Epoch`, `EpochTable`, `Column`, `TableAt`, `EpochDiff`, `TableDiff`, `ColumnChange`, `RowChange`, `Timewalk`, `Replayed`, `Skipped` and the functions above; the exceptions, all in `caverns_of_time.errors`, are
+  `Difference`, `Drift`, `Classification`, `Finding`, `Risk`, `TrackedTable`, `Epoch`, `EpochTable`, `Column`, `TableAt`, `EpochDiff`, `TableDiff`, `ColumnChange`, `RowChange`, `Timewalk`, `Replayed`, `Skipped`, `ArchivedStep` and the functions above; the exceptions, all in `caverns_of_time.errors`, are
   `CavernsError` (the base), `ChangesetError`, `LedgerNotInstalled`, `PreflightRefused`, `GuardRefused`, `DriftRefused`, `StepFailed`,
   `BaselineRefused`, `NoFingerprint`, `EpochRefused`, `EpochNotFound`, `VersionNotFound`, `TimewalkRefused` and `TimewalkFailed`.
 - The own changeset is never edited once released: a change to the ledger, the fingerprint table or the epoch

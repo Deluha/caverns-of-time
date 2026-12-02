@@ -22,8 +22,8 @@ from caverns_of_time.errors import (
     VersionNotFound,
 )
 from caverns_of_time.infinite import Difference
-from caverns_of_time.nozdormu import Changeset, Step, apply, baseline, history, install
-from caverns_of_time.timewalking import Replayed, Skipped, Timewalk, record_dump, timewalk
+from caverns_of_time.nozdormu import Changeset, Step, apply, baseline, history, install, own_changeset
+from caverns_of_time.timewalking import ArchivedStep, Replayed, Skipped, Timewalk, record_dump, show, timewalk
 
 TOKEN = "fixture"  # pg_dump writes a random token here
 # What `pg_dump --schema-only --no-owner --no-privileges --format=plain` writes (PostgreSQL 18), in short: it sets
@@ -81,6 +81,7 @@ VALID_INDEX_SQL = "SELECT indisvalid FROM pg_index WHERE indexrelid = %s::regcla
 SCHEMA_EXISTS_SQL = "SELECT to_regnamespace('nozdormu_test') IS NOT NULL"
 STORED_DUMPS_SQL = "SELECT version, dump, checksum FROM caverns.schema_dump ORDER BY version"
 LEDGER_COUNT_SQL = "SELECT count(*) FROM caverns.ledger"
+ARCHIVE_COUNT_SQL = "SELECT count(*) FROM caverns.step_archive"
 
 
 def _query(conn: Any, sql: str, params: tuple[Any, ...] | None = None) -> list[tuple[Any, ...]]:
@@ -669,3 +670,118 @@ def test_a_read_only_scratch_session_is_refused_before_anything_runs(
     finally:
         _execute(scratch_conn, "SET default_transaction_read_only = off")
     assert _query(scratch_conn, COLUMNS_SQL, ("users",)) == []
+
+
+# --- show ----------------------------------------------------------------------------------
+
+
+def _counts(conn: Any) -> tuple[Any, Any]:
+    return _query(conn, LEDGER_COUNT_SQL)[0][0], _query(conn, ARCHIVE_COUNT_SQL)[0][0]
+
+
+def test_show_returns_an_applied_row_and_its_sql_from_the_archive(ledger_conn: Any, tmp_path: Path) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    before = _counts(ledger_conn)
+
+    shown = show(ledger_conn, versions[1])
+
+    assert isinstance(shown, ArchivedStep)
+    assert (shown.entry.label, shown.entry.changeset, shown.entry.outcome) == ("orders", "app_later", "applied")
+    assert shown.entry == next(e for e in history(ledger_conn) if e.version == versions[1])
+    assert (shown.sql, shown.source) == (LATER.steps[1].sql, "archive")
+    assert _counts(ledger_conn) == before  # nothing is written
+
+
+def test_show_returns_the_sql_of_a_non_transactional_step_with_its_marker(ledger_conn: Any, tmp_path: Path) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    assert show(ledger_conn, versions[2]).sql == LATER.steps[2].sql
+
+
+def test_show_returns_an_early_own_step_from_caverns_own_changeset(ledger_conn: Any, tmp_path: Path) -> None:
+    _timeline(ledger_conn, tmp_path)
+    first = own_changeset().steps[0]
+
+    shown = show(ledger_conn, 1)
+
+    assert (shown.entry.changeset, shown.entry.label) == ("caverns", "ledger")
+    assert (shown.sql, shown.source) == (first.sql, "changeset")
+
+
+def test_show_returns_a_pre_archive_row_without_sql_unless_its_changeset_is_supplied(
+    ledger_conn: Any, tmp_path: Path
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    old = Step("manual", "CREATE TABLE nozdormu_test.manual (id integer)")
+    version = _record(ledger_conn, old)
+    before = _counts(ledger_conn)
+
+    bare = show(ledger_conn, version)
+    supplied = show(ledger_conn, version, changesets=(Changeset("app_later", [old]),))
+    other = show(ledger_conn, version, changesets=[Changeset("app_later", [Step("manual", "SELECT 2")])])
+
+    assert (bare.sql, bare.source, bare.entry.version) == (None, None, version)
+    assert (supplied.sql, supplied.source) == (old.sql, "changeset")
+    assert (other.sql, other.source) == (None, None)  # another checksum does not match
+    assert _counts(ledger_conn) == before
+
+
+def test_show_prefers_the_archive_over_a_supplied_changeset(ledger_conn: Any, tmp_path: Path) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    assert show(ledger_conn, versions[0], changesets=[LATER]).source == "archive"
+
+
+def test_show_returns_failed_accepted_and_baseline_rows_from_the_archive(ledger_conn: Any, tmp_path: Path) -> None:
+    base, _ = _timeline(ledger_conn, tmp_path)
+    boom = Step("boom", "CREATE TABLE nozdormu_test.boom (id integer); CREATE TABLE nozdormu_test.boom (id integer)")
+    with pytest.raises(StepFailed):
+        apply(ledger_conn, Changeset("app_failed", [boom]))
+    legacy = Step("legacy", "SELECT 1", check="SELECT true")
+    apply(ledger_conn, Changeset("app_legacy", [legacy]), accept=["legacy"])
+    entries = {e.label: e for e in history(ledger_conn)}
+
+    for step, outcome in ((boom, "failed"), (legacy, "accepted"), (BASE.steps[0], "baseline")):
+        shown = show(ledger_conn, entries[step.label].version)
+        assert (shown.entry.outcome, shown.sql, shown.source) == (outcome, step.sql, "archive"), step.label
+    assert entries["users"].version == base
+
+
+def test_show_of_an_unknown_version_is_not_found(ledger_conn: Any, tmp_path: Path) -> None:
+    _timeline(ledger_conn, tmp_path)
+    with pytest.raises(VersionNotFound) as missing:
+        show(ledger_conn, 1_000_000)
+    assert missing.value.version == 1_000_000
+
+
+def test_show_before_install_is_refused(ledger_conn: Any) -> None:
+    with pytest.raises(LedgerNotInstalled, match="call install"):
+        show(ledger_conn, 1)
+
+
+@pytest.mark.parametrize("table", ["step_archive", "schema_dump"])
+def test_show_on_an_install_of_an_earlier_release_is_refused(ledger_conn: Any, tmp_path: Path, table: str) -> None:
+    _timeline(ledger_conn, tmp_path)
+    _execute(ledger_conn, f"DROP TABLE caverns.{table} CASCADE")  # a table of the test's own naming, never a consumer's
+
+    with pytest.raises(TimewalkRefused, match=rf"caverns\.{table} does not exist .*call install\(\) first"):
+        show(ledger_conn, 1)
+
+
+@pytest.mark.parametrize("version", [0, -1, True, False, "1", 1.0, None])
+def test_show_refuses_a_version_that_is_not_a_positive_integer(ledger_conn: Any, version: Any) -> None:
+    with pytest.raises(ChangesetError, match="version must be a positive integer"):
+        show(ledger_conn, version)
+
+
+@pytest.mark.parametrize(
+    "changesets",
+    [None, "app", Changeset("app", [Step("a", "SELECT 1")]), [object()], ["app"], 5],
+)
+def test_show_refuses_changesets_that_are_not_a_collection_of_changesets(ledger_conn: Any, changesets: Any) -> None:
+    with pytest.raises(ChangesetError, match="changesets"):
+        show(ledger_conn, 1, changesets=changesets)
+
+
+def test_show_refuses_a_connection_with_autocommit_on(ledger_conn: Any) -> None:
+    ledger_conn.autocommit = True
+    with pytest.raises(CavernsError, match="autocommit"):
+        show(ledger_conn, 1)

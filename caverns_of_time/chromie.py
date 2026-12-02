@@ -1,8 +1,9 @@
 """Chromie, the command line: argument parsing, connection configuration and command dispatch.
 
 Input: the command line and the `CAVERNS_DSN` environment variable (`timewalk` also reads `CAVERNS_SCRATCH_DSN`).
-Output: console lines and an exit code (0 success, 1 a finding, 2 a usage or environment error). This module holds
-command flow only; the work lives in the component modules. Contract: `caverns_of_time/README.md`.
+Output: console lines (`show`: the SQL alone) and an exit code (0 success, 1 a finding, 2 a usage or environment
+error). This module holds command flow only; the work lives in the component modules. Contract:
+`caverns_of_time/README.md`.
 """
 
 from __future__ import annotations
@@ -151,6 +152,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="a changeset directory that supplies the steps the archive lacks (repeatable)",
     )
     walk.set_defaults(handler=_timewalk)
+    show = commands.add_parser("show", parents=[_common], help="show the archived SQL of a ledger row")
+    show.add_argument("version", metavar="VERSION", type=_positive_int, help="the ledger version to show")
+    show.set_defaults(handler=_show)
     return parser
 
 
@@ -530,6 +534,32 @@ def _timewalk(args: argparse.Namespace, connection: Connection) -> int:
             f" {_plural(len(result.differences), 'difference')}."
         )
     return code
+
+
+def _show(args: argparse.Namespace, connection: Connection) -> int:
+    """`chromie show`: the SQL of a ledger row's step, as stored; 2 when none is archived or supplied."""
+    shown = timewalking.show(connection, args.version)
+    entry = shown.entry
+    if shown.sql is None:
+        raise UsageError(
+            f"Version {entry.version} (changeset {entry.changeset}, step {entry.label}) has no archived SQL"
+            " — the row predates the step archive."
+        )
+    if args.format == "json":
+        console.emit_json(
+            {
+                "version": entry.version,
+                "changeset": entry.changeset,
+                "label": entry.label,
+                "checksum": entry.checksum,
+                "outcome": entry.outcome,
+                "source": shown.source,
+                "sql": shown.sql,
+            }
+        )
+    else:
+        console.text(shown.sql)
+    return EXIT_OK
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -504,6 +504,12 @@ _OWN_CHANGESET = Changeset(
     ],
 )
 
+
+def own_changeset() -> Changeset:
+    """Caverns' own changeset, for the package's other modules (`timewalking.show`); not part of the public surface."""
+    return _OWN_CHANGESET
+
+
 # NOTE: hard rule 3 forbids composing a statement, so `caverns.ledger` and the column lists are spelled
 # literally in each `*_SQL` constant here; tests pin every schema spelling to `OWN_CHANGESET_NAME` and
 # every column list to the fields of `LedgerEntry`.

@@ -1,4 +1,4 @@
-"""Chromie: dsn resolution, the parser, the `log`, `status`, `drift`, `as-of`, `diff`, `timewalk` commands, console."""
+"""Chromie: dsn resolution, the parser, the `log`, `status`, `drift`, `as-of`, `diff`, `timewalk`, `show`, console."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from psycopg.conninfo import make_conninfo
 
 from caverns_of_time import chromie, console, epochs, nozdormu
 from caverns_of_time.nozdormu import Changeset, Step
-from tests.test_timewalking import _record, _timeline
+from tests.test_timewalking import LATER, _record, _timeline
 
 # --- resolve_dsn -------------------------------------------------------------------------
 
@@ -81,6 +81,17 @@ def test_warning_and_error_go_to_stderr(capsys: pytest.CaptureFixture[str]) -> N
     captured = capsys.readouterr()
     assert captured.err == "⚠️ careful\n❌ broken\n"
     assert captured.out == ""
+
+
+@pytest.mark.parametrize(
+    ("value", "written"), [("SELECT 1;", "SELECT 1;\n"), ("SELECT 1;\n", "SELECT 1;\n"), ("a\n\n", "a\n\n"), ("", "\n")]
+)
+def test_text_writes_the_value_as_it_is_ending_in_one_newline(
+    capsys: pytest.CaptureFixture[str], value: str, written: str
+) -> None:
+    console.text(value)
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == (written, "")
 
 
 def test_emit_json_round_trips(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1281,6 +1292,7 @@ def test_delete_epoch_needs_an_epoch_name(capsys: pytest.CaptureFixture[str]) ->
 
 BOOM = "SELECT 1 / 0"
 LATER_LABELS = ("email", "orders", "orders_idx")  # the steps `_timeline` applies, in order
+LATER_SQL = tuple(step.sql for step in LATER.steps)
 
 
 def _timewalk(
@@ -1575,4 +1587,111 @@ def test_timewalk_never_echoes_a_connection_string(
 def test_timewalk_refuses_a_version_that_is_not_a_positive_integer(version: str) -> None:
     with pytest.raises(SystemExit) as raised:
         chromie.main(["timewalk", version])
+    assert raised.value.code == chromie.EXIT_USAGE
+
+
+# --- show ----------------------------------------------------------------------------------
+
+
+def _show(capsys: pytest.CaptureFixture[str], version: int, db_dsn: str, *argv: str) -> tuple[int, str, str]:
+    return _run(capsys, "show", str(version), "--dsn", db_dsn, *argv)
+
+
+def test_show_prints_the_sql_verbatim_and_nothing_else(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    code, out, err = _show(capsys, versions[2], db_dsn)  # a step that carries the no-transaction marker line
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out == f"{LATER_SQL[2]}\n"
+    code, out, err = _show(capsys, versions[1], db_dsn)
+    assert (code, out, err) == (chromie.EXIT_OK, f"{LATER_SQL[1]}\n", "")
+
+
+def test_show_prints_an_own_step_from_caverns_own_changeset(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    code, out, err = _show(capsys, 1, db_dsn)
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out == nozdormu.own_changeset().steps[0].sql.rstrip("\n") + "\n"
+    assert "CREATE TABLE" in out and not out.startswith(("ℹ", "✅"))
+
+
+def test_show_json_shape(ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    code, out, err = _show(capsys, versions[0], db_dsn, "--format", "json")
+    assert (code, err) == (chromie.EXIT_OK, "")
+    shown = json.loads(out)
+    assert list(shown) == ["version", "changeset", "label", "checksum", "outcome", "source", "sql"]
+    assert shown == {
+        "version": versions[0],
+        "changeset": "app_later",
+        "label": "email",
+        "checksum": LATER.steps[0].checksum,
+        "outcome": "applied",
+        "source": "archive",
+        "sql": LATER.steps[0].sql,
+    }
+
+
+def test_show_json_of_an_own_step_has_the_changeset_source(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    code, out, _ = _show(capsys, 1, db_dsn, "--format", "json")
+    shown = json.loads(out)
+    assert (code, shown["changeset"], shown["label"], shown["source"]) == (
+        chromie.EXIT_OK,
+        "caverns",
+        "ledger",
+        "changeset",
+    )
+
+
+@pytest.mark.parametrize("format_", ["text", "json"])
+def test_show_of_a_row_without_archived_sql_exits_2_with_nothing_on_stdout(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], format_: str
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    version = _record(ledger_conn, Step("manual", "SELECT 1"))
+    code, out, err = _show(capsys, version, db_dsn, "--format", format_)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert err == (
+        f"❌ Version {version} (changeset app_later, step manual) has no archived SQL"
+        " — the row predates the step archive.\n"
+    )
+
+
+@pytest.mark.parametrize("format_", ["text", "json"])
+def test_show_of_an_unknown_version_exits_2(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], format_: str
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    code, out, err = _show(capsys, 1_000_000, db_dsn, "--format", format_)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "1000000" in err
+
+
+def test_show_without_an_installed_ledger_exits_2(
+    ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = _show(capsys, 1, db_dsn)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "install" in err
+
+
+def test_show_never_echoes_a_connection_string(
+    ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unreachable = make_conninfo(db_dsn, dbname="caverns_no_such_database")
+    code, out, err = _show(capsys, 1, unreachable)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "cannot connect" in err and unreachable not in err and db_dsn not in err
+
+
+@pytest.mark.parametrize("version", ["0", "-1", "two"])
+def test_show_refuses_a_version_that_is_not_a_positive_integer(version: str) -> None:
+    with pytest.raises(SystemExit) as raised:
+        chromie.main(["show", version])
     assert raised.value.code == chromie.EXIT_USAGE

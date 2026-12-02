@@ -32,7 +32,13 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   VERSION [--scratch-dsn DSN] [--changeset DIRECTORY ...]` (`CAVERNS_SCRATCH_DSN` when no `--scratch-dsn`; here
   `--changeset` takes a directory, not a name) prints the rows replayed and skipped and the comparison; exit 0 for a
   rebuild with no difference, 1 for a difference, a skipped `failed` or `accepted` row or a failed replay, 2 for
-  usage, environment or a refusal. The remaining `chromie` commands follow.
+  usage, environment or a refusal.
+- `timewalking.show(connection, version, *, changesets=())` returns an `ArchivedStep(entry, sql, source)`: the ledger row
+  at the version and the SQL of its step, from the step archive, else from a supplied changeset or Caverns' own
+  changeset (its early steps predate the archive); `sql` and `source` are `None` for a row from before the archive.
+  Read-only. `chromie show VERSION` prints the SQL as stored (no redaction), undecorated; `--format json` prints
+  `version`, `changeset`, `label`, `checksum`, `outcome`, `source` and `sql`; exit 0 shown, 2 for an unknown version, a
+  refusal or a row with no archived SQL. The remaining `chromie` commands follow.
 
 ### Phase 5 — Murozond
 

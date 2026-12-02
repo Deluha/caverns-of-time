@@ -290,8 +290,10 @@ def test_the_ledger_column_lists_are_the_ledger_entry_fields() -> None:
     select = re.fullmatch(r"SELECT (.+?) FROM caverns\.ledger .*", nozdormu._SELECT_ENTRIES_SQL)
     history = re.fullmatch(r"SELECT (.+?) FROM caverns\.ledger .*", nozdormu._HISTORY_SQL)
     through = re.fullmatch(r"SELECT (.+?) FROM caverns\.ledger .*", timewalking._SELECT_THROUGH_SQL)
+    one = re.fullmatch(r"SELECT (.+?) FROM caverns\.ledger .*", timewalking._SELECT_ENTRY_SQL)
     returning = re.fullmatch(r".* RETURNING (.+)", nozdormu._INSERT_ENTRY_SQL)
-    assert select and history and through and returning
+    assert select and history and through and one and returning
+    assert one.group(1).split(", ") == columns
     assert select.group(1).split(", ") == columns
     assert through.group(1).split(", ") == columns
     assert history.group(1).split(", ") == columns

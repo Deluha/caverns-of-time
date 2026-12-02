@@ -6,8 +6,8 @@ the baseline's schema dump restored in the scratch database and every step recor
 replayed there from the SQL the step archive holds (else from a supplied changeset), then compared with the
 fingerprint recorded at the version (when there is one), as a `Timewalk`. `record_dump`
 attaches a dump to a baseline taken before the dump existed: its row in `caverns.schema_dump`, written through the
-shared writer in `_dump`. The module imports no database driver. Contract and behaviour:
-`caverns_of_time/README.md`.
+shared writer in `_dump`. `show` reads one ledger row and the SQL of its step, as an `ArchivedStep`. The module
+imports no database driver. Contract and behaviour: `caverns_of_time/README.md`.
 """
 
 from __future__ import annotations
@@ -46,9 +46,9 @@ from caverns_of_time.errors import (
     TimewalkRefused,
     VersionNotFound,
 )
-from caverns_of_time.nozdormu import Changeset, LedgerEntry, Step
+from caverns_of_time.nozdormu import Changeset, LedgerEntry, Step, own_changeset
 
-__all__ = ["Replayed", "Skipped", "Timewalk", "record_dump", "timewalk"]
+__all__ = ["ArchivedStep", "Replayed", "Skipped", "Timewalk", "record_dump", "show", "timewalk"]
 
 _log = logging.getLogger(__name__)
 
@@ -67,6 +67,10 @@ DUMP_LABEL = "schema dump"
 _SELECT_THROUGH_SQL = (
     "SELECT version, changeset, label, checksum, outcome, fingerprint, error, duration_ms,"
     " recorded_at, recorded_by, caverns_version FROM caverns.ledger WHERE version <= %s ORDER BY version"
+)
+_SELECT_ENTRY_SQL = (
+    "SELECT version, changeset, label, checksum, outcome, fingerprint, error, duration_ms,"
+    " recorded_at, recorded_by, caverns_version FROM caverns.ledger WHERE version = %s"
 )
 _LEDGER_OUTCOME_SQL = "SELECT outcome FROM caverns.ledger WHERE version = %s"
 _LATEST_DUMP_SQL = "SELECT version, dump FROM caverns.schema_dump WHERE version <= %s ORDER BY version DESC LIMIT 1"
@@ -126,6 +130,16 @@ class Timewalk:
     skipped: tuple[Skipped, ...]
     fingerprint_version: int | None = None
     differences: tuple[Difference, ...] = ()
+
+
+@dataclass(frozen=True)
+class ArchivedStep:
+    """A ledger row and the SQL of its step: `sql` and its `source` (`SOURCE_ARCHIVE` or `SOURCE_CHANGESET`), both None
+    when the archive holds none and no supplied step has the row's checksum."""
+
+    entry: LedgerEntry
+    sql: str | None
+    source: str | None
 
 
 @dataclass(frozen=True)
@@ -388,6 +402,40 @@ def timewalk(
         None if read.fingerprint is None else version,
         differences,
     )
+
+
+def show(connection: Connection, version: int, *, changesets: Collection[Changeset] = ()) -> ArchivedStep:
+    """The ledger row at *version* and the SQL of its step; nothing is written.
+
+    The SQL comes from the step archive by the row's checksum (`source` is `SOURCE_ARCHIVE`), else from the step with
+    the same checksum of a supplied changeset (*changesets*) or of Caverns' own changeset, which is always supplied so
+    the rows of its early steps, taken before the archive existed, are shown (`SOURCE_CHANGESET`). A row with neither
+    has `sql` and `source` None (a row from before the archive). A `failed`, `accepted` or `baseline` row shows its
+    step's SQL the same way. The SQL is stored and shown verbatim, as the step held it.
+
+    The row and the archive are read in one read-only transaction. `LedgerNotInstalled` before `install()`,
+    `TimewalkRefused` on an install of an earlier release without the step archive or the schema dump table (as
+    `timewalk` refuses), `VersionNotFound` for a version no row has, `ChangesetError` for a *version* that is not a
+    positive integer or *changesets* that is not a collection of `Changeset` values, `CavernsError` for a connection
+    with autocommit on.
+    """
+    _validate_version(version)
+    supplied = {step.checksum: step for step in own_changeset().steps} | _supplied_steps(changesets)
+    check_connection(connection)
+    with read_only(connection) as cursor:
+        _require_tables(cursor)
+        cursor.execute(_SELECT_ENTRY_SQL, (version,))
+        row = cursor.fetchone()
+        if row is None:
+            raise VersionNotFound(version)
+        entry = LedgerEntry(*row)
+        cursor.execute(_SELECT_ARCHIVE_SQL, ([entry.checksum],))
+        archived = cursor.fetchone()
+    if archived is not None:
+        return ArchivedStep(entry, str(archived[1]), SOURCE_ARCHIVE)
+    if entry.checksum in supplied:
+        return ArchivedStep(entry, supplied[entry.checksum].sql, SOURCE_CHANGESET)
+    return ArchivedStep(entry, None, None)
 
 
 def record_dump(connection: Connection, version: int, dump: Path) -> None:
