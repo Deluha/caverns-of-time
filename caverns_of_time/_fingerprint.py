@@ -14,7 +14,7 @@ from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from caverns_of_time._connection import Cursor, names, pin_definition_settings, pin_search_path
+from caverns_of_time._connection import Cursor, exists, names, pin_definition_settings, pin_search_path
 from caverns_of_time.errors import CavernsError, ChangesetError
 
 __all__ = [
@@ -26,6 +26,8 @@ __all__ = [
     "compare",
     "compared_schemas",
     "default_schemas",
+    "differences_from",
+    "fingerprint_at",
     "fingerprint_current",
     "fingerprint_table_exists",
     "latest",
@@ -57,6 +59,9 @@ FINGERPRINT_SERVER_SQL = (
 # NOTE: the column lists below are `version` and then the fields of `Fingerprint`; a test pins them.
 _LATEST_FINGERPRINT_SQL = (
     "SELECT version, schemas, document, hash, server_version FROM caverns.fingerprint ORDER BY version DESC LIMIT 1"
+)
+_FINGERPRINT_AT_SQL = (
+    "SELECT version, schemas, document, hash, server_version FROM caverns.fingerprint WHERE version = %s"
 )
 _RECORD_FINGERPRINT_SQL = (
     "INSERT INTO caverns.fingerprint (version, schemas, document, hash, server_version)"
@@ -251,28 +256,35 @@ def missing_schemas(cursor: Cursor, schemas: Sequence[str]) -> list[str]:
 
 def fingerprint_table_exists(cursor: Cursor) -> bool:
     """Whether `caverns.fingerprint` exists."""
-    cursor.execute(FINGERPRINT_EXISTS_SQL)
-    row = cursor.fetchone()
-    return row is not None and bool(row[0])
+    return exists(cursor, FINGERPRINT_EXISTS_SQL)
 
 
 def fingerprint_current(cursor: Cursor) -> bool:
     """Whether `caverns.fingerprint` exists with its `server_version` column (the own step `fingerprint_server`)."""
-    cursor.execute(FINGERPRINT_SERVER_SQL)
-    row = cursor.fetchone()
-    return row is not None and bool(row[0])
+    return exists(cursor, FINGERPRINT_SERVER_SQL)
 
 
-def latest(cursor: Cursor) -> tuple[int, Fingerprint] | None:
-    """The newest recorded fingerprint and the ledger version it was recorded at; None when there is none."""
-    cursor.execute(_LATEST_FINGERPRINT_SQL)
-    row = cursor.fetchone()
+def _recorded(row: Sequence[Any] | None) -> tuple[int, Fingerprint] | None:
+    """A `caverns.fingerprint` row (the columns of `_LATEST_FINGERPRINT_SQL`) as (version, fingerprint)."""
     if row is None:
         return None
     version, schemas, document, digest, server_version = row
     if isinstance(document, str):  # a driver that leaves jsonb as text
         document = json.loads(document)
     return version, Fingerprint(tuple(schemas), document, digest, server_version)
+
+
+def latest(cursor: Cursor) -> tuple[int, Fingerprint] | None:
+    """The newest recorded fingerprint and the ledger version it was recorded at; None when there is none."""
+    cursor.execute(_LATEST_FINGERPRINT_SQL)
+    return _recorded(cursor.fetchone())
+
+
+def fingerprint_at(cursor: Cursor, version: int) -> Fingerprint | None:
+    """The fingerprint recorded at exactly ledger *version*; None when that row has none."""
+    cursor.execute(_FINGERPRINT_AT_SQL, (version,))
+    found = _recorded(cursor.fetchone())
+    return None if found is None else found[1]
 
 
 def record(cursor: Cursor, version: int, fingerprint: Fingerprint) -> None:
@@ -415,6 +427,15 @@ def compare(recorded: dict[str, Any], live: dict[str, Any]) -> list[Difference]:
                     continue
                 differences.append(Difference(kind, f"{schema}.{key}", change))
     return differences
+
+
+def differences_from(cursor: Cursor, recorded: Fingerprint, schemas: Sequence[str]) -> list[Difference]:
+    """The differences between *recorded* (restricted to *schemas*) and the live *schemas*, read through *cursor*.
+
+    The one comparison of a live database with a recorded fingerprint, shared by `infinite.drift` and Timewalking.
+    A schema that does not exist reads as empty, so what *recorded* holds of it is `removed`.
+    """
+    return compare(restrict(recorded.document, schemas), read_document(cursor, schemas))
 
 
 def capture(cursor: Cursor, schemas: Sequence[str]) -> Fingerprint:

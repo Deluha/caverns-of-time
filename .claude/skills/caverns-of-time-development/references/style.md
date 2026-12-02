@@ -35,6 +35,8 @@ Comments explain **why**, not **what**.
 
 - A message names the object it is about (the step label, the epoch, the table), never "it".
 - Errors go to stderr, results to stdout, so output can be piped.
+- **Undecorated output** (`console.text`) is for a command whose stdout is the data itself (`chromie show` prints a
+  step's SQL): no icon, no heading, nothing else on stdout.
 
 ## CLI
 
@@ -44,8 +46,9 @@ Comments explain **why**, not **what**.
 | Flag | Meaning |
 |---|---|
 | `--dsn` | connection string (else the environment) |
+| `--scratch-dsn` | the scratch database's connection string (else `CAVERNS_SCRATCH_DSN`); `timewalk` only |
 | `--schema` | a schema name (repeatable where a command narrows to schemas) |
-| `--changeset` | a changeset name |
+| `--changeset` | a changeset name (`timewalk`: a changeset DIRECTORY, repeatable) |
 | `--table` | a schema-qualified table, `SCHEMA.TABLE` (repeatable where a command narrows to tables) |
 | `--limit` | the most rows to show (0: all) |
 | `--dry-run` | report what would change, write nothing |

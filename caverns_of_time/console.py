@@ -13,7 +13,7 @@ import json
 import sys
 from collections.abc import Collection, Sequence
 
-__all__ = ["confirm", "emit_json", "error", "info", "interactive", "success", "table", "warning"]
+__all__ = ["confirm", "emit_json", "error", "info", "interactive", "success", "table", "text", "warning"]
 
 _GAP = "  "
 _NONE_CELL = "-"
@@ -22,6 +22,11 @@ _NONE_CELL = "-"
 def success(message: str) -> None:
     """Print a success line on stdout."""
     print(f"✅ {message}")
+
+
+def text(value: str) -> None:
+    """Print *value* on stdout as it is, without an icon, ending in exactly one newline (added when it lacks one)."""
+    sys.stdout.write(value if value.endswith("\n") else f"{value}\n")
 
 
 def info(message: str) -> None:

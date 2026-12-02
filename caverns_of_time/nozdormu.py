@@ -22,22 +22,29 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from caverns_of_time import __version__
+from caverns_of_time import __version__, _dump
 from caverns_of_time._connection import (
     DEFAULT_LOCK_TIMEOUT,
     EPOCHS_EXISTS_SQL,
+    LEDGER_EXISTS_SQL,
     MILLISECONDS,
+    OUTCOME_ACCEPTED,
+    OUTCOME_APPLIED,
+    OUTCOME_BASELINE,
+    OUTCOME_FAILED,
+    OWN_CHANGESET_NAME,
     Connection,
     Cursor,
     autocommit,
     check_connection,
     check_writable,
+    exists,
     lock,
     names,
     read_only,
+    recorded_error,
     run_check,
     session_lock,
-    sqlstate,
     transaction,
     validate_limit,
     validate_lock_timeout,
@@ -92,13 +99,6 @@ _log = logging.getLogger(__name__)
 _NO_TRANSACTION_MARKER = "-- caverns:no-transaction"
 _SQL_SUFFIX = ".sql"
 _CHECK_SUFFIX = ".check.sql"
-
-# Caverns' own changeset; its name is also the schema that holds the ledger.
-_OWN_CHANGESET_NAME = "caverns"
-_OUTCOME_APPLIED = "applied"
-_OUTCOME_FAILED = "failed"
-_OUTCOME_ACCEPTED = "accepted"
-_OUTCOME_BASELINE = "baseline"
 
 
 def _normalised(sql: str) -> str:
@@ -282,7 +282,6 @@ CREATE OR REPLACE TRIGGER ledger_no_update_delete BEFORE UPDATE OR DELETE ON cav
 CREATE OR REPLACE TRIGGER ledger_no_truncate BEFORE TRUNCATE ON caverns.ledger
     FOR EACH STATEMENT EXECUTE FUNCTION caverns.ledger_append_only();
 """
-_LEDGER_EXISTS_SQL = "SELECT to_regclass('caverns.ledger') IS NOT NULL"
 # WARNING: this statement ships with the release: never edit it once released; its checksum is recorded
 # in every consumer's ledger. A change to the fingerprint table is a new step of the own changeset (hard rule 6).
 _FINGERPRINT_DDL_SQL = """
@@ -459,21 +458,61 @@ CREATE OR REPLACE TRIGGER drift_no_truncate BEFORE TRUNCATE ON caverns.drift
     FOR EACH STATEMENT EXECUTE FUNCTION caverns.append_only();
 """
 _DRIFT_EXISTS_SQL = "SELECT to_regclass('caverns.drift') IS NOT NULL"
+# WARNING: this statement ships with the release: never edit it once released; its checksum is recorded
+# in every consumer's ledger. A change to the step archive is a new step of the own changeset (hard rule 6).
+_ARCHIVE_DDL_SQL = """
+CREATE TABLE IF NOT EXISTS caverns.step_archive (
+    checksum    text        PRIMARY KEY CHECK (checksum ~ '^[0-9a-f]{64}$'),
+    sql         text        NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON caverns.step_archive FROM PUBLIC;
+CREATE OR REPLACE TRIGGER step_archive_no_update_delete BEFORE UPDATE OR DELETE ON caverns.step_archive
+    FOR EACH ROW EXECUTE FUNCTION caverns.append_only();
+CREATE OR REPLACE TRIGGER step_archive_no_truncate BEFORE TRUNCATE ON caverns.step_archive
+    FOR EACH STATEMENT EXECUTE FUNCTION caverns.append_only();
+"""
+_ARCHIVE_EXISTS_SQL = "SELECT to_regclass('caverns.step_archive') IS NOT NULL"
+# WARNING: this statement ships with the release: never edit it once released; its checksum is recorded
+# in every consumer's ledger. A change to the schema dump is a new step of the own changeset (hard rule 6).
+_SCHEMA_DUMP_DDL_SQL = """
+CREATE TABLE IF NOT EXISTS caverns.schema_dump (
+    version     bigint      PRIMARY KEY REFERENCES caverns.ledger (version),
+    dump        text        NOT NULL,
+    checksum    text        NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}$'),
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    recorded_by text        NOT NULL DEFAULT current_user
+);
+REVOKE ALL ON caverns.schema_dump FROM PUBLIC;
+CREATE OR REPLACE TRIGGER schema_dump_no_update_delete BEFORE UPDATE OR DELETE ON caverns.schema_dump
+    FOR EACH ROW EXECUTE FUNCTION caverns.append_only();
+CREATE OR REPLACE TRIGGER schema_dump_no_truncate BEFORE TRUNCATE ON caverns.schema_dump
+    FOR EACH STATEMENT EXECUTE FUNCTION caverns.append_only();
+"""
+_SCHEMA_DUMP_EXISTS_SQL = "SELECT to_regclass('caverns.schema_dump') IS NOT NULL"
 _OWN_CHANGESET = Changeset(
-    _OWN_CHANGESET_NAME,
+    OWN_CHANGESET_NAME,
     [
-        Step("ledger", _LEDGER_DDL_SQL, check=_LEDGER_EXISTS_SQL),
+        Step("ledger", _LEDGER_DDL_SQL, check=LEDGER_EXISTS_SQL),
         Step("fingerprint", _FINGERPRINT_DDL_SQL, check=FINGERPRINT_EXISTS_SQL),
         Step("epochs", _EPOCHS_DDL_SQL, check=EPOCHS_EXISTS_SQL),
         Step("privileges", _PRIVILEGES_DDL_SQL, check=_PRIVILEGES_REVOKED_SQL),
         Step("fingerprint_server", _FINGERPRINT_SERVER_DDL_SQL, check=FINGERPRINT_SERVER_SQL),
         Step("acknowledgement", _ACKNOWLEDGEMENT_DDL_SQL, check=_ACKNOWLEDGEMENT_EXISTS_SQL),
         Step("drift", _DRIFT_DDL_SQL, check=_DRIFT_EXISTS_SQL),
+        Step("archive", _ARCHIVE_DDL_SQL, check=_ARCHIVE_EXISTS_SQL),
+        Step("schema_dump", _SCHEMA_DUMP_DDL_SQL, check=_SCHEMA_DUMP_EXISTS_SQL),
     ],
 )
 
+
+def own_changeset() -> Changeset:
+    """Caverns' own changeset, for the package's other modules (`timewalking.show`); not part of the public surface."""
+    return _OWN_CHANGESET
+
+
 # NOTE: hard rule 3 forbids composing a statement, so `caverns.ledger` and the column lists are spelled
-# literally in each `*_SQL` constant here; tests pin every schema spelling to `_OWN_CHANGESET_NAME` and
+# literally in each `*_SQL` constant here; tests pin every schema spelling to `OWN_CHANGESET_NAME` and
 # every column list to the fields of `LedgerEntry`.
 _SELECT_ENTRIES_SQL = (
     "SELECT version, changeset, label, checksum, outcome, fingerprint, error, duration_ms,"
@@ -498,6 +537,9 @@ _INSERT_ACKNOWLEDGEMENT_SQL = "INSERT INTO caverns.acknowledgement (version, ris
 _INSERT_DRIFT_SQL = (
     "INSERT INTO caverns.drift (version, fingerprint_version, schemas, differences) VALUES (%s, %s, %s, %s::jsonb)"
 )
+_INSERT_ARCHIVE_SQL = (
+    "INSERT INTO caverns.step_archive (checksum, sql) VALUES (%s, %s) ON CONFLICT (checksum) DO NOTHING"
+)
 
 _ON_DRIFT_REFUSE = "refuse"
 _ON_DRIFT_WARN = "warn"
@@ -512,19 +554,13 @@ def _validate_on_drift(value: object) -> None:
 
 
 def _reject_reserved(changeset: Changeset) -> None:
-    if changeset.name == _OWN_CHANGESET_NAME:
+    if changeset.name == OWN_CHANGESET_NAME:
         raise ChangesetError(f"the changeset name {changeset.name!r} is reserved for Caverns' own changeset")
-
-
-def _ledger_exists(cursor: Cursor) -> bool:
-    cursor.execute(_LEDGER_EXISTS_SQL)
-    row = cursor.fetchone()
-    return row is not None and bool(row[0])
 
 
 def _read_entries(cursor: Cursor, changeset: str) -> list[LedgerEntry]:
     """The changeset's ledger rows, oldest first; none while the ledger does not exist yet."""
-    if not _ledger_exists(cursor):
+    if not exists(cursor, LEDGER_EXISTS_SQL):
         return []
     cursor.execute(_SELECT_ENTRIES_SQL, (changeset,))
     return [LedgerEntry(*values) for values in cursor.fetchall()]
@@ -553,7 +589,7 @@ def _insert(
 
 def _baseline_position(changeset: Changeset, entries: Sequence[LedgerEntry]) -> tuple[LedgerEntry, int] | None:
     """The changeset's baseline row and the index of its step, or None when it has no baseline."""
-    baseline = next((entry for entry in reversed(entries) if entry.outcome == _OUTCOME_BASELINE), None)
+    baseline = next((entry for entry in reversed(entries) if entry.outcome == OUTCOME_BASELINE), None)
     if baseline is None:
         return None
     labels = [step.label for step in changeset.steps]
@@ -574,7 +610,7 @@ def _ledger_decision(
     was added after the baseline was taken: `before_baseline`, decided by the baseline row, its check not run.
     """
     step = changeset.steps[index]
-    latest = next((e for e in reversed(entries) if e.label == step.label and e.outcome != _OUTCOME_FAILED), None)
+    latest = next((e for e in reversed(entries) if e.label == step.label and e.outcome != OUTCOME_FAILED), None)
     if latest is not None:
         return (Status.APPLIED if latest.checksum == step.checksum else Status.CONFLICT), latest
     if baseline is not None and index <= baseline[1]:
@@ -608,7 +644,9 @@ def _statuses(cursor: Cursor, changeset: Changeset) -> list[StepStatus]:
     return _decide(changeset, entries, lambda label, check: run_check(cursor, label, check))
 
 
-def _require_installed(cursor: Cursor) -> None:
+def require_installed(cursor: Cursor) -> None:
+    """`LedgerNotInstalled` unless every own step is applied, for the package's other modules (`timewalking`); not
+    part of the public surface."""
     own = _statuses(cursor, _OWN_CHANGESET)
     if any(status.status is not Status.APPLIED for status in own):
         raise LedgerNotInstalled("the ledger is not installed (Caverns' own changeset is not applied): call install()")
@@ -623,7 +661,7 @@ def preflight(connection: Connection, changeset: Changeset) -> list[StepStatus]:
     check_connection(connection)
     _reject_reserved(changeset)
     with read_only(connection) as cursor:
-        _require_installed(cursor)
+        require_installed(cursor)
         return _statuses(cursor, changeset)
 
 
@@ -638,7 +676,7 @@ def history(connection: Connection, *, changeset: str | None = None, limit: int 
         validate_name("changeset name", changeset)
     validate_limit(limit)
     with read_only(connection) as cursor:
-        if not _ledger_exists(cursor):
+        if not exists(cursor, LEDGER_EXISTS_SQL):
             raise LedgerNotInstalled("the ledger is not installed (caverns.ledger does not exist): call install()")
         cursor.execute(_HISTORY_SQL, (changeset, changeset, limit))
         return [LedgerEntry(*values) for values in cursor.fetchall()]
@@ -674,9 +712,9 @@ def _plan(
     plan = []
     for status in statuses:
         if status.step.label in accept:
-            plan.append((status, _OUTCOME_ACCEPTED))
+            plan.append((status, OUTCOME_ACCEPTED))
         elif status.step.label in reapply or status.status is Status.PENDING:
-            plan.append((status, _OUTCOME_APPLIED))
+            plan.append((status, OUTCOME_APPLIED))
     return plan
 
 
@@ -689,7 +727,7 @@ def _guard(
     does not run in this apply or is safe (checked in that order, the first sorted label reported), then
     `GuardRefused` for a step that is not safe and not named in *acknowledge*.
     """
-    running = {status.step.label: status for status, outcome in plan if outcome == _OUTCOME_APPLIED}
+    running = {status.step.label: status for status, outcome in plan if outcome == OUTCOME_APPLIED}
     missing = sorted(acknowledge - {step.label for step in changeset.steps})
     if missing:
         raise ChangesetError(f"changeset {changeset.name!r} has no step {missing[0]!r} to acknowledge")
@@ -711,20 +749,6 @@ def _recheck(changeset: Changeset, status: StepStatus, entries: Sequence[LedgerE
     index = changeset.steps.index(status.step)
     decision = _ledger_decision(changeset, index, entries, _baseline_position(changeset, entries))
     return status if decision is None else StepStatus(status.step, *decision)
-
-
-def _recorded_error(error: Exception) -> str:
-    """What a `failed` row keeps of *error*: `<SQLSTATE>: <primary message>`, never DETAIL, HINT or CONTEXT.
-
-    Read by duck typing (psycopg 3 `sqlstate`, psycopg2 `pgcode`, both `diag.message_primary`) so that no driver is
-    imported; an error without them keeps the first line of its text, else its class name.
-    """
-    code = sqlstate(error)
-    primary = getattr(getattr(error, "diag", None), "message_primary", None)
-    if code and primary and isinstance(primary, str):
-        return f"{code}: {primary}"
-    lines = str(error).strip().splitlines()
-    return lines[0].strip() if lines and lines[0].strip() else type(error).__name__
 
 
 @dataclass(frozen=True)
@@ -764,14 +788,14 @@ def _record_failure(
     try:
         with transaction(connection) as cursor:
             lock(cursor, lock_timeout=lock_timeout, unbounded_wait=True)
-            if not _ledger_exists(cursor):
+            if not exists(cursor, LEDGER_EXISTS_SQL):
                 raise CavernsError("the ledger does not exist")
             entry = _record_row(
                 cursor,
                 changeset,
                 step,
-                _OUTCOME_FAILED,
-                error=_recorded_error(error),
+                OUTCOME_FAILED,
+                error=recorded_error(error),
                 duration_ms=duration_ms,
                 acknowledgement=acknowledgement,
                 with_fingerprint=consumer,
@@ -797,9 +821,10 @@ def _record_row(
     error: str | None = None,
     duration_ms: int | None = None,
 ) -> LedgerEntry:
-    """The one place a step's ledger row is written, with its acknowledgement, the drift of the run's first row
-    and, when asked, the fingerprint."""
+    """The one place a step's ledger row is written, with its SQL in the step archive, its acknowledgement, the
+    drift of the run's first row and, when asked, the fingerprint."""
     entry = _insert(cursor, changeset.name, step, outcome, error=error, duration_ms=duration_ms)
+    _archive_steps(cursor, [step])
     if acknowledgement is not None:
         _record_acknowledgement(cursor, entry, acknowledgement)
     if drift is not None:
@@ -807,6 +832,18 @@ def _record_row(
     if with_fingerprint:
         _record_fingerprint(cursor, entry)
     return entry
+
+
+def _archive_steps(cursor: Cursor, steps: Sequence[Step]) -> None:
+    """Store each step's SQL, keyed by its checksum, in the step archive (a checksum already there is kept as is).
+
+    The one writer of the archive. Nothing is stored while the archive does not exist yet: Caverns' own steps
+    before `archive`, and an installation of an earlier release, write their rows first. The check SQL is not stored.
+    """
+    if not exists(cursor, _ARCHIVE_EXISTS_SQL):
+        return
+    for step in steps:
+        cursor.execute(_INSERT_ARCHIVE_SQL, (step.checksum, step.sql))
 
 
 def _record_fingerprint(cursor: Cursor, entry: LedgerEntry) -> None:
@@ -1019,7 +1056,7 @@ def _write_step_outside_transaction(
                     cursor,
                     changeset,
                     step,
-                    _OUTCOME_APPLIED,
+                    OUTCOME_APPLIED,
                     duration_ms=duration,
                     acknowledgement=acknowledgement,
                     with_fingerprint=consumer and last,
@@ -1064,7 +1101,7 @@ def _write_step(
     statement runs outside any transaction and its row follows in a transaction of its own.
     """
     step = status.step
-    if outcome == _OUTCOME_APPLIED and not step.transactional:
+    if outcome == OUTCOME_APPLIED and not step.transactional:
         return _write_step_outside_transaction(
             connection,
             changeset,
@@ -1081,7 +1118,7 @@ def _write_step(
         if not _still_to_write(cursor, changeset, status):
             return None
         duration = None
-        if outcome == _OUTCOME_APPLIED:
+        if outcome == OUTCOME_APPLIED:
             _warn_acknowledged(changeset, step, acknowledgement)
             duration = _execute_step(
                 connection,
@@ -1273,6 +1310,7 @@ def baseline(
     *,
     through: str | None = None,
     schemas: Collection[str] | None = None,
+    dump: Path | None = None,
 ) -> LedgerEntry:
     """Record an existing database as the starting point of *changeset*; nothing is executed.
 
@@ -1284,21 +1322,34 @@ def baseline(
     *through* is `applied`; a step added before it later is `before_baseline`. Refused (`BaselineRefused`)
     when the changeset already has ledger rows or a named schema does not exist, and with `CavernsError` on a
     standby or a read-only session.
+
+    *dump* is a plain-format, schema-only `pg_dump` file (a `pathlib.Path`; `ChangesetError` for anything else,
+    a bare string included), stored verbatim in `caverns.schema_dump` at the last row's version, in the same
+    transaction, for Timewalking to restore. Read and scanned before anything is written; `BaselineRefused` when
+    it is unreadable, custom-format or not UTF-8, holds data (`COPY`, `INSERT`), a subscription, a user mapping, a
+    `caverns` schema, a role switch (`SET` / `RESET` of `ROLE` or `SESSION AUTHORIZATION` in any spelling; see
+    `_dump.problems`) or a psql command other than `\\restrict` / `\\unrestrict`. `LedgerNotInstalled` before
+    `install()` has applied every own step, `schema_dump` included. The dump is kept for good: it must not carry
+    secrets.
     """
     check_connection(connection)
     check_writable(connection)
     _reject_reserved(changeset)
     steps = _baseline_steps(changeset, through)
     named = named_schemas(schemas)
+    text = None if dump is None else _dump.load(dump)
     with read_only(connection) as cursor:
-        _require_installed(cursor)
+        require_installed(cursor)
     with transaction(connection) as cursor:
         lock(cursor)
         if _read_entries(cursor, changeset.name):
             raise BaselineRefused(f"changeset {changeset.name!r} already has ledger rows")
         fingerprint = capture(cursor, resolve_schemas(cursor, named, BaselineRefused, default_schemas))
         for step in steps:
-            entry = _insert(cursor, changeset.name, step, _OUTCOME_BASELINE, fingerprint=fingerprint.hash)
+            entry = _insert(cursor, changeset.name, step, OUTCOME_BASELINE, fingerprint=fingerprint.hash)
+        _archive_steps(cursor, steps)
         record(cursor, entry.version, fingerprint)
+        if text is not None:
+            _dump.record(cursor, entry.version, text)
     _log.info("baseline of changeset %s at step %s: ledger version %d", entry.changeset, entry.label, entry.version)
     return entry

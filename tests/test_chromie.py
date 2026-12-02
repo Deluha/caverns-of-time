@@ -1,4 +1,4 @@
-"""Chromie: dsn resolution, the parser, the `log`, `status`, `drift`, `as-of` and `diff` commands, the console."""
+"""Chromie: dsn resolution, the parser, the `log`, `status`, `drift`, `as-of`, `diff`, `timewalk`, `show`, console."""
 
 from __future__ import annotations
 
@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from psycopg.conninfo import make_conninfo
 
 from caverns_of_time import chromie, console, epochs, nozdormu
-from caverns_of_time.nozdormu import Changeset
+from caverns_of_time.nozdormu import Changeset, Step
+from tests.conftest import LATER, record_row, timeline
 
 # --- resolve_dsn -------------------------------------------------------------------------
 
@@ -79,6 +81,17 @@ def test_warning_and_error_go_to_stderr(capsys: pytest.CaptureFixture[str]) -> N
     captured = capsys.readouterr()
     assert captured.err == "⚠️ careful\n❌ broken\n"
     assert captured.out == ""
+
+
+@pytest.mark.parametrize(
+    ("value", "written"), [("SELECT 1;", "SELECT 1;\n"), ("SELECT 1;\n", "SELECT 1;\n"), ("a\n\n", "a\n\n"), ("", "\n")]
+)
+def test_text_writes_the_value_as_it_is_ending_in_one_newline(
+    capsys: pytest.CaptureFixture[str], value: str, written: str
+) -> None:
+    console.text(value)
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == (written, "")
 
 
 def test_emit_json_round_trips(capsys: pytest.CaptureFixture[str]) -> None:
@@ -243,8 +256,10 @@ def test_log_shows_the_ledger_newest_first(
     lines = out.splitlines()
     assert lines[0].split() == ["VERSION", "CHANGESET", "LABEL", "OUTCOME", "RECORDED_AT", "(UTC)", "BY"]
     assert [line.split()[:4] for line in lines[1:]] == [
-        ["9", "app", "2_table", "applied"],
-        ["8", "app", "1_schema", "applied"],
+        ["11", "app", "2_table", "applied"],
+        ["10", "app", "1_schema", "applied"],
+        ["9", "caverns", "schema_dump", "applied"],
+        ["8", "caverns", "archive", "applied"],
         ["7", "caverns", "drift", "applied"],
         ["6", "caverns", "acknowledgement", "applied"],
         ["5", "caverns", "fingerprint_server", "applied"],
@@ -253,7 +268,7 @@ def test_log_shows_the_ledger_newest_first(
         ["2", "caverns", "fingerprint", "applied"],
         ["1", "caverns", "ledger", "applied"],
     ]
-    assert re.fullmatch(r"\s*9\s+app\s+2_table\s+applied\s+\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s+\S+", lines[1])
+    assert re.fullmatch(r"\s*11\s+app\s+2_table\s+applied\s+\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s+\S+", lines[1])
 
 
 def test_log_limit_and_changeset(
@@ -261,11 +276,11 @@ def test_log_limit_and_changeset(
 ) -> None:
     _installed_and_applied(ledger_conn, _changeset_directory(tmp_path))
     _, out, _ = _run(capsys, "log", "--dsn", db_dsn, "--limit", "1")
-    assert [line.split()[0] for line in out.splitlines()[1:]] == ["9"]
+    assert [line.split()[0] for line in out.splitlines()[1:]] == ["11"]
     _, out, _ = _run(capsys, "log", "--dsn", db_dsn, "--limit", "0")
-    assert len(out.splitlines()) == 10
+    assert len(out.splitlines()) == 12
     _, out, _ = _run(capsys, "log", "--dsn", db_dsn, "--changeset", "caverns")
-    assert [line.split()[0] for line in out.splitlines()[1:]] == ["7", "6", "5", "4", "3", "2", "1"]
+    assert [line.split()[0] for line in out.splitlines()[1:]] == ["9", "8", "7", "6", "5", "4", "3", "2", "1"]
     code, out, _ = _run(capsys, "log", "--dsn", db_dsn, "--changeset", "nobody")
     assert (code, out) == (0, "ℹ️ Nothing to show — changeset nobody has no ledger rows.\n")
 
@@ -277,7 +292,7 @@ def test_log_json_has_every_ledger_field(
     code, out, err = _run(capsys, "log", "--dsn", db_dsn, "--format", "json", "--limit", "2")
     rows = json.loads(out)
     assert (code, err) == (0, "")
-    assert [row["version"] for row in rows] == [9, 8]
+    assert [row["version"] for row in rows] == [11, 10]
     assert set(rows[0]) == {
         "version", "changeset", "label", "checksum", "outcome", "fingerprint", "error",
         "duration_ms", "recorded_at", "recorded_by", "caverns_version",
@@ -295,8 +310,8 @@ def test_status_of_applied_steps_succeeds(
     assert (code, err) == (0, "")
     assert [line.split() for line in out.splitlines()] == [
         ["LABEL", "STATUS", "VERSION", "RISK"],
-        ["1_schema", "applied", "8", "safe"],
-        ["2_table", "applied", "9", "safe"],
+        ["1_schema", "applied", "10", "safe"],
+        ["2_table", "applied", "11", "safe"],
         ["✅", "All", "2", "steps", "of", "changeset", "app", "applied."],
     ]
 
@@ -335,8 +350,8 @@ def test_status_json_shape(ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys
     assert json.loads(out) == {
         "changeset": "app",
         "steps": [
-            {"label": "1_schema", "status": "applied", "version": 8, "risk": "safe", "findings": []},
-            {"label": "2_table", "status": "applied", "version": 9, "risk": "safe", "findings": []},
+            {"label": "1_schema", "status": "applied", "version": 10, "risk": "safe", "findings": []},
+            {"label": "2_table", "status": "applied", "version": 11, "risk": "safe", "findings": []},
             {"label": "3_later", "status": "pending", "version": None, "risk": "safe", "findings": []},
         ],
     }
@@ -353,9 +368,9 @@ def test_status_of_a_step_before_the_baseline_is_a_finding(
     assert code == chromie.EXIT_FINDING
     assert [line.split() for line in out.splitlines()] == [
         ["LABEL", "STATUS", "VERSION", "RISK"],
-        ["0_early", "before_baseline", "9", "safe"],
-        ["1_schema", "applied", "8", "safe"],
-        ["2_table", "applied", "9", "safe"],
+        ["0_early", "before_baseline", "11", "safe"],
+        ["1_schema", "applied", "10", "safe"],
+        ["2_table", "applied", "11", "safe"],
     ]
     assert err == "❌ 1 of 3 steps of changeset app not applied: 0_early (before_baseline).\n"
 
@@ -517,8 +532,10 @@ def test_drift_of_an_unchanged_database_is_clean(
     code, out, err = _run(capsys, "drift", str(directory), "--dsn", db_dsn)
     assert (code, err) == (0, "")
     first, last = out.splitlines()
-    assert re.fullmatch(r"ℹ️ Comparing with the fingerprint at ledger version 9 \(schemas: .*nozdormu_test.*\)\.", first)
-    assert last == "✅ No drift — the live schema matches the fingerprint at ledger version 9."
+    assert re.fullmatch(
+        r"ℹ️ Comparing with the fingerprint at ledger version 11 \(schemas: .*nozdormu_test.*\)\.", first
+    )
+    assert last == "✅ No drift — the live schema matches the fingerprint at ledger version 11."
 
 
 def test_drift_lists_each_difference_and_exits_1(
@@ -529,7 +546,7 @@ def test_drift_lists_each_difference_and_exits_1(
     code, out, err = _run(capsys, "drift", "--dsn", db_dsn, "--schema", "nozdormu_test")
     assert code == chromie.EXIT_FINDING
     assert out.splitlines() == [
-        "ℹ️ Comparing with the fingerprint at ledger version 9 (schemas: nozdormu_test).",
+        "ℹ️ Comparing with the fingerprint at ledger version 11 (schemas: nozdormu_test).",
         "-  table   nozdormu_test.t",
         "+  table   nozdormu_test.u",
         "-  column  nozdormu_test.t.id",
@@ -585,7 +602,7 @@ def test_drift_json_of_a_clean_database(
     code, out, err = _run(capsys, "drift", "--dsn", db_dsn, "--format", "json", "--schema", "nozdormu_test")
     assert (code, err) == (0, "")
     assert json.loads(out) == {
-        "fingerprint_version": 9,
+        "fingerprint_version": 11,
         "schemas": ["nozdormu_test"],
         "differences": [],
         "disagreements": [],
@@ -604,13 +621,13 @@ def test_drift_json_of_a_drifted_database(
     )
     assert (code, err) == (chromie.EXIT_FINDING, "")
     assert json.loads(out) == {
-        "fingerprint_version": 9,
+        "fingerprint_version": 11,
         "schemas": ["nozdormu_test"],
         "differences": [
             {"kind": "table", "name": "nozdormu_test.t", "change": "removed"},
             {"kind": "column", "name": "nozdormu_test.t.id", "change": "removed"},
         ],
-        "disagreements": [{"changeset": "app", "label": "2_table", "version": 9}],
+        "disagreements": [{"changeset": "app", "label": "2_table", "version": 11}],
     }
 
 
@@ -1269,3 +1286,441 @@ def test_delete_epoch_needs_an_epoch_name(capsys: pytest.CaptureFixture[str]) ->
         chromie.main(["delete-epoch", "--yes", "--dsn", "x"])
     assert raised.value.code == chromie.EXIT_USAGE
     assert "EPOCH" in capsys.readouterr().err
+
+
+# --- timewalk ------------------------------------------------------------------------------
+
+BOOM = "SELECT 1 / 0"
+LATER_LABELS = ("email", "orders", "orders_idx")  # the steps `timeline` applies, in order
+LATER_SQL = tuple(step.sql for step in LATER.steps)
+
+
+def _timewalk(
+    capsys: pytest.CaptureFixture[str], version: int, db_dsn: str, scratch_dsn: str, *argv: str
+) -> tuple[int, str, str]:
+    return _run(capsys, "timewalk", str(version), "--dsn", db_dsn, "--scratch-dsn", scratch_dsn, *argv)
+
+
+def _step_directory(tmp_path: Path, sql: str, name: str = "supplied") -> tuple[Path, Step]:
+    """A changeset directory of one step `boom`, and that step as the ledger would hold it."""
+    directory = tmp_path / name
+    directory.mkdir()
+    file = directory / "boom.sql"
+    file.write_text(sql, encoding="utf-8")
+    return directory, Step.from_file(file)
+
+
+def test_timewalk_prints_the_replayed_rows_and_the_match(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    base, versions = timeline(ledger_conn, tmp_path)
+    code, out, err = _timewalk(capsys, versions[-1], db_dsn, scratch_dsn)
+    lines = out.splitlines()
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert lines[0] == f"ℹ️ Timewalk to ledger version {versions[-1]} from the schema dump of version {base}."
+    assert [line.split() for line in lines[1:-2]] == [
+        ["VERSION", "CHANGESET", "LABEL", "REPLAYED"],
+        *([str(v), "app_later", label, "archive"] for v, label in zip(versions, LATER_LABELS, strict=True)),
+    ]
+    assert lines[2].startswith(f"{versions[0]:>7}  app_later")  # the version is right-aligned under VERSION
+    assert lines[-2] == f"ℹ️ Comparing with the fingerprint at ledger version {versions[-1]}."
+    assert lines[-1] == f"✅ The rebuilt schema matches the fingerprint recorded at version {versions[-1]}."
+    assert scratch_dsn not in out + err
+
+
+def test_timewalk_reads_the_scratch_connection_string_from_the_environment(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, versions = timeline(ledger_conn, tmp_path)
+    monkeypatch.setenv(chromie.ENV_SCRATCH_DSN, scratch_dsn)
+    code, out, err = _run(capsys, "timewalk", str(versions[-1]), "--dsn", db_dsn)
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out.splitlines()[-1].startswith("✅ The rebuilt schema matches")
+
+
+def test_timewalk_to_the_baseline_says_nothing_was_replayed(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    base, _ = timeline(ledger_conn, tmp_path)
+    code, out, err = _timewalk(capsys, base, db_dsn, scratch_dsn)
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out.splitlines() == [
+        f"ℹ️ Timewalk to ledger version {base} from the schema dump of version {base}.",
+        f"ℹ️ Nothing to replay — no ledger row after the schema dump of version {base}.",
+        f"ℹ️ Comparing with the fingerprint at ledger version {base}.",
+        f"✅ The rebuilt schema matches the fingerprint recorded at version {base}.",
+    ]
+
+
+def test_timewalk_to_a_version_without_a_fingerprint_compares_nothing(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, versions = timeline(ledger_conn, tmp_path)
+    code, out, err = _timewalk(capsys, versions[0], db_dsn, scratch_dsn)
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out.splitlines()[-1] == (
+        f"ℹ️ No fingerprint recorded at version {versions[0]}: the rebuilt schema was not compared."
+    )
+
+
+def test_timewalk_json_shape(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    base, versions = timeline(ledger_conn, tmp_path)
+    code, out, err = _timewalk(capsys, versions[-1], db_dsn, scratch_dsn, "--format", "json")
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert json.loads(out) == {
+        "version": versions[-1],
+        "dump_version": base,
+        "replayed": [
+            {"version": v, "changeset": "app_later", "label": label, "source": "archive"}
+            for v, label in zip(versions, LATER_LABELS, strict=True)
+        ],
+        "skipped": [],
+        "fingerprint_version": versions[-1],
+        "differences": [],
+    }
+
+
+def test_timewalk_lists_a_difference_and_exits_1(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    _out_of_band(ledger_conn, "ALTER TABLE nozdormu_test.users ADD COLUMN nickname text")
+    more = Changeset("app_more", [Step("more", "CREATE TABLE nozdormu_test.more (id integer)")])
+    (entry,) = nozdormu.apply(ledger_conn, more, on_drift="warn")
+    code, out, err = _timewalk(capsys, entry.version, db_dsn, scratch_dsn)
+    assert code == chromie.EXIT_FINDING
+    assert out.splitlines()[-1] == "-  column  nozdormu_test.users.nickname"
+    assert out.splitlines()[-2] == (f"ℹ️ Comparing with the fingerprint at ledger version {entry.version}.")
+    assert err == "❌ Rebuild differs: 1 difference.\n"
+
+
+def test_timewalk_json_lists_a_difference(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    _out_of_band(ledger_conn, "ALTER TABLE nozdormu_test.users ADD COLUMN nickname text")
+    more = Changeset("app_more", [Step("more", "CREATE TABLE nozdormu_test.more (id integer)")])
+    (entry,) = nozdormu.apply(ledger_conn, more, on_drift="warn")
+    code, out, _ = _timewalk(capsys, entry.version, db_dsn, scratch_dsn, "--format", "json")
+    assert code == chromie.EXIT_FINDING
+    assert json.loads(out)["differences"] == [
+        {"kind": "column", "name": "nozdormu_test.users.nickname", "change": "removed"}
+    ]
+
+
+def test_timewalk_exits_1_for_an_accepted_row_and_lists_it(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, versions = timeline(ledger_conn, tmp_path)
+    legacy = Changeset("app_legacy", [Step("legacy", "SELECT 1", check="SELECT true")])
+    (entry,) = nozdormu.apply(ledger_conn, legacy, accept=["legacy"])
+    code, out, err = _timewalk(capsys, entry.version, db_dsn, scratch_dsn)
+    assert code == chromie.EXIT_FINDING
+    assert [line.split() for line in out.splitlines()][-3][-4:] == ["app_legacy", "legacy", "skipped", "(accepted)"]
+    assert err == "⚠️ 1 failed or accepted row left out: the rebuilt schema may differ from the recorded one.\n"
+
+
+def test_timewalk_json_lists_a_skipped_row_with_its_reason(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    legacy = Changeset("app_legacy", [Step("legacy", "SELECT 1", check="SELECT true")])
+    (entry,) = nozdormu.apply(ledger_conn, legacy, accept=["legacy"])
+    code, out, _ = _timewalk(capsys, entry.version, db_dsn, scratch_dsn, "--format", "json")
+    assert code == chromie.EXIT_FINDING
+    assert json.loads(out)["skipped"] == [
+        {"version": entry.version, "changeset": "app_legacy", "label": "legacy", "reason": "accepted"}
+    ]
+
+
+def test_timewalk_does_not_count_a_skipped_caverns_row(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    own = record_row(ledger_conn, Step("later_own", "SELECT 'a later release'"), changeset="caverns")
+    code, out, err = _timewalk(capsys, own, db_dsn, scratch_dsn)
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out.splitlines()[-2].split()[-4:] == ["caverns", "later_own", "skipped", "(caverns)"]
+
+
+def test_timewalk_replays_a_row_from_a_changeset_directory(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    directory, step = _step_directory(tmp_path, "SELECT 1")
+    version = record_row(ledger_conn, step)  # written by hand: nothing archived its SQL
+    code, _, err = _timewalk(capsys, version, db_dsn, scratch_dsn)  # without the directory the row is refused
+    assert (code, "boom" in err) == (chromie.EXIT_USAGE, True)
+    code, out, err = _timewalk(capsys, version, db_dsn, scratch_dsn, "--changeset", str(directory))
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out.splitlines()[-2].split() == [str(version), "app_later", "boom", "changeset"]
+
+
+def test_timewalk_of_a_failing_step_is_a_finding(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    directory, step = _step_directory(tmp_path, BOOM)
+    version = record_row(ledger_conn, step)
+    code, out, err = _timewalk(capsys, version, db_dsn, scratch_dsn, "--changeset", str(directory))
+    assert (code, out) == (chromie.EXIT_FINDING, "")
+    assert err.splitlines()[:2] == [f"❌ Step failed: boom (ledger version {version})", "22012: division by zero"]
+    assert scratch_dsn not in err
+
+
+def test_timewalk_of_a_failing_step_prints_nothing_on_stdout_in_json(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    directory, step = _step_directory(tmp_path, BOOM)
+    version = record_row(ledger_conn, step)
+    argv = ("--changeset", str(directory), "--format", "json")
+    code, out, err = _timewalk(capsys, version, db_dsn, scratch_dsn, *argv)
+    assert (code, out) == (chromie.EXIT_FINDING, "")
+    assert err.startswith(f"❌ Step failed: boom (ledger version {version})\n22012: division by zero")
+
+
+def test_timewalk_names_the_scratch_database_when_it_cannot_connect(
+    ledger_conn: Any, scratch_dsn: str, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, versions = timeline(ledger_conn, tmp_path)
+    absent = scratch_dsn.replace("caverns_test_scratch", "caverns_test_absent")
+    code, out, err = _timewalk(capsys, versions[-1], db_dsn, absent)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert err.startswith("❌ cannot connect to the scratch database: ")
+    assert absent not in err and "password" not in err
+
+
+def test_timewalk_refuses_the_source_as_the_scratch_database(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, versions = timeline(ledger_conn, tmp_path)
+    code, out, err = _timewalk(capsys, versions[-1], db_dsn, db_dsn)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "the scratch database is the source database" in err
+
+
+def test_timewalk_of_an_unknown_version_is_a_usage_error(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, versions = timeline(ledger_conn, tmp_path)
+    code, out, _ = _timewalk(capsys, versions[-1] + 100, db_dsn, scratch_dsn)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+
+
+def test_timewalk_without_a_scratch_connection_string_is_a_usage_error(
+    ledger_conn: Any, db_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(chromie.ENV_SCRATCH_DSN, raising=False)
+    code, out, err = _run(capsys, "timewalk", "3", "--dsn", db_dsn)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "No scratch connection string" in err and chromie.ENV_SCRATCH_DSN in err
+
+
+def test_timewalk_of_a_missing_changeset_directory_is_a_usage_error(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, out, err = _timewalk(capsys, 3, db_dsn, scratch_dsn, "--changeset", str(tmp_path / "missing"))
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "missing" in err
+
+
+def test_timewalk_never_echoes_a_connection_string(
+    ledger_conn: Any, scratch_conn: Any, scratch_dsn: str, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unreachable = make_conninfo(scratch_dsn, dbname="caverns_no_such_database")
+    code, out, err = _timewalk(capsys, 3, db_dsn, unreachable)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "cannot connect" in err and unreachable not in err and scratch_dsn not in err
+
+
+@pytest.mark.parametrize("version", ["0", "-1", "two"])
+def test_timewalk_refuses_a_version_that_is_not_a_positive_integer(version: str) -> None:
+    with pytest.raises(SystemExit) as raised:
+        chromie.main(["timewalk", version])
+    assert raised.value.code == chromie.EXIT_USAGE
+
+
+# --- show ----------------------------------------------------------------------------------
+
+
+def _show(capsys: pytest.CaptureFixture[str], version: int, db_dsn: str, *argv: str) -> tuple[int, str, str]:
+    return _run(capsys, "show", str(version), "--dsn", db_dsn, *argv)
+
+
+def test_show_prints_the_sql_verbatim_and_nothing_else(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, versions = timeline(ledger_conn, tmp_path)
+    code, out, err = _show(capsys, versions[2], db_dsn)  # a step that carries the no-transaction marker line
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out == f"{LATER_SQL[2]}\n"
+    code, out, err = _show(capsys, versions[1], db_dsn)
+    assert (code, out, err) == (chromie.EXIT_OK, f"{LATER_SQL[1]}\n", "")
+
+
+def test_show_prints_an_own_step_from_caverns_own_changeset(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    code, out, err = _show(capsys, 1, db_dsn)
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out == nozdormu.own_changeset().steps[0].sql.rstrip("\n") + "\n"
+    assert "CREATE TABLE" in out and not out.startswith(("ℹ", "✅"))
+
+
+def test_show_json_shape(ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, versions = timeline(ledger_conn, tmp_path)
+    code, out, err = _show(capsys, versions[0], db_dsn, "--format", "json")
+    assert (code, err) == (chromie.EXIT_OK, "")
+    shown = json.loads(out)
+    assert list(shown) == ["version", "changeset", "label", "checksum", "outcome", "source", "sql"]
+    assert shown == {
+        "version": versions[0],
+        "changeset": "app_later",
+        "label": "email",
+        "checksum": LATER.steps[0].checksum,
+        "outcome": "applied",
+        "source": "archive",
+        "sql": LATER.steps[0].sql,
+    }
+
+
+def test_show_json_of_an_own_step_has_the_changeset_source(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    code, out, _ = _show(capsys, 1, db_dsn, "--format", "json")
+    shown = json.loads(out)
+    assert (code, shown["changeset"], shown["label"], shown["source"]) == (
+        chromie.EXIT_OK,
+        "caverns",
+        "ledger",
+        "changeset",
+    )
+
+
+@pytest.mark.parametrize("format_", ["text", "json"])
+def test_show_of_a_row_without_archived_sql_exits_2_with_nothing_on_stdout(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], format_: str
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    version = record_row(ledger_conn, Step("manual", "SELECT 1"))
+    code, out, err = _show(capsys, version, db_dsn, "--format", format_)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert err == (
+        f"❌ Version {version} (changeset app_later, step manual) has no archived SQL"
+        " — the row predates the step archive.\n"
+    )
+
+
+@pytest.mark.parametrize("format_", ["text", "json"])
+def test_show_of_an_unknown_version_exits_2(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], format_: str
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    code, out, err = _show(capsys, 1_000_000, db_dsn, "--format", format_)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "1000000" in err
+
+
+def test_show_without_an_installed_ledger_exits_2(
+    ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = _show(capsys, 1, db_dsn)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "install" in err
+
+
+def test_show_never_echoes_a_connection_string(
+    ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unreachable = make_conninfo(db_dsn, dbname="caverns_no_such_database")
+    code, out, err = _show(capsys, 1, unreachable)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "cannot connect" in err and unreachable not in err and db_dsn not in err
+
+
+@pytest.mark.parametrize("version", ["0", "-1", "two"])
+def test_show_refuses_a_version_that_is_not_a_positive_integer(version: str) -> None:
+    with pytest.raises(SystemExit) as raised:
+        chromie.main(["show", version])
+    assert raised.value.code == chromie.EXIT_USAGE

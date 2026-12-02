@@ -1,8 +1,9 @@
 """Chromie, the command line: argument parsing, connection configuration and command dispatch.
 
-Input: the command line and the `CAVERNS_DSN` environment variable. Output: console lines and an exit
-code (0 success, 1 a finding, 2 a usage or environment error). This module holds command flow only; the
-work lives in the component modules. Contract: `caverns_of_time/README.md`.
+Input: the command line and the `CAVERNS_DSN` environment variable (`timewalk` also reads `CAVERNS_SCRATCH_DSN`).
+Output: console lines (`show`: the SQL alone) and an exit code (0 success, 1 a finding, 2 a usage or environment
+error). This module holds command flow only; the work lives in the component modules. Contract:
+`caverns_of_time/README.md`.
 """
 
 from __future__ import annotations
@@ -11,19 +12,20 @@ import argparse
 import json
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
-from caverns_of_time import console, epochs, infinite, murozond, nozdormu
-from caverns_of_time.errors import CavernsError
+from caverns_of_time import console, epochs, infinite, murozond, nozdormu, timewalking
+from caverns_of_time.errors import CavernsError, TimewalkFailed
 from caverns_of_time.nozdormu import Connection
 
 __all__ = ["main"]
 
 ENV_DSN = "CAVERNS_DSN"
+ENV_SCRATCH_DSN = "CAVERNS_SCRATCH_DSN"
 EXIT_OK = 0
 EXIT_FINDING = 1
 EXIT_USAGE = 2
@@ -46,15 +48,23 @@ class UsageError(Exception):
     """A usage or environment problem; the CLI reports it and exits with code 2."""
 
 
-def _non_negative_int(text: str) -> int:
-    """An argparse type: an integer of 0 or more."""
-    try:
-        value = int(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
-    if value < 0:
-        raise argparse.ArgumentTypeError(f"{text!r} is negative")
-    return value
+def _integer_from(minimum: int) -> Callable[[str], int]:
+    """An argparse type: an integer of *minimum* or more."""
+
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+        if value < minimum:
+            raise argparse.ArgumentTypeError(f"{text!r} is less than {minimum}")
+        return value
+
+    return parse
+
+
+_non_negative_int = _integer_from(0)
+_positive_int = _integer_from(1)
 
 
 def _table_name(text: str) -> tuple[str, str]:
@@ -123,16 +133,38 @@ def build_parser() -> argparse.ArgumentParser:
     delete_epoch.add_argument("--dry-run", action="store_true", help="report what would be deleted, delete nothing")
     delete_epoch.add_argument("--yes", action="store_true", help="skip the confirmation (required unattended)")
     delete_epoch.set_defaults(handler=_delete_epoch)
+    walk = commands.add_parser(
+        "timewalk", parents=[_common], help="rebuild the schema as of a ledger version in a scratch database"
+    )
+    walk.add_argument("version", metavar="VERSION", type=_positive_int, help="the ledger version to rebuild")
+    walk.add_argument(
+        "--scratch-dsn",
+        help=f"connection string of the empty scratch database (default: the {ENV_SCRATCH_DSN} variable)",
+    )
+    walk.add_argument(
+        "--changeset",
+        dest="changesets",
+        action="append",
+        metavar="DIRECTORY",
+        help="a changeset directory that supplies the steps the archive lacks (repeatable)",
+    )
+    walk.set_defaults(handler=_timewalk)
+    show = commands.add_parser("show", parents=[_common], help="show the archived SQL of a ledger row")
+    show.add_argument("version", metavar="VERSION", type=_positive_int, help="the ledger version to show")
+    show.set_defaults(handler=_show)
     return parser
 
 
-def resolve_dsn(argument: str | None, environ: Mapping[str, str]) -> str | None:
-    """Return the connection string: the argument, else `CAVERNS_DSN`, else None."""
-    return argument or environ.get(ENV_DSN) or None
+def resolve_dsn(argument: str | None, environ: Mapping[str, str], variable: str = ENV_DSN) -> str | None:
+    """Return the connection string: the argument, else the environment *variable* (`CAVERNS_DSN`), else None."""
+    return argument or environ.get(variable) or None
 
 
-def connect(dsn: str) -> _ClosableConnection:
-    """Open a psycopg 3 connection (autocommit off); the message never contains the connection string."""
+def connect(dsn: str, *, target: str | None = None) -> _ClosableConnection:
+    """Open a psycopg 3 connection (autocommit off); the message never contains the connection string.
+
+    *target* names the database in the failure message when it is not the main one (the scratch database).
+    """
     try:
         import psycopg
     except ImportError as exc:
@@ -140,7 +172,7 @@ def connect(dsn: str) -> _ClosableConnection:
     try:
         return psycopg.connect(dsn)
     except psycopg.Error as exc:
-        raise UsageError(f"cannot connect: {exc}") from None
+        raise UsageError(f"cannot connect{f' to {target}' if target else ''}: {exc}") from None
 
 
 def _utc(moment: datetime) -> str:
@@ -227,6 +259,11 @@ def _risk_cell(classification: murozond.Classification) -> str:
 _CHANGE_SYMBOLS = {"added": "+", "removed": "-", "changed": "~"}
 
 
+def _difference_rows(differences: Sequence[infinite.Difference]) -> list[tuple[str, str, str]]:
+    """The (symbol, kind, name) line of each schema difference."""
+    return [(_CHANGE_SYMBOLS[d.change], d.kind, d.name) for d in differences]
+
+
 def _drift(args: argparse.Namespace, connection: Connection) -> int:
     """`chromie drift`: the live schema against the last recorded fingerprint; 1 when anything differs."""
     if args.directory is None and args.changeset:
@@ -250,7 +287,7 @@ def _drift(args: argparse.Namespace, connection: Connection) -> int:
         return code
     version = result.fingerprint_version
     console.info(f"Comparing with the fingerprint at ledger version {version} (schemas: {', '.join(result.schemas)}).")
-    rows = [(_CHANGE_SYMBOLS[d.change], d.kind, d.name) for d in result.differences]
+    rows = _difference_rows(result.differences)
     rows += [("~", "step", f"{name}/{label}: recorded applied, check now false") for name, label, _ in disagreements]
     console.table(None, rows)
     if found:
@@ -429,6 +466,101 @@ def _delete_epoch(args: argparse.Namespace, connection: Connection) -> int:
             console.success(
                 f"Deleted epoch {e.name} ({_plural(_row_count(e), 'row')} in {_plural(len(e.tables), 'table')})."
             )
+    return EXIT_OK
+
+
+def _timewalk_json(result: timewalking.Timewalk) -> dict[str, object]:
+    return {
+        "version": result.version,
+        "dump_version": result.dump_version,
+        "replayed": [
+            {"version": r.entry.version, "changeset": r.entry.changeset, "label": r.entry.label, "source": r.source}
+            for r in result.replayed
+        ],
+        "skipped": [
+            {"version": s.entry.version, "changeset": s.entry.changeset, "label": s.entry.label, "reason": s.reason}
+            for s in result.skipped
+        ],
+        "fingerprint_version": result.fingerprint_version,
+        "differences": [asdict(d) for d in result.differences],
+    }
+
+
+def _timewalk_rows(result: timewalking.Timewalk) -> list[tuple[int, str, str, str]]:
+    """The replayed and the skipped rows in version order: (version, changeset, label, what became of it)."""
+    rows = [(r.entry, r.source) for r in result.replayed] + [(s.entry, f"skipped ({s.reason})") for s in result.skipped]
+    return [(e.version, e.changeset, e.label, fate) for e, fate in sorted(rows, key=lambda row: row[0].version)]
+
+
+def _timewalk(args: argparse.Namespace, connection: Connection) -> int:
+    """`chromie timewalk`: rebuild the schema as of a ledger version in a scratch database and compare it with the
+    fingerprint recorded there; 1 for a difference, a failed or accepted row left out, or a replay failure."""
+    scratch_dsn = resolve_dsn(args.scratch_dsn, os.environ, ENV_SCRATCH_DSN)
+    if scratch_dsn is None:
+        raise UsageError(f"No scratch connection string — pass --scratch-dsn or set {ENV_SCRATCH_DSN}.")
+    changesets = [_directory_changeset(directory, None) for directory in args.changesets or ()]
+    scratch = connect(scratch_dsn, target="the scratch database")
+    try:
+        result = timewalking.timewalk(connection, scratch, args.version, changesets=changesets)
+    except TimewalkFailed as exc:  # before main's CavernsError path: a replay failure is a finding, not usage
+        console.error(f"Step failed: {exc.label} (ledger version {exc.version})\n{exc.reason}")
+        console.warning("The scratch database is left as the failure left it.")
+        return EXIT_FINDING
+    finally:
+        scratch.close()
+    left_out = [s for s in result.skipped if s.reason in (timewalking.SKIPPED_FAILED, timewalking.SKIPPED_ACCEPTED)]
+    code = EXIT_FINDING if result.differences or left_out else EXIT_OK
+    if args.format == "json":
+        console.emit_json(_timewalk_json(result))
+        return code
+    version = result.version
+    console.info(f"Timewalk to ledger version {version} from the schema dump of version {result.dump_version}.")
+    rows = _timewalk_rows(result)
+    if rows:
+        console.table(["VERSION", "CHANGESET", "LABEL", "REPLAYED"], rows, right=[0])
+    else:
+        console.info(f"Nothing to replay — no ledger row after the schema dump of version {result.dump_version}.")
+    if left_out:
+        console.warning(
+            f"{_plural(len(left_out), 'failed or accepted row')} left out:"
+            " the rebuilt schema may differ from the recorded one."
+        )
+    if result.fingerprint_version is None:
+        console.info(f"No fingerprint recorded at version {version}: the rebuilt schema was not compared.")
+        return code
+    console.info(f"Comparing with the fingerprint at ledger version {result.fingerprint_version}.")
+    console.table(None, _difference_rows(result.differences))
+    if result.differences:
+        console.error(f"Rebuild differs: {_plural(len(result.differences), 'difference')}.")
+    else:
+        console.success(f"The rebuilt schema matches the fingerprint recorded at version {version}.")
+    return code
+
+
+def _show(args: argparse.Namespace, connection: Connection) -> int:
+    """`chromie show`: the SQL of a ledger row's step, as stored; 2 when none is archived or supplied."""
+    shown = timewalking.show(connection, args.version)
+    entry = shown.entry
+    if shown.sql is None:
+        console.error(
+            f"Version {entry.version} (changeset {entry.changeset}, step {entry.label}) has no archived SQL"
+            " — the row predates the step archive."
+        )
+        return EXIT_USAGE
+    if args.format == "json":
+        console.emit_json(
+            {
+                "version": entry.version,
+                "changeset": entry.changeset,
+                "label": entry.label,
+                "checksum": entry.checksum,
+                "outcome": entry.outcome,
+                "source": shown.source,
+                "sql": shown.sql,
+            }
+        )
+    else:
+        console.text(shown.sql)
     return EXIT_OK
 
 

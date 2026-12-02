@@ -13,21 +13,26 @@ import secrets
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import psycopg
 import psycopg2
 import pytest
-from psycopg.conninfo import conninfo_to_dict
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from caverns_of_time import _connection
+from caverns_of_time.nozdormu import Changeset, Step, apply, baseline, history, install
 
 DSN_VARIABLE = "CAVERNS_TEST_DSN"
 REQUIRE_DB_VARIABLE = "CAVERNS_REQUIRE_DB"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
-DB_FIXTURES = {"db_dsn", "db_conn", "ledger_conn", "second_conn"}
+DB_FIXTURES = {"db_dsn", "db_conn", "ledger_conn", "second_conn", "scratch_conn", "scratch_dsn"}
 DB_MARKER = "db"
 LEDGER_DRIVERS = {"psycopg": psycopg, "psycopg2": psycopg2}
+# The throwaway database `scratch_conn` creates beside the test database and drops after each test.
+SCRATCH_DATABASE = "caverns_test_scratch"
 # Schemas the ledger tests create objects in, dropped around each test: `caverns` is Caverns' own,
 # `nozdormu_test` is where the test changesets build their tables.
 LEDGER_TEST_DROPS = (
@@ -38,7 +43,8 @@ LEDGER_TEST_DROPS = (
 RUNNER_GRANTS = (
     "GRANT USAGE ON SCHEMA caverns TO {role}",
     "GRANT SELECT, INSERT ON caverns.ledger, caverns.fingerprint, caverns.epoch, caverns.epoch_source,"
-    " caverns.epoch_row, caverns.epoch_deletion, caverns.acknowledgement, caverns.drift TO {role}",
+    " caverns.epoch_row, caverns.epoch_deletion, caverns.acknowledgement, caverns.drift,"
+    " caverns.step_archive, caverns.schema_dump TO {role}",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON caverns.epoch_table TO {role}",
     "GRANT DELETE ON caverns.epoch_row TO {role}",
 )
@@ -198,6 +204,45 @@ def second_conn(request: pytest.FixtureRequest, ledger_conn: Any, db_dsn: str) -
         conn.close()
 
 
+@contextmanager
+def _admin_connection(dsn: str) -> Iterator[psycopg.Connection]:
+    """An autocommit connection to the test instance, for the statements that cannot run in a transaction."""
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        yield admin
+
+
+@pytest.fixture
+def scratch_conn(request: pytest.FixtureRequest, ledger_conn: Any, db_dsn: str) -> Iterator[Any]:
+    """A non-autocommit connection, on the driver of `ledger_conn`, to an empty throwaway database for Timewalking.
+
+    The database `SCRATCH_DATABASE` is created on the local test instance (the guarded `db_dsn`, its database name
+    replaced) before the test, dropped first if a crashed run left it, and dropped with `FORCE` after. It depends
+    on `ledger_conn`, so its connection is closed before that one's schema drops.
+    """
+    driver = LEDGER_DRIVERS[request.node.callspec.params["ledger_conn"]]
+    name = sql.Identifier(SCRATCH_DATABASE)
+    drop = sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(name)
+    with _admin_connection(db_dsn) as admin:
+        admin.execute(drop)
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(name))
+    conn = None
+    try:
+        conn = driver.connect(make_conninfo(db_dsn, dbname=SCRATCH_DATABASE))
+        yield conn
+    finally:
+        if conn is not None:
+            conn.close()
+        with _admin_connection(db_dsn) as admin:
+            admin.execute(drop)
+
+
+@pytest.fixture
+def scratch_dsn(scratch_conn: Any, db_dsn: str) -> str:
+    """The connection string of the throwaway database `scratch_conn` created: the guarded `db_dsn`, its database name
+    replaced, for a test that drives `chromie timewalk`."""
+    return make_conninfo(db_dsn, dbname=SCRATCH_DATABASE)
+
+
 def wait_for_a_waiting_lock(conn: Any) -> None:
     """Block until one session waits for Caverns' advisory lock (seen from *conn*), or fail after WAIT_SECONDS."""
     deadline = time.monotonic() + WAIT_SECONDS
@@ -251,3 +296,93 @@ def throwaway_roles(conn: Any, *kinds: tuple[str, str]) -> Iterator[tuple[str, .
             failures += _execute_each(conn, (f"DROP OWNED BY {role}", f"DROP ROLE IF EXISTS {role}"))
     if failures:
         raise failures[0]
+
+
+# --- the Timewalking fixtures shared by test_timewalking and test_chromie ---------------------
+
+TOKEN = "fixture"  # pg_dump writes a random token here
+# What `pg_dump --schema-only --no-owner --no-privileges --format=plain` writes (PostgreSQL 18), in short: it sets
+# session settings (also `search_path`, to empty) that a restore must not leave behind.
+DUMP = f"""--
+-- PostgreSQL database dump
+--
+
+\\restrict {TOKEN}
+
+SET statement_timeout = 0;
+SET check_function_bodies = false;
+SET client_encoding = 'UTF8';
+SELECT pg_catalog.set_config('search_path', '', false);
+
+CREATE SCHEMA nozdormu_test;
+
+CREATE TABLE nozdormu_test.users (
+    id integer NOT NULL,
+    name text
+);
+
+ALTER TABLE ONLY nozdormu_test.users
+    ADD CONSTRAINT users_pkey PRIMARY KEY (id);
+
+\\unrestrict {TOKEN}
+"""
+# The database the dump describes, as the baseline finds it.
+SOURCE_SQL = "CREATE SCHEMA nozdormu_test; CREATE TABLE nozdormu_test.users (id integer PRIMARY KEY, name text)"
+NO_TRANSACTION = "-- caverns:no-transaction"
+BASE = Changeset("app", [Step("users", "SELECT 1 /* the baseline's step; never run */")])
+LATER = Changeset(
+    "app_later",
+    [
+        Step("email", "ALTER TABLE nozdormu_test.users ADD COLUMN email text"),
+        Step("orders", "CREATE TABLE nozdormu_test.orders (id integer PRIMARY KEY, total integer)"),
+        Step(
+            "orders_idx", f"{NO_TRANSACTION}\nCREATE INDEX CONCURRENTLY orders_by_total ON nozdormu_test.orders (total)"
+        ),
+    ],
+)
+INSERT_ROW_SQL = (
+    "INSERT INTO caverns.ledger (changeset, label, checksum, outcome, fingerprint, caverns_version)"
+    " VALUES (%s, %s, %s, %s, %s, 'test') RETURNING version"
+)
+
+
+def query(conn: Any, sql: str, params: tuple[Any, ...] | None = None) -> list[tuple[Any, ...]]:
+    """Rows of a read, with the transaction it opened ended: Caverns wants a connection with no open work."""
+    with conn.cursor() as cursor:
+        cursor.execute(sql, params)
+        rows = [tuple(row) for row in cursor.fetchall()]
+    conn.commit()
+    return rows
+
+
+def execute(conn: Any, sql: str, params: tuple[Any, ...] | None = None) -> None:
+    """Run a statement and commit."""
+    with conn.cursor() as cursor:
+        cursor.execute(sql, params)
+    conn.commit()
+
+
+def write_dump(directory: Path, text: str = DUMP) -> Path:
+    """A plain-format dump file in *directory*; its path."""
+    path = directory / "baseline.sql"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def record_row(conn: Any, step: Step, changeset: str = "app_later", outcome: str = "applied") -> int:
+    """Write a ledger row by hand, without running or archiving its step: what a row from before the archive is.
+
+    A `baseline` row gets a fingerprint hash (the ledger requires one) but no row in `caverns.fingerprint`.
+    """
+    fingerprint = "0" * 64 if outcome == "baseline" else None
+    ((version,),) = query(conn, INSERT_ROW_SQL, (changeset, step.label, step.checksum, outcome, fingerprint))
+    return int(version)
+
+
+def timeline(conn: Any, directory: Path) -> tuple[int, list[int]]:
+    """Install, baseline an existing schema with its dump and apply `LATER`: the baseline's version, the steps'."""
+    install(conn)
+    execute(conn, SOURCE_SQL)
+    entry = baseline(conn, BASE, dump=write_dump(directory))
+    apply(conn, LATER)
+    return entry.version, [e.version for e in reversed(history(conn, changeset=LATER.name))]

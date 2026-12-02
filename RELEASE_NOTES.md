@@ -4,6 +4,49 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
 
 ## v0.1.0 — in development
 
+### Phase 6 — Timewalking
+
+A recorded past that can be rebuilt: every step's SQL and the baseline's schema dump are kept, and a scratch
+database is brought to any ledger version. **Upgrade:** run `install()` once, as the schema's owner (own steps
+`archive` and `schema_dump`), and grant runner roles `SELECT, INSERT` on `caverns.step_archive` and
+`caverns.schema_dump`.
+
+- `caverns.step_archive` (own step `archive`, append-only) keeps the SQL of each step a ledger row records, keyed by its
+  checksum, for `apply`, `accept`, a failed step and `baseline`; the check SQL is not kept and earlier rows are not
+  backfilled.
+- `baseline(..., dump=None)` takes a `pathlib.Path` to a plain-format, schema-only `pg_dump` file and stores it
+  verbatim in `caverns.schema_dump` (own step `schema_dump`, append-only), at the baseline's last row. Refused
+  (`BaselineRefused`) before anything is written: an unreadable, custom-format or non-UTF-8 file, data (`COPY`,
+  `INSERT`), `CREATE SUBSCRIPTION`, a user mapping, a `caverns` schema, a role switch (`SET ROLE`,
+  `SET SESSION AUTHORIZATION`, the generic `SET session_authorization` and a quoted `"role"`, `RESET` of any; `pg_dump --use-set-session-authorization` is not supported) or a
+  psql command other than the `\restrict` and `\unrestrict` lines of `pg_dump` 18. Recommended: `pg_dump --schema-only --no-owner --no-privileges
+  --no-subscriptions --exclude-schema=caverns --format=plain`. A dump is kept for good and is not redacted: it must
+  not carry secrets.
+- `timewalking.timewalk(source, scratch, version, *, changesets=())` rebuilds the schema as it was at a ledger version in
+  a scratch database the consumer creates: it restores the latest dump at or before the version, then replays each
+  `applied` row after it from the step archive (else from a supplied changeset of the same checksum), one transaction
+  per step. `failed`, `accepted` and Caverns' own rows are skipped and listed. The source is only read (one read-only
+  REPEATABLE READ transaction). Refused with every reason in one `TimewalkRefused`, before the scratch database is
+  touched: no dump, a `baseline` row after the dump without its own, a row with no SQL, a scratch database that is the
+  source or not empty. A step whose SQL the database rejects raises `TimewalkFailed` and leaves the scratch database as
+  it is; any other error (a lost connection, a terminated backend) propagates. `LedgerNotInstalled` until every own step is applied, for
+  `baseline(dump=)` too.
+  `timewalking.record_dump(connection, version, path)` attaches a dump, once, to the last row of a `baseline` run taken
+  without one (an earlier row of the run is refused, naming the last row).
+  New exceptions `VersionNotFound`, `TimewalkRefused` and `TimewalkFailed`.
+- A timewalk compares the rebuilt schema, as `drift` compares, with the fingerprint recorded at exactly the version
+  (`Timewalk.fingerprint_version`, `Timewalk.differences`; none recorded there compares nothing). `chromie timewalk
+  VERSION [--scratch-dsn DSN] [--changeset DIRECTORY ...]` (`CAVERNS_SCRATCH_DSN` when no `--scratch-dsn`; here
+  `--changeset` takes a directory, not a name) prints the rows replayed and skipped and the comparison; exit 0 for a
+  rebuild with no difference, or nothing compared, 1 for a difference, a skipped `failed` or `accepted` row or a
+  failed replay, 2 for usage, environment or a refusal.
+- `timewalking.show(connection, version, *, changesets=())` returns an `ArchivedStep(entry, sql, source)`: the ledger row
+  at the version and the SQL of its step, from the step archive, else from a supplied changeset or Caverns' own
+  changeset (its early steps predate the archive); `sql` and `source` are `None` for a row from before the archive.
+  Read-only. `chromie show VERSION` prints the SQL as stored (no redaction), undecorated; `--format json` prints
+  `version`, `changeset`, `label`, `checksum`, `outcome`, `source` and `sql`; exit 0 shown, 2 for an unknown version, a
+  refusal or a row with no archived SQL. The remaining `chromie` commands follow.
+
 ### Phase 5 — Murozond
 
 The destructive-change guard, and what a run does about drift:

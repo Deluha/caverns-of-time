@@ -6,7 +6,7 @@ Module map, components, the consumer boundary, packaging and the tech stack.
 
 | Path | Holds |
 |---|---|
-| `caverns_of_time/` | The package: one module per component, behind an explicit public surface (`caverns_of_time/README.md`); exceptions live in one shared module, `caverns_of_time/errors.py`; `chromie.py` is the CLI entry, `console.py` the console helpers, `murozond.py` the SQL risk classifier (pure, no database), and `_connection.py`, `_fingerprint.py` and `_sql.py` (the SQL lexer and statement splitter) the shared private modules beside `errors` |
+| `caverns_of_time/` | The package: one module per component, behind an explicit public surface (`caverns_of_time/README.md`); exceptions live in one shared module, `caverns_of_time/errors.py`; `chromie.py` is the CLI entry, `console.py` the console helpers, `murozond.py` the SQL risk classifier (pure, no database), `timewalking.py` the rebuild of a past schema, and `_connection.py`, `_dump.py` (the baseline dump's reader, scanner and writer), `_fingerprint.py` and `_sql.py` (the SQL lexer and statement splitter) the shared private modules beside `errors` |
 | `dev_tools/` | Verify command, checkers, the test-database command; stdlib only, never shipped (`dev_tools/README.md`) |
 | `tests/` | The only test location; database fixtures in `tests/conftest.py` (`tests/README.md`) |
 | `.claude/` | Guidance machinery: settings, agents, hooks, path rules, the development skill and the command skills |

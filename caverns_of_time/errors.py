@@ -93,3 +93,34 @@ class EpochNotFound(CavernsError):
 
 class EpochRefused(CavernsError):
     """An epoch operation was refused: a table or key that cannot be tracked, or an epoch that cannot be used."""
+
+
+class VersionNotFound(CavernsError):
+    """No ledger row has the version asked for; `version` is that version."""
+
+    def __init__(self, version: int) -> None:
+        self.version = version
+        super().__init__(f"no ledger row has version {version}")
+
+
+class TimewalkRefused(CavernsError):
+    """A timewalk or a dump attachment was refused before anything was written to the scratch database or the
+    ledger; `reasons` holds every reason found."""
+
+    def __init__(self, reasons: Sequence[str]) -> None:
+        self.reasons = tuple(reasons)
+        super().__init__(f"the timewalk is refused: {'; '.join(self.reasons)}")
+
+
+class TimewalkFailed(CavernsError):
+    """The replay failed at ledger `version`, the step `label` (or `"schema dump"`); `reason` is the database's
+    error as `SQLSTATE: message`. The scratch database is left as the failure left it."""
+
+    def __init__(self, version: int, label: str, reason: str) -> None:
+        self.version = version
+        self.label = label
+        self.reason = reason
+        super().__init__(
+            f"the timewalk failed at {label!r} (ledger version {version}): {reason}; "
+            "the scratch database is left as it is"
+        )

@@ -88,8 +88,8 @@ changed outside the timeline. The first consumer is not the design target.
 | 2 — Chromie and Infinite | Merged | [#3](https://github.com/Deluha/caverns-of-time/pull/3) |
 | 3 — Epochs | Merged | [#4](https://github.com/Deluha/caverns-of-time/pull/4) |
 | 4 — Hardening | Merged | [#7](https://github.com/Deluha/caverns-of-time/pull/7) |
-| 5 — Murozond | In review | [#8](https://github.com/Deluha/caverns-of-time/pull/8) |
-| 6 — Timewalking | Not started | |
+| 5 — Murozond | Merged | [#8](https://github.com/Deluha/caverns-of-time/pull/8) |
+| 6 — Timewalking | In review | [#9](https://github.com/Deluha/caverns-of-time/pull/9) |
 | 7 — Chromie write commands | Not started | |
 | 8 — First consumer adoption and release | Not started | |
 
@@ -319,6 +319,24 @@ stored, and what a baseline taken before this phase does; who creates the scratc
 named to Timewalking (a second connection string — *proposed*); the refusals of R3; how a step with no
 archived SQL is replayed; the `timewalk` and `show` output and exit codes; how archived SQL that carries a
 secret is handled (R15).
+
+Sign-off decisions (owner, 2026-12-02: T1–T12 confirmed as proposed; T13 after the phase review):
+
+| # | Item | Decision |
+|---|---|---|
+| T1 | Step archive (R1) | New own step `archive` (eighth of `caverns`): append-only `caverns.step_archive (checksum text PRIMARY KEY CHECK (checksum ~ '^[0-9a-f]{64}$'), sql text NOT NULL, recorded_at timestamptz NOT NULL DEFAULT clock_timestamp())`, revoked from `PUBLIC`; the ledger is unchanged and joins it by checksum. Written in the transaction of every ledger row (`applied`, `accepted`, `failed`, `baseline`) with `ON CONFLICT (checksum) DO NOTHING`. The check is not archived. No backfill of earlier rows. |
+| T2 | Baseline dump (R2) | New own step `schema_dump` (ninth): append-only `caverns.schema_dump (version bigint PRIMARY KEY REFERENCES caverns.ledger, dump text NOT NULL, checksum text NOT NULL hex64, recorded_at, recorded_by)`, revoked from `PUBLIC`. `baseline(..., dump=None)` takes a `pathlib.Path` (a bare `str` refused), stored in the baseline's transaction at its last row's version. A plain-format, schema-only UTF-8 dump; refused (`BaselineRefused`) when it holds `COPY` or `INSERT`, `CREATE SUBSCRIPTION`, a user mapping, a `caverns` schema, or a psql `\` command other than `\restrict` / `\unrestrict`, scanned with Murozond's lexer. Documented: `pg_dump --schema-only --no-owner --no-privileges --no-subscriptions --exclude-schema=caverns`. |
+| T3 | Baseline taken before this phase | `timewalking.record_dump(conn, version, path)` attaches a dump, once, to a `baseline` row without one; any other row is refused. A timewalk to the baseline's version checks it against the baseline's fingerprint. |
+| T4 | Scratch database (R3) | The consumer creates it; Caverns never creates or drops a database. Named by a second connection. Refused when not empty (a schema other than `public` and the system schemas, an object in `public`, an extension other than `plpgsql`) or when it is the source (same `current_database()` and `pg_postmaster_start_time()`). |
+| T5 | Replay | The source is read in one read-only REPEATABLE READ transaction. From the latest dump at or before the version, restored on the scratch database, every `applied` row of a consumer changeset after the dump through the version is replayed in version order, one transaction per step (autocommit for a no-transaction step). A `baseline` row after the dump without its own dump refuses the run. Skipped and listed: `failed`, `accepted` (its effect was present without Caverns running it) and Caverns' own rows. |
+| T6 | No archived SQL | The SQL comes from the archive, else from a supplied changeset's step of the same checksum (Caverns' own changeset always supplied). A row with neither refuses the run before the scratch database is touched, naming the versions. |
+| T7 | Comparison | The scratch database's fingerprint over the recorded schemas is compared, as drift compares, with the fingerprint recorded at exactly the version; none recorded there is reported and nothing is compared. |
+| T8 | Library API | New module `timewalking`: `timewalk(source, scratch, version, *, changesets=()) -> Timewalk` (`version`, `dump_version`, `replayed`, `skipped` of (entry, reason), `fingerprint_version` or `None`, `differences`); `show(conn, version, *, changesets=()) -> ArchivedStep` (`entry`, `sql` or `None`, `source` `"archive"` / `"changeset"` / `None`); `record_dump`. New exceptions `VersionNotFound`, `TimewalkRefused` (`.reasons`), `TimewalkFailed` (`.version`, `.label`; the scratch database is left as it is). |
+| T9 | `chromie timewalk VERSION` | `--scratch-dsn` (else `CAVERNS_SCRATCH_DSN`), `--changeset DIRECTORY` repeatable (named after the directory). Text: a `VERSION CHANGESET LABEL REPLAYED` table (`archive`, `changeset`, `skipped (accepted)`), then the comparison as `drift` prints it. Exit 0 rebuilt with no difference or nothing to compare; 1 a difference, a skipped row or a replay failure; 2 usage, environment or refusal. |
+| T10 | `chromie show VERSION` | Text: the SQL verbatim on stdout, undecorated. JSON: `version`, `changeset`, `label`, `checksum`, `outcome`, `source`, `sql`. Exit 0 shown; 2 an unknown version or no SQL archived or supplied (the message says the row predates the archive). |
+| T11 | Secrets (R15) | SQL and dumps are stored verbatim for good, no redaction. The README states that step SQL and dumps must not carry secrets, that both tables are revoked from `PUBLIC` and that `show` prints the SQL as stored. |
+| T12 | Tests and commits | A fixture creates a throwaway database on the local test instance only and drops it after. Commits as the table above; commits 1 and 2 pin the new own steps' checksums. |
+| T13 | Review amendment (owner, 2026-12-02) | T9: exit 1 for a skipped `failed` or `accepted` row only; a skipped Caverns row never changes the consumer schema and exits 0. T3: `record_dump` accepts only the last row of a baseline run (the changeset's highest `baseline` version; a changeset has one baseline run). T2: a dump holding `SET` or `RESET` of `ROLE` or `SESSION AUTHORIZATION`, in any spelling, is refused too (the scratch session would replay as another role); a `set_config` call is not detected. |
 
 ### Phase 7 — Chromie write commands
 
