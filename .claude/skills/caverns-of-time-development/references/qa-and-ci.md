@@ -28,11 +28,12 @@ Claude Code sessions add guards from `.claude/settings.json` (not git hooks — 
 |---|---|---|
 | `.claude/hooks/session-start.sh` | session start, cloud sessions only (`CAVERNS_SKIP_DEV_SETUP=1` skips it) | Installs the `dev` extra and the git hooks (skipped while the files that decide the install are unchanged), starts the Docker daemon and the test instance, exports `CAVERNS_TEST_DSN` |
 | `.claude/hooks/post_edit_check.py` | after every `.py` or `.md` edit | `.py`: `ruff check` on the file + `dev_tools/check_conventions.py`; `.md`: `dev_tools/check_guidance_integrity.py`; a failure is fed back to the model, at most 60 lines; fails open |
-| `.claude/hooks/stop_check.py` | before the session stops, when files are uncommitted | The fast checkers (`dev_tools/check_conventions.py`, `dev_tools/check_guidance_integrity.py`, `ruff check .`); a failure blocks the stop once with at most 60 lines, then lets it through; fails open; never runs the test suite — the verify stays the done gate |
+| `.claude/hooks/stop_check.py` | when a response ends with files uncommitted | The fast checkers (`dev_tools/check_conventions.py`, `dev_tools/check_guidance_integrity.py`, `ruff check .`); a failure blocks the stop once per turn with at most 60 lines, then lets it through; fails open; never runs the test suite — the verify stays the done gate |
 | `permissions.ask` | before an edit to the guidance machinery and CI: `CLAUDE.md`, `.claude/settings.json`, `.claude/agents/`, `.claude/hooks/`, `.github/workflows/`, `.pre-commit-config.yaml`, `.gitleaks.toml` | Forces a confirmation prompt — the mechanical half of the CLAUDE.md "Ask first" list |
-| `permissions.deny` | a `Read` of `.env*`, `*.pem`, `*.pfx`, `*.key`, `*.p12`, `.pgpass`, `pg_service.conf`; the `Explore` agent | Keeps secret files out of the session context; `Explore` bypasses `reader` |
+| `permissions.deny` | a `Read` of `.env*`, `*.pem`, `*.pfx`, `*.key`, `*.p12`, and `.pgpass`, `pg_service.conf`, `.pg_service.conf` in the repo or the home directory; the `Explore` agent | Keeps secret files out of the session context; `Explore` bypasses `reader` |
 | `permissions.allow` | the verify, the checkers, the test-database command, `pytest`, `ruff check`, `mypy`, read-only `git` | Runs the routine checks without a prompt |
-| `autoCompactWindow` | the context reaches 200 000 tokens | Compacts earlier than the default; what a compaction keeps is stated in `CLAUDE.md` (Compact instructions) |
+| `autoCompactWindow` | every session | Auto-compaction works from a 200 000-token window, whatever the model's context size; what a compaction keeps is stated in `CLAUDE.md` (Compact instructions) |
+| cloud environment `caverns-of-time-dev` | a cloud session's container is built | Its setup script preinstalls the `dev` extra, the pre-commit hook environments and the `postgres:18` image (network: package registries only); the session-start hook still starts Docker and the test instance; the script is edited in the environment's settings, not in the repo |
 
 ## verify
 

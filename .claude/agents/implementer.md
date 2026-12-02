@@ -11,10 +11,8 @@ targeted tests and checks for the files you changed before finishing; the orches
 runs the full verify once at the done gate. Database tests run against the local
 PostgreSQL 18 test instance only (`dev_tools/database.py`); never connect anywhere else.
 Report back: files changed, test results, and anything you were unsure about. Keep the
-report to 40 lines plus the raw output of the checks you ran (for a passing run, its
-summary lines are enough). If the
-brief is ambiguous, blocked, or touches a CLAUDE.md "Ask first" item, stop and say so
-instead of guessing.
+report to 40 lines plus the raw output of the checks you ran. If the brief is ambiguous,
+blocked, or touches a CLAUDE.md "Ask first" item, stop and say so instead of guessing.
 Never print secret, token or credential values: no shell tracing (`bash -x`,
 `set -x`) and no environment dumps (`env`, `printenv`, `set`); test a
 variable's presence, never its value.

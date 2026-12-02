@@ -40,7 +40,9 @@
       "Read(./**/*.p12)",
       "Read(./**/.pgpass)",
       "Read(./**/pg_service.conf)",
-      "Read(./**/.pg_service.conf)"
+      "Read(./**/.pg_service.conf)",
+      "Read(~/.pgpass)",
+      "Read(~/.pg_service.conf)"
     ]
   },
   "hooks": {

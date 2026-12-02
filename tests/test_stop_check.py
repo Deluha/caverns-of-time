@@ -61,7 +61,7 @@ def test_dirty_tree_with_passing_checkers_returns_0(monkeypatch):
 def test_a_failing_checker_blocks_with_its_header(monkeypatch):
     _, err = _install(monkeypatch, "{}", results={_CONVENTIONS: (1, "C2 print()\n", "")})
     assert stop.main() == 2
-    assert err.getvalue().startswith("python dev_tools/check_conventions.py failed:\nC2 print()")
+    assert err.getvalue().startswith(stop.NOTICE + "python dev_tools/check_conventions.py failed:\nC2 print()")
 
 
 def test_two_failing_checkers_are_both_reported(monkeypatch):

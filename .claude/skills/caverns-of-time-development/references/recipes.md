@@ -81,7 +81,8 @@ criteria and never the author's reasoning.
    append-only ledger, R7 docs, R8 real database tests) and what NOT to touch (⚑ items, public
    signatures, the ledger schema).
 5. **Verify / acceptance criteria** — the commands to run and the expected result.
-6. **Report** — files changed, verify output, and any deviation or uncertainty (flag, don't guess); at most 40 lines plus raw check output (each agent file states its cap).
+6. **Report** — files changed, verify output, and any deviation or uncertainty (flag, don't guess), within the
+   report cap the agent's own file states.
 
 **Reader guardrails:**
 

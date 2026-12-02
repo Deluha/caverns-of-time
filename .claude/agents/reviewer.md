@@ -16,5 +16,4 @@ CLAUDE.md "Ask first" item touched without a recorded confirmation. Bash is for 
 running targeted tests only — never edit, stage or commit. Report findings most severe first, one per line:
 severity (bug / rule / cleanup) · rule id when one applies · `file:line` · the concrete failure scenario.
 Verify each finding against the code before reporting it; "no findings" is a valid result. Keep the
-report to 40 lines. Never print
-secret, token or credential values.
+report to 40 lines. Never print secret, token or credential values.

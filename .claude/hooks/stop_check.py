@@ -1,4 +1,4 @@
-"""Stop hook: run the fast checkers once before the session stops.
+"""Stop hook: run the fast checkers once when a response ends.
 
 With uncommitted files in the repo, runs the convention checker, the
 guidance-integrity checker and ruff; a failure exits 2 so Claude Code hands the
@@ -23,6 +23,8 @@ CHECKS: tuple[tuple[str, ...], ...] = (
     ("dev_tools/check_guidance_integrity.py",),
     ("-m", "ruff", "check", "."),
 )
+# The checkers cover the whole repo, so a failure may sit in a file this session never touched.
+NOTICE = "Fix failures in files this session changed; report the others to the user, do not edit them.\n"
 
 
 def already_blocked(raw: str) -> bool:
@@ -39,7 +41,7 @@ def failures() -> str:
     report = ""
     for arguments in CHECKS:
         result = shared.run([sys.executable, *arguments])
-        if result.returncode == 0 or "No module named ruff" in result.stderr:
+        if result.returncode == 0 or ("ruff" in arguments and "No module named ruff" in result.stderr):
             continue
         report += f"python {' '.join(arguments)} failed:\n{result.stdout}{result.stderr}"
     return report
@@ -53,7 +55,7 @@ def main() -> int:
     except Exception:
         return 0
     if report:
-        sys.stderr.write(shared.cap(report))
+        sys.stderr.write(NOTICE + shared.cap(report, shared.MAX_LINES - 1))
         return 2
     return 0
 
