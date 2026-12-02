@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from caverns_of_time import __version__
+from caverns_of_time import __version__, _dump
 from caverns_of_time._connection import (
     DEFAULT_LOCK_TIMEOUT,
     EPOCHS_EXISTS_SQL,
@@ -474,6 +474,23 @@ CREATE OR REPLACE TRIGGER step_archive_no_truncate BEFORE TRUNCATE ON caverns.st
     FOR EACH STATEMENT EXECUTE FUNCTION caverns.append_only();
 """
 _ARCHIVE_EXISTS_SQL = "SELECT to_regclass('caverns.step_archive') IS NOT NULL"
+# WARNING: this statement ships with the release: never edit it once released; its checksum is recorded
+# in every consumer's ledger. A change to the schema dump is a new step of the own changeset (hard rule 6).
+_SCHEMA_DUMP_DDL_SQL = """
+CREATE TABLE IF NOT EXISTS caverns.schema_dump (
+    version     bigint      PRIMARY KEY REFERENCES caverns.ledger (version),
+    dump        text        NOT NULL,
+    checksum    text        NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}$'),
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    recorded_by text        NOT NULL DEFAULT current_user
+);
+REVOKE ALL ON caverns.schema_dump FROM PUBLIC;
+CREATE OR REPLACE TRIGGER schema_dump_no_update_delete BEFORE UPDATE OR DELETE ON caverns.schema_dump
+    FOR EACH ROW EXECUTE FUNCTION caverns.append_only();
+CREATE OR REPLACE TRIGGER schema_dump_no_truncate BEFORE TRUNCATE ON caverns.schema_dump
+    FOR EACH STATEMENT EXECUTE FUNCTION caverns.append_only();
+"""
+_SCHEMA_DUMP_EXISTS_SQL = "SELECT to_regclass('caverns.schema_dump') IS NOT NULL"
 _OWN_CHANGESET = Changeset(
     _OWN_CHANGESET_NAME,
     [
@@ -485,6 +502,7 @@ _OWN_CHANGESET = Changeset(
         Step("acknowledgement", _ACKNOWLEDGEMENT_DDL_SQL, check=_ACKNOWLEDGEMENT_EXISTS_SQL),
         Step("drift", _DRIFT_DDL_SQL, check=_DRIFT_EXISTS_SQL),
         Step("archive", _ARCHIVE_DDL_SQL, check=_ARCHIVE_EXISTS_SQL),
+        Step("schema_dump", _SCHEMA_DUMP_DDL_SQL, check=_SCHEMA_DUMP_EXISTS_SQL),
     ],
 )
 
@@ -517,6 +535,7 @@ _INSERT_DRIFT_SQL = (
 _INSERT_ARCHIVE_SQL = (
     "INSERT INTO caverns.step_archive (checksum, sql) VALUES (%s, %s) ON CONFLICT (checksum) DO NOTHING"
 )
+_INSERT_SCHEMA_DUMP_SQL = "INSERT INTO caverns.schema_dump (version, dump, checksum) VALUES (%s, %s, %s)"
 
 _ON_DRIFT_REFUSE = "refuse"
 _ON_DRIFT_WARN = "warn"
@@ -841,6 +860,26 @@ def _archive_steps(cursor: Cursor, steps: Sequence[Step]) -> None:
         return
     for step in steps:
         cursor.execute(_INSERT_ARCHIVE_SQL, (step.checksum, step.sql))
+
+
+def _record_dump(cursor: Cursor, version: int, dump: str) -> None:
+    """Store *dump* verbatim, with its checksum, at ledger *version*: the one writer of `caverns.schema_dump`."""
+    cursor.execute(_INSERT_SCHEMA_DUMP_SQL, (version, dump, _dump.checksum(dump)))
+
+
+def _read_dump(path: object) -> str:
+    """The text of the baseline's dump file, scanned; `BaselineRefused` (naming the file, not its text) if unusable."""
+    if not isinstance(path, Path):
+        raise ChangesetError(f"dump must be a pathlib.Path, not a {type(path).__name__}; wrap the path in Path(...)")
+    try:
+        text = _dump.read(path)
+    except ValueError as error:
+        raise BaselineRefused(f"cannot use dump {path.name!r}: {error}") from error
+    except OSError as error:
+        raise BaselineRefused(f"cannot read dump {path.name!r}: {error.strerror or type(error).__name__}") from error
+    if found := _dump.problems(text):
+        raise BaselineRefused(f"dump {path.name!r} cannot be restored: {'; '.join(found)}")
+    return text
 
 
 def _record_fingerprint(cursor: Cursor, entry: LedgerEntry) -> None:
@@ -1307,6 +1346,7 @@ def baseline(
     *,
     through: str | None = None,
     schemas: Collection[str] | None = None,
+    dump: Path | None = None,
 ) -> LedgerEntry:
     """Record an existing database as the starting point of *changeset*; nothing is executed.
 
@@ -1318,13 +1358,28 @@ def baseline(
     *through* is `applied`; a step added before it later is `before_baseline`. Refused (`BaselineRefused`)
     when the changeset already has ledger rows or a named schema does not exist, and with `CavernsError` on a
     standby or a read-only session.
+
+    *dump* is a plain-format, schema-only `pg_dump` file (a `pathlib.Path`; `ChangesetError` for anything else,
+    a bare string included), stored verbatim in `caverns.schema_dump` at the last row's version, in the same
+    transaction, for Timewalking to restore. Read and scanned before anything is written; `BaselineRefused` when
+    it is unreadable, custom-format or not UTF-8, holds data (`COPY`, `INSERT`), a subscription, a user mapping, a
+    `caverns` schema or a psql command other than `\\restrict` / `\\unrestrict`, or when `caverns.schema_dump` does
+    not exist yet (run `install()`). The dump is kept for good: it must not carry secrets.
     """
     check_connection(connection)
     check_writable(connection)
     _reject_reserved(changeset)
     steps = _baseline_steps(changeset, through)
     named = named_schemas(schemas)
+    text = None if dump is None else _read_dump(dump)
     with read_only(connection) as cursor:
+        if text is not None:
+            cursor.execute(_SCHEMA_DUMP_EXISTS_SQL)
+            exists = cursor.fetchone()
+            if exists is None or not exists[0]:
+                raise BaselineRefused(
+                    "caverns.schema_dump does not exist (an earlier release's install): call install() first"
+                )
         _require_installed(cursor)
     with transaction(connection) as cursor:
         lock(cursor)
@@ -1335,5 +1390,7 @@ def baseline(
             entry = _insert(cursor, changeset.name, step, _OUTCOME_BASELINE, fingerprint=fingerprint.hash)
         _archive_steps(cursor, steps)
         record(cursor, entry.version, fingerprint)
+        if text is not None:
+            _record_dump(cursor, entry.version, text)
     _log.info("baseline of changeset %s at step %s: ledger version %d", entry.changeset, entry.label, entry.version)
     return entry

@@ -15,6 +15,7 @@ difference of two epochs and their deletion), and Murozond, the classifier of de
 | `__init__.py` | `__version__`, read from the installed distribution's metadata |
 | `errors.py` | The exception types, all in one module |
 | `_connection.py` | Shared private plumbing, not a component: the `Connection` and `Cursor` protocols, the connection guard and the writable check (`check_connection`, `check_writable`), the transaction helpers, the advisory lock every Caverns write takes (`ADVISORY_LOCK_KEY`, `lock`; `session_lock` for a REPEATABLE READ `transaction` or an `autocommit` statement, whose failed release is a `CavernsError`), `autocommit` (a cursor with autocommit on and a session `lock_timeout`, both restored, for a step that runs outside a transaction) and its lock timeout (`DEFAULT_LOCK_TIMEOUT`, `set_lock_timeout`), the SQLSTATE reader `sqlstate`, the name, limit and lock timeout validation (`validate_name`, `validate_limit`, `validate_lock_timeout`), the pinned search path and settings (`pin_search_path`, `pin_output_settings`, `pin_definition_settings`), the one-statement check runner and the collection-of-names guard |
+| `_dump.py` | Shared private baseline-dump reading, not a component: `read` (a plain-format dump file as UTF-8 text), `restorable` (without the `\restrict` lines), `problems` (what a restore may not run), `checksum`; no database access |
 | `_fingerprint.py` | Shared private fingerprint machinery, not a component: `Fingerprint`, the catalog queries, the document and its hash, the default, watched and missing schemas, `Difference`, `restrict` and `compare`, and the storage of fingerprints in `caverns.fingerprint` (`record`, `latest`) |
 | `_sql.py` | Shared private SQL reading, not a component: the lexer and the splitter of SQL text into statements of tokens (`split`, `Statement`, `Token`, `Kind`); no database access |
 | `console.py` | The console helpers: status lines with their icons, tables and JSON, the confirmation prompt (`confirm`, `interactive`); the only module that prints or reads |
@@ -44,12 +45,12 @@ for it. Such a step must hold exactly one statement (`ChangesetError` otherwise,
 comments are not statements). The marker is part of the SQL, so the checksum covers it and the ledger is unchanged.
 
 **Nozdormu, the ledger.** Every recorded change is a row of `caverns.ledger`. Caverns creates it itself:
-`install(connection)` applies Caverns' own changeset (named `caverns`, eight steps: `ledger`, then `fingerprint`,
+`install(connection)` applies Caverns' own changeset (named `caverns`, nine steps: `ledger`, then `fingerprint`,
 the table of recorded fingerprints, then `epochs`, the epoch tables, then `privileges`, below, then `fingerprint_server`,
-the fingerprint table's `server_version` column, then `acknowledgement`, the table of acknowledged risky steps, then `drift`, the table of drift a run proceeded past, then `archive`, the table of step SQL) and records each step as a ledger row, in the same transaction as its DDL.
+the fingerprint table's `server_version` column, then `acknowledgement`, the table of acknowledged risky steps, then `drift`, the table of drift a run proceeded past, then `archive`, the table of step SQL, then `schema_dump`, the table of baseline dumps) and records each step as a ledger row, in the same transaction as its DDL.
 Installing again writes nothing and returns `[]`. Until the ledger exists, reading it behaves as an empty
 ledger; that is how the own changeset bootstraps. A database installed before the `fingerprint`, the `epochs`, the
-`privileges`, the `fingerprint_server`, the `acknowledgement`, the `drift` or the `archive` step existed lacks its row: call `install()` again after upgrading, which applies each missing step
+`privileges`, the `fingerprint_server`, the `acknowledgement`, the `drift`, the `archive` or the `schema_dump` step existed lacks its row: call `install()` again after upgrading, which applies each missing step
 as a pending step; until then `preflight`, `apply` and `baseline` raise `LedgerNotInstalled` (`history` needs only
 the ledger table and keeps working), and so do the epoch functions until `epochs` is applied. `drift` raises it before
 the `fingerprint` step; before the `epochs` step it does so only given a changeset (its `preflight` runs first):
@@ -70,7 +71,7 @@ that inherits its privileges is accepted. The grants a role needs to run `apply`
 ```sql
 GRANT USAGE ON SCHEMA caverns TO runner;
 GRANT SELECT, INSERT ON caverns.ledger, caverns.fingerprint, caverns.epoch, caverns.epoch_source,
-    caverns.epoch_row, caverns.epoch_deletion, caverns.acknowledgement, caverns.drift, caverns.step_archive TO runner;
+    caverns.epoch_row, caverns.epoch_deletion, caverns.acknowledgement, caverns.drift, caverns.step_archive, caverns.schema_dump TO runner;
 GRANT SELECT, INSERT, UPDATE, DELETE ON caverns.epoch_table TO runner;  -- the mutable registry
 GRANT DELETE ON caverns.epoch_row TO runner;                           -- `delete` removes a deleted epoch's rows
 ```
@@ -263,7 +264,7 @@ did not exist when they ran). It is append-only like the ledger (triggers reject
 `install()` once after upgrading, as the schema's owner; it applies `archive`. Until then `preflight`, `apply` and
 `baseline` raise `LedgerNotInstalled`, and a runner role needs the grant above on `caverns.step_archive`.
 
-**Nozdormu, baseline.** `baseline(connection, changeset, *, through=None, schemas=None)` adopts a database
+**Nozdormu, baseline.** `baseline(connection, changeset, *, through=None, schemas=None, dump=None)` adopts a database
 that already holds a changeset's effects. It writes one `baseline` row per step from the first through the `through` step (default the last), in
 changeset order, each with its own step's checksum and the same fingerprint hash, and executes nothing; from
 then on every step up to and including `through` is `applied`, the later ones follow the normal rules, and a
@@ -273,6 +274,30 @@ covers every schema except `pg_*`, `information_schema` and `caverns`, never an 
 named schema that does not exist is refused. The baseline also stores the fingerprint in
 `caverns.fingerprint`, in the same transaction, once, at the version of the last baseline row (the `through`
 step's), which makes its schemas the watched schemas.
+
+**The baseline dump.** `dump` is a `pathlib.Path` (a bare `str`, or anything else, is a `ChangesetError`) to a
+plain-format, schema-only `pg_dump` file, which Timewalking restores to rebuild the database as it was at the
+baseline. Recommended: `pg_dump --schema-only --no-owner --no-privileges --no-subscriptions --exclude-schema=caverns
+--format=plain`. The file is read and scanned, before anything is written, with the lexer Murozond uses; the
+`\restrict` and `\unrestrict` lines `pg_dump` 18 writes (a whole line, `\restrict KEY`) are the only psql commands
+accepted, and they are not part of what a restore runs. `BaselineRefused`, naming the file's name and never its text,
+when the file cannot be read, is a custom-format dump (`PGDMP`) or is not UTF-8, or when a statement is data (`COPY`,
+`INSERT`), `CREATE SUBSCRIPTION`, `CREATE USER MAPPING` or `ALTER USER MAPPING`, `CREATE SCHEMA caverns`, any other psql
+`\` command, or an unterminated quote or comment; each is listed with its statement's number (`statement 12: COPY (data)`).
+It is also refused, with nothing written, when `caverns.schema_dump` does not exist yet (the own step
+`schema_dump` is applied by `install()`): call `install()` first. Without `dump` the baseline behaves as before; until
+`install()` has applied `schema_dump`, `baseline` without a dump raises `LedgerNotInstalled`, as for any own step.
+
+`caverns.schema_dump`, created by the own step `schema_dump`, holds the dump: `version` (primary key, references
+`caverns.ledger`), `dump` (the file's text verbatim, restrict lines and line endings included), `checksum` (SHA-256
+hex of its UTF-8 bytes, 64 lowercase hex digits, a check), `recorded_at` (default `clock_timestamp()`) and
+`recorded_by` (default `current_user`). It is written in the baseline's transaction, at the last baseline row's version.
+It is append-only like the ledger (triggers reject UPDATE, DELETE and TRUNCATE through `caverns.append_only()`) and
+revoked from `PUBLIC`. **A dump is kept for good and stored as it is, with no redaction: it must not carry secrets**
+(for example a default value, a comment or a function body that holds one); only the schema's owner and the roles
+granted `SELECT` on the table can read it. **Upgrade:** run `install()` once after upgrading, as the schema's owner;
+a runner role needs `SELECT, INSERT` on `caverns.schema_dump` (the grants above). No function or command reads the
+table in this release: query it.
 
 **Infinite, the fingerprint.** `infinite.fingerprint(connection, *, schemas=None)` reads the shape of a
 database's schemas from the system catalogs, in one read-only transaction that writes nothing and is always
@@ -705,10 +730,10 @@ With nothing found: `✅ No drift — the live schema matches the fingerprint at
   and `version`, the failed row's ledger version; its `__cause__` is the driver's error), a plain
   `CavernsError` (its `__cause__` is the step's error) when a failed step cannot be recorded, and the
   errors of `preflight`. A run that writes rows stores a fingerprint and, with `on_drift="warn"`, logs drift warnings and records the drift (see apply).
-- `baseline(connection, changeset, *, through=None, schemas=None) -> LedgerEntry`: the `through` step's row (one
+- `baseline(connection, changeset, *, through=None, schemas=None, dump=None) -> LedgerEntry`: the `through` step's row (one
   row is written per step up to it). Raises
-  `BaselineRefused` (the changeset has rows; a named schema that does not exist) and `ChangesetError` (a
-  `through` the changeset lacks, a bare string for `schemas`, an empty `schemas`). It stores the fingerprint.
+  `BaselineRefused` (the changeset has rows; a named schema that does not exist; a `dump` that is unusable, see the baseline dump, or while `caverns.schema_dump` does not exist) and `ChangesetError` (a
+  `through` the changeset lacks, a bare string for `schemas`, an empty `schemas`, a `dump` that is not a `pathlib.Path`). It stores the fingerprint and, given `dump`, the dump.
 - `infinite.fingerprint(connection, *, schemas=None) -> Fingerprint`: `Fingerprint(schemas, document, hash, server_version)`, a
   frozen dataclass of the sorted, unique schema names (a tuple), the document, its SHA-256 hex and the server's
   `server_version_num` read in the same transaction (`int | None`: None only for a row recorded before the

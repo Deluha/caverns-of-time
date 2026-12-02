@@ -10,6 +10,14 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   checksum, for `apply`, `accept`, a failed step and `baseline`; the check SQL is not kept and earlier rows are not
   backfilled. **Upgrade:** run `install()` once, as the schema's owner, and grant `SELECT, INSERT` on
   `caverns.step_archive` to runner roles.
+- `baseline(..., dump=None)` takes a `pathlib.Path` to a plain-format, schema-only `pg_dump` file and stores it
+  verbatim in `caverns.schema_dump` (own step `schema_dump`, append-only), at the baseline's last row. Refused
+  (`BaselineRefused`) before anything is written: an unreadable, custom-format or non-UTF-8 file, data (`COPY`,
+  `INSERT`), `CREATE SUBSCRIPTION`, a user mapping, a `caverns` schema or a psql command other than the `\restrict`
+  and `\unrestrict` lines of `pg_dump` 18. Recommended: `pg_dump --schema-only --no-owner --no-privileges
+  --no-subscriptions --exclude-schema=caverns --format=plain`. A dump is kept for good and is not redacted: it must
+  not carry secrets. **Upgrade:** run `install()` once, as the schema's owner, and grant `SELECT, INSERT` on
+  `caverns.schema_dump` to runner roles.
 
 ### Phase 5 — Murozond
 
