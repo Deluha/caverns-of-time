@@ -368,6 +368,22 @@ def test_a_row_inside_a_baseline_run_is_refused_naming_the_last_row(ledger_conn:
     )
 
 
+def test_a_row_inside_a_dumpless_baseline_run_is_refused_even_after_another_changesets_dump(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    run = Changeset("other_run", [Step("a", "SELECT 1"), Step("b", "SELECT 2"), Step("c", "SELECT 3")])
+    baseline(ledger_conn, run)
+    _, middle, last = (entry.version for entry in reversed(history(ledger_conn, changeset=run.name)))
+
+    with pytest.raises(TimewalkRefused) as refused:
+        timewalk(ledger_conn, scratch_conn, middle)
+
+    assert refused.value.reasons == (
+        f"version {middle} is inside a baseline run: only its last row ({last}) can be rebuilt",
+    )
+
+
 def test_a_version_before_the_dump_is_refused(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
     timeline(ledger_conn, tmp_path)
     with pytest.raises(TimewalkRefused, match="no schema dump at or before version 1 "):

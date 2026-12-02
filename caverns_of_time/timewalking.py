@@ -141,7 +141,7 @@ _SCRATCH_DATABASE_SQL = (
     " UNION ALL SELECT 6, 'casts', array_agg(castsource::regtype::text || ' to ' || casttarget::regtype::text"
     " ORDER BY castsource::regtype::text, casttarget::regtype::text) FROM pg_cast WHERE oid >= 16384"
     " UNION ALL SELECT 7, 'procedural languages', array_agg(lanname::text ORDER BY lanname) FROM pg_language"
-    " WHERE oid >= 16384 AND lanname <> 'plpgsql' AND NOT EXISTS ("
+    " WHERE oid >= 16384 AND NOT EXISTS ("
     "SELECT 1 FROM pg_depend WHERE classid = 'pg_language'::regclass AND objid = pg_language.oid AND deptype = 'e')"
     " UNION ALL SELECT 8, 'access methods', array_agg(amname::text ORDER BY amname) FROM pg_am WHERE oid >= 16384"
     " UNION ALL SELECT 9, 'transforms', array_agg(trftype::regtype::text ORDER BY trftype::regtype::text)"
@@ -272,10 +272,10 @@ def _plan(
     Rows at or before the dump are neither replayed nor skipped.
     """
     version = source.entries[-1].version
+    if source.run_last not in (None, version):
+        inside = f"version {version} is inside a baseline run: only its last row ({source.run_last}) can be rebuilt"
+        return [], [], [inside]
     if source.dump is None:
-        if source.run_last not in (None, version):
-            inside = f"version {version} is inside a baseline run: only its last row ({source.run_last}) can be rebuilt"
-            return [], [], [inside]
         return [], [], [f"no schema dump at or before version {version} (baseline with dump=, or record_dump)"]
     dump_version = source.dump[0]
     replay: list[tuple[Replayed, Step]] = []
@@ -425,7 +425,7 @@ def timewalk(
     search object or conversion; an extension other than `plpgsql`, a foreign data wrapper, a foreign server, a
     publication, an event trigger, a user-created cast, a procedural language no extension owns, a user-created
     access method, a transform or a default privilege; nothing else is looked at). A baseline row inside a baseline
-    run, with no dump at or before it, is refused naming the run's last row. `LedgerNotInstalled` unless every own
+    run is refused naming the run's last row, and only that reason. `LedgerNotInstalled` unless every own
     step is applied (before `install()`, or on an install of an earlier release), `VersionNotFound` for a version no
     row has, `ChangesetError` for a *version* that is not a positive integer or *changesets* that is not a collection
     of `Changeset` values, `CavernsError` for a scratch database on a standby or in a read-only session.

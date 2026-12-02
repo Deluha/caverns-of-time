@@ -561,8 +561,9 @@ row skipped).
 
 *Refusals.* Everything is decided, from the source's snapshot and read-only queries of the scratch database, before
 anything is written to the scratch database, and every reason found goes into one `TimewalkRefused` (`.reasons`, a
-tuple of strings, all in the message): no dump at or before `version` ("baseline with dump=, or record_dump"; for a `baseline` row that is not the last
-of its run, `version V is inside a baseline run: only its last row (L) can be rebuilt`); a
+tuple of strings, all in the message): no dump at or before `version` ("baseline with dump=, or record_dump"); a
+`baseline` row that is not the last of its run (whatever dumps exist), refused alone with
+`version V is inside a baseline run: only its last row (L) can be rebuilt`; a
 `baseline` row after the dump without a dump of its own (the baseline of another changeset, taken later, needs
 `record_dump`); an `applied` row with neither archived SQL nor a supplied step of its checksum (naming its version,
 changeset and label); a scratch database that is the source (the same `current_database()` and
