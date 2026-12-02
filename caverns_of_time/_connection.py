@@ -19,7 +19,6 @@ from caverns_of_time.errors import CavernsError, ChangesetError
 
 __all__ = [
     "ADVISORY_LOCK_KEY",
-    "ARCHIVE_EXISTS_SQL",
     "DEFAULT_LOCK_TIMEOUT",
     "EPOCHS_EXISTS_SQL",
     "LEDGER_EXISTS_SQL",
@@ -29,7 +28,6 @@ __all__ = [
     "OUTCOME_BASELINE",
     "OUTCOME_FAILED",
     "OWN_CHANGESET_NAME",
-    "SCHEMA_DUMP_EXISTS_SQL",
     "Connection",
     "Cursor",
     "autocommit",
@@ -132,8 +130,6 @@ OUTCOME_BASELINE = "baseline"
 # True only when the own table exists. Used by the own step that creates it (nozdormu) and by the components that
 # read it, which refuse with it before that step ran.
 LEDGER_EXISTS_SQL = "SELECT to_regclass('caverns.ledger') IS NOT NULL"
-ARCHIVE_EXISTS_SQL = "SELECT to_regclass('caverns.step_archive') IS NOT NULL"
-SCHEMA_DUMP_EXISTS_SQL = "SELECT to_regclass('caverns.schema_dump') IS NOT NULL"
 # True only when all five epoch tables exist. Used by the `epochs` own step's check (nozdormu) and by the epoch
 # functions (`epochs`), which refuse with it before that step ran.
 EPOCHS_EXISTS_SQL = (

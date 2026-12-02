@@ -336,7 +336,7 @@ Sign-off decisions (owner, 2026-12-02: T1–T12 confirmed as proposed; T13 after
 | T10 | `chromie show VERSION` | Text: the SQL verbatim on stdout, undecorated. JSON: `version`, `changeset`, `label`, `checksum`, `outcome`, `source`, `sql`. Exit 0 shown; 2 an unknown version or no SQL archived or supplied (the message says the row predates the archive). |
 | T11 | Secrets (R15) | SQL and dumps are stored verbatim for good, no redaction. The README states that step SQL and dumps must not carry secrets, that both tables are revoked from `PUBLIC` and that `show` prints the SQL as stored. |
 | T12 | Tests and commits | A fixture creates a throwaway database on the local test instance only and drops it after. Commits as the table above; commits 1 and 2 pin the new own steps' checksums. |
-| T13 | Review amendment (owner, 2026-12-02) | T9: exit 1 for a skipped `failed` or `accepted` row only; a skipped Caverns row never changes the consumer schema and exits 0. T3: `record_dump` accepts only the last row of a baseline run (the row its fingerprint is recorded at). T2: a dump holding `SET ROLE` or `SET SESSION AUTHORIZATION` is refused too (the scratch session would replay as another role). |
+| T13 | Review amendment (owner, 2026-12-02) | T9: exit 1 for a skipped `failed` or `accepted` row only; a skipped Caverns row never changes the consumer schema and exits 0. T3: `record_dump` accepts only the last row of a baseline run (the changeset's highest `baseline` version; a changeset has one baseline run). T2: a dump holding `SET` or `RESET` of `ROLE` or `SESSION AUTHORIZATION`, in any spelling, is refused too (the scratch session would replay as another role); a `set_config` call is not detected. |
 
 ### Phase 7 — Chromie write commands
 

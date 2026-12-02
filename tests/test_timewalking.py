@@ -349,6 +349,25 @@ def test_a_baseline_without_a_dump_is_refused(ledger_conn: Any, scratch_conn: An
     )
 
 
+def test_a_row_inside_a_baseline_run_is_refused_naming_the_last_row(ledger_conn: Any, scratch_conn: Any) -> None:
+    install(ledger_conn)
+    run = Changeset("app_run", [Step("a", "SELECT 1"), Step("b", "SELECT 2"), Step("c", "SELECT 3")])
+    baseline(ledger_conn, run)
+    first, middle, last = (entry.version for entry in reversed(history(ledger_conn, changeset=run.name)))
+
+    for inside in (first, middle):
+        with pytest.raises(TimewalkRefused) as refused:
+            timewalk(ledger_conn, scratch_conn, inside)
+        assert refused.value.reasons == (
+            f"version {inside} is inside a baseline run: only its last row ({last}) can be rebuilt",
+        )
+    with pytest.raises(TimewalkRefused) as refused:
+        timewalk(ledger_conn, scratch_conn, last)
+    assert refused.value.reasons == (
+        f"no schema dump at or before version {last} (baseline with dump=, or record_dump)",
+    )
+
+
 def test_a_version_before_the_dump_is_refused(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
     timeline(ledger_conn, tmp_path)
     with pytest.raises(TimewalkRefused, match="no schema dump at or before version 1 "):
@@ -387,16 +406,26 @@ def test_a_scratch_database_that_is_the_source_is_refused(ledger_conn: Any, seco
     [
         ("CREATE SCHEMA tw_stranger", "the schemas tw_stranger"),
         ("CREATE TABLE public.tw_t (id integer PRIMARY KEY)", "2 relations in public"),
-        ("CREATE FUNCTION public.tw_f() RETURNS integer LANGUAGE sql AS 'SELECT 1'", "1 routines in public"),
-        ("CREATE TYPE public.tw_mood AS ENUM ('ok')", "1 types in public"),
-        ("CREATE SEQUENCE public.tw_seq", "1 relations in public"),
+        ("CREATE FUNCTION public.tw_f() RETURNS integer LANGUAGE sql AS 'SELECT 1'", "1 routine in public"),
+        ("CREATE TYPE public.tw_mood AS ENUM ('ok')", "1 type in public"),
+        ("CREATE SEQUENCE public.tw_seq", "1 relation in public"),
         ("CREATE EXTENSION pgcrypto", "the extensions pgcrypto"),
         (
             "CREATE OPERATOR public.=== (LEFTARG = integer, RIGHTARG = integer, FUNCTION = int4eq)",
-            "1 operators in public",
+            "1 operator in public",
         ),
-        ("CREATE COLLATION public.tw_coll (PROVIDER = libc, LOCALE = 'C')", "1 collations in public"),
-        ("CREATE TEXT SEARCH CONFIGURATION public.tw_cfg (COPY = pg_catalog.simple)", "1 text search configurations"),
+        ("CREATE COLLATION public.tw_coll (PROVIDER = libc, LOCALE = 'C')", "1 collation in public"),
+        (
+            "CREATE COLLATION public.tw_c1 (PROVIDER = libc, LOCALE = 'C');"
+            " CREATE COLLATION public.tw_c2 (PROVIDER = libc, LOCALE = 'C')",
+            "2 collations in public",
+        ),
+        ("CREATE OPERATOR FAMILY public.tw_fam USING btree", "1 operator family in public"),
+        ("CREATE CAST (money AS bigint) WITHOUT FUNCTION", "the casts money to bigint"),
+        ("CREATE ACCESS METHOD tw_am TYPE TABLE HANDLER heap_tableam_handler", "the access methods tw_am"),
+        ("CREATE LANGUAGE tw_lang HANDLER plpgsql_call_handler", "the procedural languages tw_lang"),
+        ("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC", "the default privileges for "),
+        ("CREATE TEXT SEARCH CONFIGURATION public.tw_cfg (COPY = pg_catalog.simple)", "1 text search configuration"),
         ("CREATE PUBLICATION tw_pub", "the publications tw_pub"),
         ("CREATE FOREIGN DATA WRAPPER tw_fdw", "the foreign data wrappers tw_fdw"),
     ],
@@ -520,6 +549,24 @@ class _LostConnection(Exception):
     sqlstate = "08006"
 
 
+class _ServerShutdown(Exception):
+    """A driver error of operator intervention (class 57P): the backend was terminated or the server restarted."""
+
+    pgcode = "57P01"
+
+
+class _ClosedConnection:
+    """The scratch connection as a driver reports it once the error has closed it: `closed` true, all else delegated."""
+
+    closed = True
+
+    def __init__(self, connection: Any) -> None:
+        self._connection = connection
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._connection, name)
+
+
 class _CursorThatFails:
     """A cursor whose `execute` raises *error* for a statement that holds *marker*; the rest runs on the real one."""
 
@@ -535,7 +582,21 @@ class _CursorThatFails:
         return getattr(self._cursor, name)
 
 
-@pytest.mark.parametrize("error", [OSError("the socket is gone"), _LostConnection("the server closed the connection")])
+class _SyntaxErrorOnAClosedConnection(Exception):
+    """An error with a statement's SQLSTATE, raised on a connection that is closed by then."""
+
+    sqlstate = "42601"
+
+
+@pytest.mark.parametrize(
+    ("error", "closed"),
+    [
+        (OSError("the socket is gone"), False),
+        (_LostConnection("the server closed the connection"), False),
+        (_ServerShutdown("terminating connection due to administrator command"), False),
+        (_SyntaxErrorOnAClosedConnection("the connection is closed"), True),
+    ],
+)
 @pytest.mark.parametrize(("marker", "label"), [("ADD COLUMN email", "step"), ("CREATE SCHEMA nozdormu_test", "dump")])
 def test_an_error_that_is_not_a_statements_propagates_and_is_not_a_timewalk_failure(
     ledger_conn: Any,
@@ -543,11 +604,13 @@ def test_an_error_that_is_not_a_statements_propagates_and_is_not_a_timewalk_fail
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     error: Exception,
+    closed: bool,
     marker: str,
     label: str,
 ) -> None:
     _, versions = timeline(ledger_conn, tmp_path)
     real = timewalking.transaction
+    scratch = _ClosedConnection(scratch_conn) if closed else scratch_conn
 
     @contextmanager
     def failing(connection: Any, **kwargs: Any) -> Iterator[Any]:
@@ -557,10 +620,25 @@ def test_an_error_that_is_not_a_statements_propagates_and_is_not_a_timewalk_fail
     monkeypatch.setattr(timewalking, "transaction", failing)
 
     with pytest.raises(type(error)) as raised:
-        timewalk(ledger_conn, scratch_conn, versions[-1])
+        timewalk(ledger_conn, scratch, versions[-1])
 
     assert raised.value is error, label
     assert not isinstance(raised.value, TimewalkFailed)
+
+
+def test_a_backend_terminated_mid_run_propagates_and_is_not_a_timewalk_failure(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    _, versions = timeline(ledger_conn, tmp_path)
+    kill = Step("kill", "SELECT pg_terminate_backend(pg_backend_pid())")
+    version = record_row(ledger_conn, kill)
+
+    with pytest.raises(Exception) as raised:  # noqa: PT011 - the class is the driver's: only what it is not matters
+        timewalk(ledger_conn, scratch_conn, version, changesets=[Changeset("app_later", [kill])])
+
+    assert not isinstance(raised.value, CavernsError)
+    assert versions[-1] < version
+    assert scratch_conn.closed  # a bool for psycopg 3, an int for psycopg2
 
 
 # --- the arguments -------------------------------------------------------------------------
@@ -641,6 +719,19 @@ def test_a_dump_attaches_to_the_last_row_of_a_baseline_run_only(
 
     assert [row[0] for row in query(ledger_conn, STORED_DUMPS_SQL)] == [last]
     assert timewalk(ledger_conn, scratch_conn, last).dump_version == last
+
+
+def test_a_baseline_row_without_a_fingerprint_is_the_last_of_its_run_and_accepts_a_dump(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    install(ledger_conn)
+    execute(ledger_conn, SOURCE_SQL)
+    only = record_row(ledger_conn, Step("only", "SELECT 1"), changeset="app_old", outcome="baseline")  # no fingerprint
+
+    record_dump(ledger_conn, only, write_dump(tmp_path))
+
+    assert [row[0] for row in query(ledger_conn, STORED_DUMPS_SQL)] == [only]
+    assert timewalk(ledger_conn, scratch_conn, only).dump_version == only
 
 
 def test_a_dump_is_refused_for_an_unknown_version(ledger_conn: Any, tmp_path: Path) -> None:

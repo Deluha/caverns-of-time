@@ -528,10 +528,7 @@ def _timewalk(args: argparse.Namespace, connection: Connection) -> int:
     if result.fingerprint_version is None:
         console.info(f"No fingerprint recorded at version {version}: the rebuilt schema was not compared.")
         return code
-    console.info(
-        f"Comparing with the fingerprint at ledger version {result.fingerprint_version}"
-        f" (schemas: {', '.join(result.schemas)})."
-    )
+    console.info(f"Comparing with the fingerprint at ledger version {result.fingerprint_version}.")
     console.table(None, _difference_rows(result.differences))
     if result.differences:
         console.error(f"Rebuild differs: {_plural(len(result.differences), 'difference')}.")

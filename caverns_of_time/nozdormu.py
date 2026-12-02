@@ -24,7 +24,6 @@ from pathlib import Path
 
 from caverns_of_time import __version__, _dump
 from caverns_of_time._connection import (
-    ARCHIVE_EXISTS_SQL,
     DEFAULT_LOCK_TIMEOUT,
     EPOCHS_EXISTS_SQL,
     LEDGER_EXISTS_SQL,
@@ -34,7 +33,6 @@ from caverns_of_time._connection import (
     OUTCOME_BASELINE,
     OUTCOME_FAILED,
     OWN_CHANGESET_NAME,
-    SCHEMA_DUMP_EXISTS_SQL,
     Connection,
     Cursor,
     autocommit,
@@ -474,6 +472,7 @@ CREATE OR REPLACE TRIGGER step_archive_no_update_delete BEFORE UPDATE OR DELETE 
 CREATE OR REPLACE TRIGGER step_archive_no_truncate BEFORE TRUNCATE ON caverns.step_archive
     FOR EACH STATEMENT EXECUTE FUNCTION caverns.append_only();
 """
+_ARCHIVE_EXISTS_SQL = "SELECT to_regclass('caverns.step_archive') IS NOT NULL"
 # WARNING: this statement ships with the release: never edit it once released; its checksum is recorded
 # in every consumer's ledger. A change to the schema dump is a new step of the own changeset (hard rule 6).
 _SCHEMA_DUMP_DDL_SQL = """
@@ -490,6 +489,7 @@ CREATE OR REPLACE TRIGGER schema_dump_no_update_delete BEFORE UPDATE OR DELETE O
 CREATE OR REPLACE TRIGGER schema_dump_no_truncate BEFORE TRUNCATE ON caverns.schema_dump
     FOR EACH STATEMENT EXECUTE FUNCTION caverns.append_only();
 """
+_SCHEMA_DUMP_EXISTS_SQL = "SELECT to_regclass('caverns.schema_dump') IS NOT NULL"
 _OWN_CHANGESET = Changeset(
     OWN_CHANGESET_NAME,
     [
@@ -500,8 +500,8 @@ _OWN_CHANGESET = Changeset(
         Step("fingerprint_server", _FINGERPRINT_SERVER_DDL_SQL, check=FINGERPRINT_SERVER_SQL),
         Step("acknowledgement", _ACKNOWLEDGEMENT_DDL_SQL, check=_ACKNOWLEDGEMENT_EXISTS_SQL),
         Step("drift", _DRIFT_DDL_SQL, check=_DRIFT_EXISTS_SQL),
-        Step("archive", _ARCHIVE_DDL_SQL, check=ARCHIVE_EXISTS_SQL),
-        Step("schema_dump", _SCHEMA_DUMP_DDL_SQL, check=SCHEMA_DUMP_EXISTS_SQL),
+        Step("archive", _ARCHIVE_DDL_SQL, check=_ARCHIVE_EXISTS_SQL),
+        Step("schema_dump", _SCHEMA_DUMP_DDL_SQL, check=_SCHEMA_DUMP_EXISTS_SQL),
     ],
 )
 
@@ -840,7 +840,7 @@ def _archive_steps(cursor: Cursor, steps: Sequence[Step]) -> None:
     The one writer of the archive. Nothing is stored while the archive does not exist yet: Caverns' own steps
     before `archive`, and an installation of an earlier release, write their rows first. The check SQL is not stored.
     """
-    if not exists(cursor, ARCHIVE_EXISTS_SQL):
+    if not exists(cursor, _ARCHIVE_EXISTS_SQL):
         return
     for step in steps:
         cursor.execute(_INSERT_ARCHIVE_SQL, (step.checksum, step.sql))

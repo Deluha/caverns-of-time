@@ -1291,7 +1291,6 @@ def test_delete_epoch_needs_an_epoch_name(capsys: pytest.CaptureFixture[str]) ->
 # --- timewalk ------------------------------------------------------------------------------
 
 BOOM = "SELECT 1 / 0"
-SCHEMAS = "nozdormu_test, public"  # the schemas a baseline without `schemas` fingerprints in the test database
 LATER_LABELS = ("email", "orders", "orders_idx")  # the steps `timeline` applies, in order
 LATER_SQL = tuple(step.sql for step in LATER.steps)
 
@@ -1329,7 +1328,7 @@ def test_timewalk_prints_the_replayed_rows_and_the_match(
         *([str(v), "app_later", label, "archive"] for v, label in zip(versions, LATER_LABELS, strict=True)),
     ]
     assert lines[2].startswith(f"{versions[0]:>7}  app_later")  # the version is right-aligned under VERSION
-    assert lines[-2] == f"ℹ️ Comparing with the fingerprint at ledger version {versions[-1]} (schemas: {SCHEMAS})."
+    assert lines[-2] == f"ℹ️ Comparing with the fingerprint at ledger version {versions[-1]}."
     assert lines[-1] == f"✅ The rebuilt schema matches the fingerprint recorded at version {versions[-1]}."
     assert scratch_dsn not in out + err
 
@@ -1364,7 +1363,7 @@ def test_timewalk_to_the_baseline_says_nothing_was_replayed(
     assert out.splitlines() == [
         f"ℹ️ Timewalk to ledger version {base} from the schema dump of version {base}.",
         f"ℹ️ Nothing to replay — no ledger row after the schema dump of version {base}.",
-        f"ℹ️ Comparing with the fingerprint at ledger version {base} (schemas: {SCHEMAS}).",
+        f"ℹ️ Comparing with the fingerprint at ledger version {base}.",
         f"✅ The rebuilt schema matches the fingerprint recorded at version {base}.",
     ]
 
@@ -1424,9 +1423,7 @@ def test_timewalk_lists_a_difference_and_exits_1(
     code, out, err = _timewalk(capsys, entry.version, db_dsn, scratch_dsn)
     assert code == chromie.EXIT_FINDING
     assert out.splitlines()[-1] == "-  column  nozdormu_test.users.nickname"
-    assert out.splitlines()[-2] == (
-        f"ℹ️ Comparing with the fingerprint at ledger version {entry.version} (schemas: {SCHEMAS})."
-    )
+    assert out.splitlines()[-2] == (f"ℹ️ Comparing with the fingerprint at ledger version {entry.version}.")
     assert err == "❌ Rebuild differs: 1 difference.\n"
 
 

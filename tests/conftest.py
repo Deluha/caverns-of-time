@@ -341,8 +341,8 @@ LATER = Changeset(
     ],
 )
 INSERT_ROW_SQL = (
-    "INSERT INTO caverns.ledger (changeset, label, checksum, outcome, caverns_version)"
-    " VALUES (%s, %s, %s, %s, 'test') RETURNING version"
+    "INSERT INTO caverns.ledger (changeset, label, checksum, outcome, fingerprint, caverns_version)"
+    " VALUES (%s, %s, %s, %s, %s, 'test') RETURNING version"
 )
 
 
@@ -370,8 +370,12 @@ def write_dump(directory: Path, text: str = DUMP) -> Path:
 
 
 def record_row(conn: Any, step: Step, changeset: str = "app_later", outcome: str = "applied") -> int:
-    """Write a ledger row by hand, without running or archiving its step: what a row from before the archive is."""
-    ((version,),) = query(conn, INSERT_ROW_SQL, (changeset, step.label, step.checksum, outcome))
+    """Write a ledger row by hand, without running or archiving its step: what a row from before the archive is.
+
+    A `baseline` row gets a fingerprint hash (the ledger requires one) but no row in `caverns.fingerprint`.
+    """
+    fingerprint = "0" * 64 if outcome == "baseline" else None
+    ((version,),) = query(conn, INSERT_ROW_SQL, (changeset, step.label, step.checksum, outcome, fingerprint))
     return int(version)
 
 

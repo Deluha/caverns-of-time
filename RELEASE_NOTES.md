@@ -18,7 +18,7 @@ database is brought to any ledger version. **Upgrade:** run `install()` once, as
   verbatim in `caverns.schema_dump` (own step `schema_dump`, append-only), at the baseline's last row. Refused
   (`BaselineRefused`) before anything is written: an unreadable, custom-format or non-UTF-8 file, data (`COPY`,
   `INSERT`), `CREATE SUBSCRIPTION`, a user mapping, a `caverns` schema, a role switch (`SET ROLE`,
-  `SET SESSION AUTHORIZATION`, `RESET` of either; `pg_dump --use-set-session-authorization` is not supported) or a
+  `SET SESSION AUTHORIZATION`, the generic `SET session_authorization` and a quoted `"role"`, `RESET` of any; `pg_dump --use-set-session-authorization` is not supported) or a
   psql command other than the `\restrict` and `\unrestrict` lines of `pg_dump` 18. Recommended: `pg_dump --schema-only --no-owner --no-privileges
   --no-subscriptions --exclude-schema=caverns --format=plain`. A dump is kept for good and is not redacted: it must
   not carry secrets.
@@ -29,13 +29,13 @@ database is brought to any ledger version. **Upgrade:** run `install()` once, as
   REPEATABLE READ transaction). Refused with every reason in one `TimewalkRefused`, before the scratch database is
   touched: no dump, a `baseline` row after the dump without its own, a row with no SQL, a scratch database that is the
   source or not empty. A step whose SQL the database rejects raises `TimewalkFailed` and leaves the scratch database as
-  it is; any other error (a lost connection) propagates. `LedgerNotInstalled` until every own step is applied, for
+  it is; any other error (a lost connection, a terminated backend) propagates. `LedgerNotInstalled` until every own step is applied, for
   `baseline(dump=)` too.
   `timewalking.record_dump(connection, version, path)` attaches a dump, once, to the last row of a `baseline` run taken
-  without one (an earlier row of the run is refused, naming the last).
+  without one (an earlier row of the run is refused, naming the last row).
   New exceptions `VersionNotFound`, `TimewalkRefused` and `TimewalkFailed`.
 - A timewalk compares the rebuilt schema, as `drift` compares, with the fingerprint recorded at exactly the version
-  (`Timewalk.fingerprint_version`, `Timewalk.schemas`, `Timewalk.differences`; none recorded there compares nothing). `chromie timewalk
+  (`Timewalk.fingerprint_version`, `Timewalk.differences`; none recorded there compares nothing). `chromie timewalk
   VERSION [--scratch-dsn DSN] [--changeset DIRECTORY ...]` (`CAVERNS_SCRATCH_DSN` when no `--scratch-dsn`; here
   `--changeset` takes a directory, not a name) prints the rows replayed and skipped and the comparison; exit 0 for a
   rebuild with no difference, or nothing compared, 1 for a difference, a skipped `failed` or `accepted` row or a

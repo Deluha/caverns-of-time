@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 from caverns_of_time._connection import Cursor
-from caverns_of_time._sql import Statement, split
+from caverns_of_time._sql import Statement, Token, split
 from caverns_of_time.errors import BaselineRefused, ChangesetError
 
 __all__ = ["RESTRICT_LINE", "checksum", "load", "problems", "read", "record", "restorable"]
@@ -23,6 +24,8 @@ __all__ = ["RESTRICT_LINE", "checksum", "load", "problems", "read", "record", "r
 RESTRICT_LINE = re.compile(r"^\\(?:un)?restrict[ \t]+\S+\r?$", re.MULTILINE)
 _CUSTOM_FORMAT = b"PGDMP"
 _OWN_SCHEMA = "caverns"
+# The settings that switch the session's role, by name, with what a refusal calls them
+_ROLE_SETTINGS = {"role": "ROLE", "session_authorization": "SESSION AUTHORIZATION"}
 _INSERT_SCHEMA_DUMP_SQL = "INSERT INTO caverns.schema_dump (version, dump, checksum) VALUES (%s, %s, %s)"
 
 
@@ -76,8 +79,10 @@ def problems(dump: str) -> list[str]:
 
     Refused: a statement the lexer cannot read (an unterminated quote or comment, a psql meta-command other than
     the restrict lines), data (`COPY`, `INSERT`), `CREATE SUBSCRIPTION`, a user mapping, a `caverns` schema and a
-    switch of role (`SET ROLE`, `SET SESSION AUTHORIZATION`, with or without `SESSION` / `LOCAL`, and their `RESET`:
-    the restore would run as another role). A reason never quotes the dump beyond the statement's leading keywords.
+    switch of role (`SET ROLE`, `SET SESSION AUTHORIZATION` and the generic `SET session_authorization`, the setting's
+    name a word or a quoted identifier, with or without `SESSION` / `LOCAL`, and their `RESET`: the restore would run
+    as another role). The scan reads statements: a `set_config('role', ...)` call inside a `SELECT` is not caught
+    (`pg_dump` never writes one). A reason never quotes the dump beyond the statement's leading keywords.
     """
     found = []
     for number, statement in enumerate(split(restorable(dump)), start=1):
@@ -95,7 +100,7 @@ def _reason(statement: Statement) -> str | None:
     """Why this statement may not be restored, else None."""
     if statement.broken:
         return statement.broken
-    if role := _role_switch([token.keyword for token in statement.tokens[:4]]):
+    if role := _role_switch(statement.tokens[:4]):
         return f"{role} (the restore would run as another role)"
     words = [token.keyword for token in statement.tokens[:3]]
     if words[:1] in (["COPY"], ["INSERT"]):
@@ -109,22 +114,24 @@ def _reason(statement: Statement) -> str | None:
     return None
 
 
-def _role_switch(words: list[str]) -> str | None:
+def _role_switch(tokens: Sequence[Token]) -> str | None:
     """The statement that switches the session's role, named by its verb and target, else None.
 
-    *words* are the statement's first four keywords: `SET [SESSION | LOCAL] ROLE`,
-    `SET [SESSION | LOCAL] SESSION AUTHORIZATION` or `RESET ROLE` / `RESET SESSION AUTHORIZATION`.
+    *tokens* are the statement's first four: `SET [SESSION | LOCAL] ROLE`, `SET [SESSION | LOCAL] SESSION
+    AUTHORIZATION`, the generic forms of the two settings (`SET [SESSION | LOCAL] session_authorization TO ...`, a word
+    or a quoted identifier such as `"role"`) and the same after `RESET`.
     """
-    verb, rest = words[:1], words[1:]
-    if verb == ["SET"] and rest[:1] in (["SESSION"], ["LOCAL"]) and rest[1:2] != ["AUTHORIZATION"]:
-        rest = rest[1:]  # the modifier; `SET SESSION AUTHORIZATION` has none
-    if rest[:1] == ["ROLE"]:
-        target = "ROLE"
-    elif rest[:2] == ["SESSION", "AUTHORIZATION"]:
-        target = "SESSION AUTHORIZATION"
-    else:
+    verb = tokens[0].keyword if tokens else ""
+    if verb not in ("SET", "RESET"):
         return None
-    return f"{verb[0]} {target}" if verb in (["SET"], ["RESET"]) else None
+    rest = tokens[1:]
+    after = rest[1].keyword if len(rest) > 1 else ""
+    if verb == "SET" and rest and rest[0].keyword in ("SESSION", "LOCAL") and after != "AUTHORIZATION":
+        rest = rest[1:]  # the modifier; `SET SESSION AUTHORIZATION` has none
+    if len(rest) >= 2 and rest[0].keyword == "SESSION" and rest[1].keyword == "AUTHORIZATION":
+        return f"{verb} SESSION AUTHORIZATION"
+    name = ((rest[0].identifier if rest else None) or "").lower()  # a setting's name is case-insensitive
+    return f"{verb} {_ROLE_SETTINGS[name]}" if name in _ROLE_SETTINGS else None
 
 
 def _schema_name(statement: Statement) -> str | None:

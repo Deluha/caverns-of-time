@@ -2710,7 +2710,7 @@ def test_an_installation_of_the_previous_release_gets_the_archive_step_without_a
         install(ledger_conn)
         apply(ledger_conn, FIRST_TWO)  # rows written while the archive does not exist
     assert not _exists(ledger_conn, "caverns.step_archive")
-    assert _query(ledger_conn, _connection.ARCHIVE_EXISTS_SQL) == [(False,)]
+    assert _query(ledger_conn, nozdormu._ARCHIVE_EXISTS_SQL) == [(False,)]
     with pytest.raises(LedgerNotInstalled, match="call install"):
         preflight(ledger_conn, APP)
     _assert_idle(ledger_conn)
@@ -2720,7 +2720,7 @@ def test_an_installation_of_the_previous_release_gets_the_archive_step_without_a
         (11, "caverns", "schema_dump", "applied"),
     ]
     assert entries[0].checksum == ARCHIVE_STEP.checksum
-    assert _query(ledger_conn, _connection.ARCHIVE_EXISTS_SQL) == [(True,)]
+    assert _query(ledger_conn, nozdormu._ARCHIVE_EXISTS_SQL) == [(True,)]
     assert _query(ledger_conn, ARCHIVE_ROWS) == _archived(ledger_conn, *OWN_ARCHIVED)  # no backfill
     assert install(ledger_conn) == []
     apply(ledger_conn, APP)  # from now on the steps it runs are archived: `index`, the other two ran before
@@ -2894,7 +2894,7 @@ def test_a_dump_on_an_installation_without_the_dump_step_is_not_installed_and_no
     _assert_idle(ledger_conn)
     _install_own_steps(ledger_conn, monkeypatch, 7)  # the previous release: seven own steps, no `schema_dump`
     before = _query(ledger_conn, LEDGER_ROWS)
-    assert _query(ledger_conn, _connection.SCHEMA_DUMP_EXISTS_SQL) == [(False,)]
+    assert _query(ledger_conn, nozdormu._SCHEMA_DUMP_EXISTS_SQL) == [(False,)]
     with pytest.raises(LedgerNotInstalled, match="call install"):
         baseline(ledger_conn, APP, dump=_dump_file(tmp_path))
     _assert_idle(ledger_conn)
