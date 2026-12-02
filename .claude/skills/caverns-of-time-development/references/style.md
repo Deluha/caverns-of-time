@@ -44,8 +44,9 @@ Comments explain **why**, not **what**.
 | Flag | Meaning |
 |---|---|
 | `--dsn` | connection string (else the environment) |
+| `--scratch-dsn` | the scratch database's connection string (else `CAVERNS_SCRATCH_DSN`); `timewalk` only |
 | `--schema` | a schema name (repeatable where a command narrows to schemas) |
-| `--changeset` | a changeset name |
+| `--changeset` | a changeset name (`timewalk`: a changeset DIRECTORY, repeatable) |
 | `--table` | a schema-qualified table, `SCHEMA.TABLE` (repeatable where a command narrows to tables) |
 | `--limit` | the most rows to show (0: all) |
 | `--dry-run` | report what would change, write nothing |

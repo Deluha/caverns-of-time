@@ -26,7 +26,7 @@ from caverns_of_time import _connection
 DSN_VARIABLE = "CAVERNS_TEST_DSN"
 REQUIRE_DB_VARIABLE = "CAVERNS_REQUIRE_DB"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
-DB_FIXTURES = {"db_dsn", "db_conn", "ledger_conn", "second_conn", "scratch_conn"}
+DB_FIXTURES = {"db_dsn", "db_conn", "ledger_conn", "second_conn", "scratch_conn", "scratch_dsn"}
 DB_MARKER = "db"
 LEDGER_DRIVERS = {"psycopg": psycopg, "psycopg2": psycopg2}
 # The throwaway database `scratch_conn` creates beside the test database and drops after each test.
@@ -232,6 +232,13 @@ def scratch_conn(request: pytest.FixtureRequest, ledger_conn: Any, db_dsn: str) 
             conn.close()
         with _admin_connection(db_dsn) as admin:
             admin.execute(drop)
+
+
+@pytest.fixture
+def scratch_dsn(scratch_conn: Any, db_dsn: str) -> str:
+    """The connection string of the throwaway database `scratch_conn` created: the guarded `db_dsn`, its database name
+    replaced, for a test that drives `chromie timewalk`."""
+    return make_conninfo(db_dsn, dbname=SCRATCH_DATABASE)
 
 
 def wait_for_a_waiting_lock(conn: Any) -> None:

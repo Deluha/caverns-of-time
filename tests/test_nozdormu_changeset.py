@@ -302,8 +302,10 @@ def test_the_fingerprint_column_lists_are_the_version_and_the_fingerprint_fields
     columns = ["version", *(field.name for field in fields(Fingerprint))]
     select = re.fullmatch(r"SELECT (.+?) FROM caverns\.fingerprint .*", _fingerprint._LATEST_FINGERPRINT_SQL)
     insert = re.fullmatch(r"INSERT INTO caverns\.fingerprint \((.+?)\) VALUES .*", _fingerprint._RECORD_FINGERPRINT_SQL)
-    assert select and insert
+    at_version = re.fullmatch(r"SELECT (.+?) FROM caverns\.fingerprint .*", _fingerprint._FINGERPRINT_AT_SQL)
+    assert select and insert and at_version
     assert select.group(1).split(", ") == columns
+    assert at_version.group(1).split(", ") == columns
     assert insert.group(1).split(", ") == columns
 
 

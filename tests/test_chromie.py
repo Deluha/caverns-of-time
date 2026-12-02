@@ -1,4 +1,4 @@
-"""Chromie: dsn resolution, the parser, the `log`, `status`, `drift`, `as-of` and `diff` commands, the console."""
+"""Chromie: dsn resolution, the parser, the `log`, `status`, `drift`, `as-of`, `diff`, `timewalk` commands, console."""
 
 from __future__ import annotations
 
@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from psycopg.conninfo import make_conninfo
 
 from caverns_of_time import chromie, console, epochs, nozdormu
-from caverns_of_time.nozdormu import Changeset
+from caverns_of_time.nozdormu import Changeset, Step
+from tests.test_timewalking import _record, _timeline
 
 # --- resolve_dsn -------------------------------------------------------------------------
 
@@ -1273,3 +1275,304 @@ def test_delete_epoch_needs_an_epoch_name(capsys: pytest.CaptureFixture[str]) ->
         chromie.main(["delete-epoch", "--yes", "--dsn", "x"])
     assert raised.value.code == chromie.EXIT_USAGE
     assert "EPOCH" in capsys.readouterr().err
+
+
+# --- timewalk ------------------------------------------------------------------------------
+
+BOOM = "SELECT 1 / 0"
+LATER_LABELS = ("email", "orders", "orders_idx")  # the steps `_timeline` applies, in order
+
+
+def _timewalk(
+    capsys: pytest.CaptureFixture[str], version: int, db_dsn: str, scratch_dsn: str, *argv: str
+) -> tuple[int, str, str]:
+    return _run(capsys, "timewalk", str(version), "--dsn", db_dsn, "--scratch-dsn", scratch_dsn, *argv)
+
+
+def _step_directory(tmp_path: Path, sql: str, name: str = "supplied") -> tuple[Path, Step]:
+    """A changeset directory of one step `boom`, and that step as the ledger would hold it."""
+    directory = tmp_path / name
+    directory.mkdir()
+    file = directory / "boom.sql"
+    file.write_text(sql, encoding="utf-8")
+    return directory, Step.from_file(file)
+
+
+def test_timewalk_prints_the_replayed_rows_and_the_match(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    base, versions = _timeline(ledger_conn, tmp_path)
+    code, out, err = _timewalk(capsys, versions[-1], db_dsn, scratch_dsn)
+    lines = out.splitlines()
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert lines[0] == f"ℹ️ Timewalk to ledger version {versions[-1]} from the schema dump of version {base}."
+    assert [line.split() for line in lines[1:-1]] == [
+        ["VERSION", "CHANGESET", "LABEL", "REPLAYED"],
+        *([str(v), "app_later", label, "archive"] for v, label in zip(versions, LATER_LABELS, strict=True)),
+    ]
+    assert lines[2].startswith(f"{versions[0]:>7}  app_later")  # the version is right-aligned under VERSION
+    assert lines[-1] == f"✅ The rebuilt schema matches the fingerprint recorded at version {versions[-1]}."
+    assert scratch_dsn not in out + err
+
+
+def test_timewalk_reads_the_scratch_connection_string_from_the_environment(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    monkeypatch.setenv(chromie.ENV_SCRATCH_DSN, scratch_dsn)
+    code, out, err = _run(capsys, "timewalk", str(versions[-1]), "--dsn", db_dsn)
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out.splitlines()[-1].startswith("✅ The rebuilt schema matches")
+
+
+def test_timewalk_to_the_baseline_says_nothing_was_replayed(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    base, _ = _timeline(ledger_conn, tmp_path)
+    code, out, err = _timewalk(capsys, base, db_dsn, scratch_dsn)
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out.splitlines() == [
+        f"ℹ️ Timewalk to ledger version {base} from the schema dump of version {base}.",
+        f"ℹ️ Nothing was replayed after the schema dump of version {base}.",
+        f"✅ The rebuilt schema matches the fingerprint recorded at version {base}.",
+    ]
+
+
+def test_timewalk_to_a_version_without_a_fingerprint_compares_nothing(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    code, out, err = _timewalk(capsys, versions[0], db_dsn, scratch_dsn)
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out.splitlines()[-1] == (
+        f"ℹ️ No fingerprint recorded at version {versions[0]}: the rebuilt schema was not compared."
+    )
+
+
+def test_timewalk_json_shape(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    base, versions = _timeline(ledger_conn, tmp_path)
+    code, out, err = _timewalk(capsys, versions[-1], db_dsn, scratch_dsn, "--format", "json")
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert json.loads(out) == {
+        "version": versions[-1],
+        "dump_version": base,
+        "replayed": [
+            {"version": v, "changeset": "app_later", "label": label, "source": "archive"}
+            for v, label in zip(versions, LATER_LABELS, strict=True)
+        ],
+        "skipped": [],
+        "fingerprint_version": versions[-1],
+        "differences": [],
+    }
+
+
+def test_timewalk_lists_a_difference_and_exits_1(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    _out_of_band(ledger_conn, "ALTER TABLE nozdormu_test.users ADD COLUMN nickname text")
+    more = Changeset("app_more", [Step("more", "CREATE TABLE nozdormu_test.more (id integer)")])
+    (entry,) = nozdormu.apply(ledger_conn, more, on_drift="warn")
+    code, out, err = _timewalk(capsys, entry.version, db_dsn, scratch_dsn)
+    assert code == chromie.EXIT_FINDING
+    assert out.splitlines()[-1] == "-  column  nozdormu_test.users.nickname"
+    assert err == (
+        f"⚠️ The rebuilt schema differs from the fingerprint recorded at version {entry.version}: 1 difference.\n"
+    )
+
+
+def test_timewalk_json_lists_a_difference(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    _out_of_band(ledger_conn, "ALTER TABLE nozdormu_test.users ADD COLUMN nickname text")
+    more = Changeset("app_more", [Step("more", "CREATE TABLE nozdormu_test.more (id integer)")])
+    (entry,) = nozdormu.apply(ledger_conn, more, on_drift="warn")
+    code, out, _ = _timewalk(capsys, entry.version, db_dsn, scratch_dsn, "--format", "json")
+    assert code == chromie.EXIT_FINDING
+    assert json.loads(out)["differences"] == [
+        {"kind": "column", "name": "nozdormu_test.users.nickname", "change": "removed"}
+    ]
+
+
+def test_timewalk_exits_1_for_an_accepted_row_and_lists_it(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    legacy = Changeset("app_legacy", [Step("legacy", "SELECT 1", check="SELECT true")])
+    (entry,) = nozdormu.apply(ledger_conn, legacy, accept=["legacy"])
+    code, out, err = _timewalk(capsys, entry.version, db_dsn, scratch_dsn)
+    assert code == chromie.EXIT_FINDING
+    assert [line.split() for line in out.splitlines()][-2][-4:] == ["app_legacy", "legacy", "skipped", "(accepted)"]
+    assert "1 row left out (failed or accepted)" in err
+
+
+def test_timewalk_json_lists_a_skipped_row_with_its_reason(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    legacy = Changeset("app_legacy", [Step("legacy", "SELECT 1", check="SELECT true")])
+    (entry,) = nozdormu.apply(ledger_conn, legacy, accept=["legacy"])
+    code, out, _ = _timewalk(capsys, entry.version, db_dsn, scratch_dsn, "--format", "json")
+    assert code == chromie.EXIT_FINDING
+    assert json.loads(out)["skipped"] == [
+        {"version": entry.version, "changeset": "app_legacy", "label": "legacy", "reason": "accepted"}
+    ]
+
+
+def test_timewalk_does_not_count_a_skipped_caverns_row(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    own = _record(ledger_conn, Step("later_own", "SELECT 'a later release'"), changeset="caverns")
+    code, out, err = _timewalk(capsys, own, db_dsn, scratch_dsn)
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out.splitlines()[-2].split()[-4:] == ["caverns", "later_own", "skipped", "(caverns)"]
+
+
+def test_timewalk_replays_a_row_from_a_changeset_directory(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    directory, step = _step_directory(tmp_path, "SELECT 1")
+    version = _record(ledger_conn, step)  # written by hand: nothing archived its SQL
+    code, _, err = _timewalk(capsys, version, db_dsn, scratch_dsn)  # without the directory the row is refused
+    assert (code, "boom" in err) == (chromie.EXIT_USAGE, True)
+    code, out, err = _timewalk(capsys, version, db_dsn, scratch_dsn, "--changeset", str(directory))
+    assert (code, err) == (chromie.EXIT_OK, "")
+    assert out.splitlines()[-2].split() == [str(version), "app_later", "boom", "changeset"]
+
+
+def test_timewalk_of_a_failing_step_is_a_finding(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    directory, step = _step_directory(tmp_path, BOOM)
+    version = _record(ledger_conn, step)
+    code, out, err = _timewalk(capsys, version, db_dsn, scratch_dsn, "--changeset", str(directory))
+    assert (code, out) == (chromie.EXIT_FINDING, "")
+    assert err.startswith("❌ the timewalk failed at 'boom'") and "division by zero" in err
+    assert scratch_dsn not in err
+
+
+def test_timewalk_refuses_the_source_as_the_scratch_database(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    code, out, err = _timewalk(capsys, versions[-1], db_dsn, db_dsn)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "the scratch database is the source database" in err
+
+
+def test_timewalk_of_an_unknown_version_is_a_usage_error(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    code, out, _ = _timewalk(capsys, versions[-1] + 100, db_dsn, scratch_dsn)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+
+
+def test_timewalk_without_a_scratch_connection_string_is_a_usage_error(
+    ledger_conn: Any, db_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(chromie.ENV_SCRATCH_DSN, raising=False)
+    code, out, err = _run(capsys, "timewalk", "3", "--dsn", db_dsn)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "No scratch connection string" in err and chromie.ENV_SCRATCH_DSN in err
+
+
+def test_timewalk_of_a_missing_changeset_directory_is_a_usage_error(
+    ledger_conn: Any,
+    scratch_conn: Any,
+    scratch_dsn: str,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, out, err = _timewalk(capsys, 3, db_dsn, scratch_dsn, "--changeset", str(tmp_path / "missing"))
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "missing" in err
+
+
+def test_timewalk_never_echoes_a_connection_string(
+    ledger_conn: Any, scratch_conn: Any, scratch_dsn: str, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unreachable = make_conninfo(scratch_dsn, dbname="caverns_no_such_database")
+    code, out, err = _timewalk(capsys, 3, db_dsn, unreachable)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "cannot connect" in err and unreachable not in err and scratch_dsn not in err
+
+
+@pytest.mark.parametrize("version", ["0", "-1", "two"])
+def test_timewalk_refuses_a_version_that_is_not_a_positive_integer(version: str) -> None:
+    with pytest.raises(SystemExit) as raised:
+        chromie.main(["timewalk", version])
+    assert raised.value.code == chromie.EXIT_USAGE

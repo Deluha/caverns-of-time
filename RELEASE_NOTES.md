@@ -26,8 +26,13 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   touched: no dump, a `baseline` row after the dump without its own, a row with no SQL, a scratch database that is the
   source or not empty. A failing step raises `TimewalkFailed` and leaves the scratch database as it is.
   `timewalking.record_dump(connection, version, path)` attaches a dump, once, to a `baseline` row taken without one.
-  New exceptions `VersionNotFound`, `TimewalkRefused` and `TimewalkFailed`. The comparison with the recorded fingerprint
-  and the `chromie` commands follow.
+  New exceptions `VersionNotFound`, `TimewalkRefused` and `TimewalkFailed`.
+- A timewalk compares the rebuilt schema, as `drift` compares, with the fingerprint recorded at exactly the version
+  (`Timewalk.fingerprint_version`, `Timewalk.differences`; none recorded there compares nothing). `chromie timewalk
+  VERSION [--scratch-dsn DSN] [--changeset DIRECTORY ...]` (`CAVERNS_SCRATCH_DSN` when no `--scratch-dsn`; here
+  `--changeset` takes a directory, not a name) prints the rows replayed and skipped and the comparison; exit 0 for a
+  rebuild with no difference, 1 for a difference, a skipped `failed` or `accepted` row or a failed replay, 2 for
+  usage, environment or a refusal. The remaining `chromie` commands follow.
 
 ### Phase 5 — Murozond
 

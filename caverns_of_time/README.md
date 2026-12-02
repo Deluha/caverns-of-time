@@ -536,8 +536,21 @@ row (`"accepted"`: its effect was there without Caverns running it, so replaying
 lacks) and Caverns' own changeset (`"caverns"`: its tables are not part of a consumer's schema). The strings are the
 constants `SOURCE_ARCHIVE`, `SOURCE_CHANGESET`, `SKIPPED_FAILED`, `SKIPPED_ACCEPTED` and `SKIPPED_CAVERNS`.
 
-*What it returns.* `Timewalk(version, dump_version, replayed, skipped)`, frozen: `replayed` a tuple of `Replayed(entry,
-source)`, `skipped` a tuple of `Skipped(entry, reason)`, `entry` the `LedgerEntry`, both in version order.
+*What it returns.* `Timewalk(version, dump_version, replayed, skipped, fingerprint_version, differences)`, frozen:
+`replayed` a tuple of `Replayed(entry, source)`, `skipped` a tuple of `Skipped(entry, reason)`, `entry` the
+`LedgerEntry`, both in version order; `fingerprint_version` and `differences` come from the comparison below.
+
+*The comparison.* The same read-only REPEATABLE READ transaction of the source also reads the fingerprint recorded at
+exactly `version` (only the last row of a run records one, so an intermediate row of a multi-step run has none). When there is one, then, after the replay, the scratch
+database is read over the schemas that fingerprint covers, in a read-only transaction under the settings
+`infinite.fingerprint` pins, and compared exactly as `infinite.drift` compares a live database (the same comparison,
+restricted to the kinds the recorded document holds): `Timewalk.fingerprint_version` is `version` and
+`Timewalk.differences` a tuple of `Difference(kind, name, change)` (`removed`: the recorded fingerprint holds it and
+the rebuild lacks it; `added`: the rebuild has it and the fingerprint does not; `changed`). A recorded schema the
+rebuild lacks does not raise: its objects read as `removed`. When no fingerprint is recorded at `version`,
+`fingerprint_version` is `None`, `differences` is empty and nothing was compared. A difference means the dump and the
+archived steps do not rebuild the schema the fingerprint saw (a change made outside Caverns' steps, an accepted row, a
+row skipped).
 
 *Refusals.* Everything is decided, from the source's snapshot and read-only queries of the scratch database, before
 anything is written to the scratch database, and every reason found goes into one `TimewalkRefused` (`.reasons`, a
@@ -557,8 +570,7 @@ statement). A failed dump is rolled back. **The scratch database is left as the 
 failed one stay committed (a failed step outside a transaction may leave its partial effect), so drop the scratch
 database and create a new one to try again. Each replayed step is logged through the `caverns_of_time.timewalking`
 logger at INFO. Step SQL and dumps run on the scratch database as stored; a step that reads or writes outside the
-database (a `COPY ... PROGRAM`, a call to another database) runs there too. This release does not compare the rebuilt
-schema with the recorded fingerprint, and has no command.
+database (a `COPY ... PROGRAM`, a call to another database) runs there too. `chromie timewalk` is the command.
 
 `record_dump(connection, version, dump)` attaches a dump to a `baseline` row that has none (a baseline taken before
 dumps existed, or without one): `dump` is a `pathlib.Path` (a `ChangesetError` for anything else) to a plain-format,
@@ -576,7 +588,7 @@ client does, so name the host and database in the string. Every command takes
 `--format text|json` (default `text`). Results go to stdout, warnings and errors to stderr. Exit codes:
 0 success, 1 a finding the command exists to report, 2 a usage or environment error (bad arguments, no
 connection string, a refused connection, a Caverns error); any other error, a driver or OS one included, is
-also exit 2, never a finding. Every command only reads except `delete-epoch`, which deletes epochs' rows and asks
+also exit 2, never a finding. Every command only reads (`timewalk` writes the scratch database alone) except `delete-epoch`, which deletes epochs' rows and asks
 first.
 
 `chromie log [--changeset NAME] [--limit N]` shows the ledger, newest first, as a table (`--limit` defaults to
@@ -704,6 +716,34 @@ installed, an unwatched schema, a missing directory. `--format json` prints
 ```
 
 With nothing found: `✅ No drift — the live schema matches the fingerprint at ledger version 4.`
+
+`chromie timewalk VERSION [--scratch-dsn DSN] [--changeset DIRECTORY ...]` rebuilds the schema as of ledger version
+`VERSION` (a positive integer, else a usage error) in a scratch database and compares it with the fingerprint recorded
+there (`timewalking.timewalk`). It opens two connections, the source (`--dsn` / `CAVERNS_DSN`, only read) and the
+scratch database (`--scratch-dsn`, else the `CAVERNS_SCRATCH_DSN` environment variable; neither is a usage error), an
+empty database you created; neither connection string is ever printed. `--changeset` is repeatable and, here only,
+takes a **DIRECTORY** (named after the directory), not a name as in `log`, `status` and `drift`: its steps replay the
+rows the archive lacks. Text output: a heading, a table of the rows after the dump in version order (`REPLAYED` is
+`archive`, `changeset`, `skipped (failed)`, `skipped (accepted)` or `skipped (caverns)`), and the comparison, whose
+differences print as `drift` prints them (a warning line counts them):
+
+```text
+ℹ️ Timewalk to ledger version 7 from the schema dump of version 3.
+VERSION  CHANGESET  LABEL   REPLAYED
+      5  app        orders  archive
+      6  app_old    legacy  skipped (accepted)
+⚠️ 1 row left out (failed or accepted): the rebuilt schema lacks their effect.
+✅ The rebuilt schema matches the fingerprint recorded at version 7.
+```
+
+Without a fingerprint at `VERSION`: `ℹ️ No fingerprint recorded at version 7: the rebuilt schema was not compared.`;
+without rows after the dump: `ℹ️ Nothing was replayed after the schema dump of version 3.` `--format json` prints
+`{"version", "dump_version", "replayed": [{"version", "changeset", "label", "source"}], "skipped": [{"version",
+"changeset", "label", "reason"}], "fingerprint_version", "differences": [{"kind", "name", "change"}]}`. Exit 0 when
+the schema was rebuilt and nothing differs, or nothing was compared; 1 on any difference, on a skipped row whose reason
+is `failed` or `accepted` (a skipped Caverns row does not count: it never changes a consumer's schema) and on a failed
+replay (`TimewalkFailed`: an error line with its message, the scratch database left as it is); 2 on a usage or
+environment error, an unknown version or a refusal (`TimewalkRefused`: the error line lists every reason).
 
 ## Interfaces & contracts
 
@@ -864,7 +904,8 @@ With nothing found: `✅ No drift — the live schema matches the fingerprint at
   their columns are documented above, and no function reads them in this release: query them.
 - `timewalking.timewalk(source, scratch, version, *, changesets=()) -> Timewalk` and
   `timewalking.record_dump(connection, version, dump) -> None`: see Timewalking. `Timewalk(version, dump_version,
-  replayed, skipped)`, `Replayed(entry, source)` and `Skipped(entry, reason)` are frozen dataclasses.
+  replayed, skipped, fingerprint_version, differences)`, `Replayed(entry, source)` and `Skipped(entry, reason)` are
+  frozen dataclasses.
 - The public names are `Connection`, `LedgerEntry`, `Status`, `StepStatus`, `Step`, `Changeset`, `Fingerprint`,
   `Difference`, `Drift`, `Classification`, `Finding`, `Risk`, `TrackedTable`, `Epoch`, `EpochTable`, `Column`, `TableAt`, `EpochDiff`, `TableDiff`, `ColumnChange`, `RowChange`, `Timewalk`, `Replayed`, `Skipped` and the functions above; the exceptions, all in `caverns_of_time.errors`, are
   `CavernsError` (the base), `ChangesetError`, `LedgerNotInstalled`, `PreflightRefused`, `GuardRefused`, `DriftRefused`, `StepFailed`,

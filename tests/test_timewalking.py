@@ -21,6 +21,7 @@ from caverns_of_time.errors import (
     TimewalkRefused,
     VersionNotFound,
 )
+from caverns_of_time.infinite import Difference
 from caverns_of_time.nozdormu import Changeset, Step, apply, baseline, history, install
 from caverns_of_time.timewalking import Replayed, Skipped, Timewalk, record_dump, timewalk
 
@@ -120,6 +121,71 @@ def _timeline(conn: Any, directory: Path) -> tuple[int, list[int]]:
 
 def _setting(conn: Any, name: str) -> str:
     return str(_query(conn, "SELECT current_setting(%s)", (name,))[0][0])
+
+
+# --- the comparison with the recorded fingerprint ----------------------------------------------
+
+
+def test_a_clean_timewalk_matches_the_fingerprint_recorded_at_the_version(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    base, versions = _timeline(ledger_conn, tmp_path)
+
+    result = timewalk(ledger_conn, scratch_conn, versions[-1])
+
+    assert (result.fingerprint_version, result.differences) == (versions[-1], ())
+
+
+def test_a_timewalk_to_the_baseline_matches_its_fingerprint(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    base, _ = _timeline(ledger_conn, tmp_path)
+
+    result = timewalk(ledger_conn, scratch_conn, base)
+
+    assert (result.fingerprint_version, result.differences) == (base, ())
+
+
+def test_a_version_without_a_fingerprint_compares_nothing(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)  # only the last row of a run records a fingerprint
+
+    result = timewalk(ledger_conn, scratch_conn, versions[0])
+
+    assert (result.fingerprint_version, result.differences) == (None, ())
+
+
+def test_a_change_made_outside_the_timeline_shows_as_a_difference(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    _execute(ledger_conn, "ALTER TABLE nozdormu_test.users ADD COLUMN nickname text")
+    more = Changeset("app_more", [Step("more", "CREATE TABLE nozdormu_test.more (id integer)")])
+    (entry,) = apply(ledger_conn, more, on_drift="warn")  # the fingerprint it records absorbs the drift
+
+    result = timewalk(ledger_conn, scratch_conn, entry.version)
+
+    assert result.fingerprint_version == entry.version
+    assert result.differences == (Difference("column", "nozdormu_test.users.nickname", "removed"),)
+
+
+def test_a_recorded_schema_the_rebuild_lacks_shows_its_objects_as_removed(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    install(ledger_conn)
+    _execute(ledger_conn, SOURCE_SQL)
+    schemaless = "SELECT pg_catalog.set_config('search_path', '', false);\n"  # a dump that lacks nozdormu_test
+    entry = baseline(ledger_conn, BASE, dump=_write_dump(tmp_path, schemaless))
+
+    result = timewalk(ledger_conn, scratch_conn, entry.version)
+
+    assert result.fingerprint_version == entry.version
+    assert [(d.kind, d.name, d.change) for d in result.differences] == [
+        ("table", "nozdormu_test.users", "removed"),
+        ("column", "nozdormu_test.users.id", "removed"),
+        ("column", "nozdormu_test.users.name", "removed"),
+        ("index", "nozdormu_test.users_pkey", "removed"),
+        ("constraint", "nozdormu_test.users.users_pkey", "removed"),
+    ]
 
 
 # --- the replay ----------------------------------------------------------------------------

@@ -3,7 +3,8 @@
 Input: a source connection (the database with the ledger, never written by a timewalk) and a scratch connection (an
 empty database the consumer created), both DB-API 2.0 connections (autocommit off), and a ledger version. Output:
 the baseline's schema dump restored in the scratch database and every step recorded after it, up to the version,
-replayed there from the SQL the step archive holds (else from a supplied changeset), as a `Timewalk`. `record_dump`
+replayed there from the SQL the step archive holds (else from a supplied changeset), then compared with the
+fingerprint recorded at the version (when there is one), as a `Timewalk`. `record_dump`
 attaches a dump to a baseline taken before the dump existed: its row in `caverns.schema_dump`, written through the
 shared writer in `_dump`. The module imports no database driver. Contract and behaviour:
 `caverns_of_time/README.md`.
@@ -37,6 +38,7 @@ from caverns_of_time._connection import (
     recorded_error,
     transaction,
 )
+from caverns_of_time._fingerprint import Difference, Fingerprint, differences_from, fingerprint_at
 from caverns_of_time.errors import (
     ChangesetError,
     LedgerNotInstalled,
@@ -111,23 +113,32 @@ class Skipped:
 @dataclass(frozen=True)
 class Timewalk:
     """A rebuilt schema: the ledger *version*, the version of the *dump* restored first, the rows replayed after it and
-    the rows skipped, each in version order."""
+    the rows skipped, each in version order.
+
+    `fingerprint_version` is *version* when a fingerprint is recorded at exactly that version, and then `differences`
+    holds what differs between it and the rebuilt schema; None and empty when none is recorded there (nothing was
+    compared).
+    """
 
     version: int
     dump_version: int
     replayed: tuple[Replayed, ...]
     skipped: tuple[Skipped, ...]
+    fingerprint_version: int | None = None
+    differences: tuple[Difference, ...] = ()
 
 
 @dataclass(frozen=True)
 class _Source:
     """What a timewalk reads of the source: its ledger through the version, the latest dump at or before it as
-    (version, text), the archived SQL by checksum, and the (database name, server start time) of the connection."""
+    (version, text), the archived SQL by checksum, the (database name, server start time) of the connection and the
+    fingerprint recorded at exactly the version (None when there is none)."""
 
     entries: tuple[LedgerEntry, ...]
     dump: tuple[int, str] | None
     archive: Mapping[str, str]
     identity: tuple[object, ...]
+    fingerprint: Fingerprint | None
 
 
 def _validate_version(version: object) -> None:
@@ -178,8 +189,8 @@ def _needs_sql(entry: LedgerEntry) -> bool:
 
 
 def _read_source(source: Connection, version: int) -> _Source:
-    """Read the ledger through *version*, its latest dump and the archived SQL, in one read-only REPEATABLE READ
-    transaction; `VersionNotFound` when no row has the version."""
+    """Read the ledger through *version*, its latest dump, the archived SQL and the fingerprint recorded at *version*,
+    in one read-only REPEATABLE READ transaction; `VersionNotFound` when no row has the version."""
     with read_only(source, repeatable_read=True) as cursor:
         _require_tables(cursor)
         cursor.execute(_SELECT_THROUGH_SQL, (version,))
@@ -196,7 +207,8 @@ def _read_source(source: Connection, version: int) -> _Source:
             archive = {str(row[0]): str(row[1]) for row in cursor.fetchall()}
         cursor.execute(_IDENTITY_SQL)
         identity = tuple(cursor.fetchone() or ())
-    return _Source(entries, dump, archive, identity)
+        recorded = fingerprint_at(cursor, version)
+    return _Source(entries, dump, archive, identity, recorded)
 
 
 def _plan(source: _Source, supplied: Mapping[str, Step]) -> tuple[list[tuple[Replayed, str]], list[Skipped], list[str]]:
@@ -311,17 +323,32 @@ def _replay(scratch: Connection, planned: list[tuple[Replayed, str]]) -> None:
         )
 
 
+def _compare(scratch: Connection, recorded: Fingerprint) -> tuple[Difference, ...]:
+    """What differs between the rebuilt schema and *recorded*, over the schemas *recorded* covers, as `infinite.drift`
+    compares a live database (a schema the rebuild lacks reads as empty: its objects are `removed`)."""
+    with read_only(scratch) as cursor:
+        return tuple(differences_from(cursor, recorded, recorded.schemas))
+
+
 def timewalk(
     source: Connection, scratch: Connection, version: int, *, changesets: Collection[Changeset] = ()
 ) -> Timewalk:
     """Rebuild the schema as it was at ledger *version* in the *scratch* database; the *source* is never written.
 
     The source is read in one read-only REPEATABLE READ transaction: the ledger rows through *version*, the latest
-    schema dump at or before it (version D) and the SQL of the steps the archive holds. The dump is restored on
+    schema dump at or before it (version D), the SQL of the steps the archive holds and the fingerprint recorded at
+    exactly *version*. The dump is restored on
     the scratch database, then each consumer row after D through *version* is replayed in version order: an
     `applied` row from the archive, else from the step of a supplied changeset (*changesets*) with the same checksum
     (`Replayed.source`), one transaction per step (autocommit for a step outside a transaction). Skipped, and listed:
     `failed` rows, `accepted` rows (their effect was there without Caverns running it) and Caverns' own rows.
+
+    Then, when a fingerprint is recorded at exactly *version* (a row of a multi-step run may have none), the scratch
+    database is read over the schemas that fingerprint covers, in a read-only transaction under the settings
+    `infinite.fingerprint` pins, and compared as `infinite.drift` compares: `Timewalk.fingerprint_version` is
+    *version* and `Timewalk.differences` what differs (`removed`: recorded, not rebuilt; `added`: rebuilt, not
+    recorded; a recorded schema the rebuild lacks shows its objects as `removed`). Without one, `fingerprint_version`
+    is None and nothing is compared.
 
     Everything is decided before the scratch database is touched, and every reason is collected into one
     `TimewalkRefused`: no dump at or before *version*, a `baseline` row after the dump without a dump of its own, an
@@ -352,7 +379,15 @@ def timewalk(
     _restore(scratch, dump_version, dump)
     _replay(scratch, replay)
     _log.info("timewalked to ledger version %d from the dump of version %d", version, dump_version)
-    return Timewalk(version, dump_version, tuple(r for r, _ in replay), tuple(skipped))
+    differences = () if read.fingerprint is None else _compare(scratch, read.fingerprint)
+    return Timewalk(
+        version,
+        dump_version,
+        tuple(r for r, _ in replay),
+        tuple(skipped),
+        None if read.fingerprint is None else version,
+        differences,
+    )
 
 
 def record_dump(connection: Connection, version: int, dump: Path) -> None:

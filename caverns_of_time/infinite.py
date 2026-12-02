@@ -16,15 +16,13 @@ from caverns_of_time._fingerprint import (
     Difference,
     Fingerprint,
     capture,
-    compare,
     compared_schemas,
+    differences_from,
     fingerprint_current,
     fingerprint_table_exists,
     latest,
     named_schemas,
-    read_document,
     resolve_schemas,
-    restrict,
     watched_schemas,
 )
 from caverns_of_time.errors import ChangesetError, LedgerNotInstalled, NoFingerprint
@@ -105,6 +103,5 @@ def drift(
             and status.step.check is not None
             and not run_check(cursor, status.step.label, status.step.check)
         )
-        live = read_document(cursor, compared)
-    differences = compare(restrict(recorded.document, compared), live)
+        differences = differences_from(cursor, recorded, compared)
     return Drift(version, compared, tuple(differences), disagreements)
