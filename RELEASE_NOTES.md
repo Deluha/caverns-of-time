@@ -4,7 +4,12 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
 
 ## v0.1.0 — in development
 
-### Phase 6 — Timewalking (in progress)
+### Phase 6 — Timewalking
+
+A recorded past that can be rebuilt: every step's SQL and the baseline's schema dump are kept, and a scratch
+database is brought to any ledger version. **Upgrade:** run `install()` once, as the schema's owner (own steps
+`archive` and `schema_dump`), and grant runner roles `SELECT, INSERT` on `caverns.step_archive` and
+`caverns.schema_dump`.
 
 - `caverns.step_archive` (own step `archive`, append-only) keeps the SQL of each step a ledger row records, keyed by its
   checksum, for `apply`, `accept`, a failed step and `baseline`; the check SQL is not kept and earlier rows are not
