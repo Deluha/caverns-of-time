@@ -323,9 +323,11 @@ def test_every_sql_constant_names_the_own_tables_in_the_own_schema(table: str) -
             assert qualifier == nozdormu._OWN_CHANGESET_NAME, name
 
 
-def test_the_own_changeset_is_the_seven_own_steps_in_order() -> None:
+def test_the_own_changeset_is_the_eight_own_steps_in_order() -> None:
     labels = [step.label for step in nozdormu._OWN_CHANGESET.steps]
-    assert labels == ["ledger", "fingerprint", "epochs", "privileges", "fingerprint_server", "acknowledgement", "drift"]
+    assert labels == [
+        "ledger", "fingerprint", "epochs", "privileges", "fingerprint_server", "acknowledgement", "drift", "archive",
+    ]  # fmt: skip
     assert all(step.check for step in nozdormu._OWN_CHANGESET.steps)
 
 
@@ -339,6 +341,7 @@ _OWN_STEP_CHECKSUMS = {
     "fingerprint_server": "83988cb43b79b838e7d58659a1cee8003bcf20e3670b5025bd6f2bc0d8bde5fb",
     "acknowledgement": "2495a898d4ec7122fef1051425ccc8f8567a34a7142a95c80453298b3bc8a0ba",
     "drift": "895b428a77209920b05ab8412c17060a90e8cc574e2c6183a86596cd8719f1f8",
+    "archive": "1521787fafeee33dc34a0084aa2b274ee3fe3ed9c1e652008c8ecea6317b957c",
 }
 
 

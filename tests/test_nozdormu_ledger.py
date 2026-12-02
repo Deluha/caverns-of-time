@@ -48,6 +48,7 @@ OWN_ROWS = [
     (5, "caverns", "fingerprint_server", "applied"),
     (6, "caverns", "acknowledgement", "applied"),
     (7, "caverns", "drift", "applied"),
+    (8, "caverns", "archive", "applied"),
 ]
 FINGERPRINT_ROWS = "SELECT version, schemas, hash FROM caverns.fingerprint ORDER BY version"
 FIRST_TWO = Changeset("app", [SCHEMA, TABLE])
@@ -144,6 +145,7 @@ def test_install_accepts_its_own_step_when_the_table_exists_without_its_row(ledg
         ("caverns", "fingerprint_server", "applied"),
         ("caverns", "acknowledgement", "applied"),
         ("caverns", "drift", "applied"),
+        ("caverns", "archive", "applied"),
     ]
     assert entries[0].duration_ms is None
     assert len(preflight(ledger_conn, APP)) == len(APP.steps)
@@ -243,6 +245,7 @@ def test_install_accepts_the_privileges_step_when_the_revocations_are_already_th
         ("fingerprint_server", "applied"),
         ("acknowledgement", "applied"),
         ("drift", "applied"),
+        ("archive", "applied"),
     ]
 
 
@@ -451,6 +454,7 @@ def test_a_ledger_of_the_previous_release_upgrades_with_install(
         (5, "fingerprint_server", "applied"),
         (6, "acknowledgement", "applied"),
         (7, "drift", "applied"),
+        (8, "archive", "applied"),
     ]
     assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
     assert _exists(ledger_conn, "caverns.fingerprint")
@@ -580,7 +584,7 @@ def test_an_installation_of_the_previous_release_gets_the_fingerprint_server_ste
     assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
     apply(ledger_conn, FIRST_TWO)  # a new apply records the version
     server = _query(ledger_conn, SERVER_VERSION_NUM)[0][0]
-    assert _query(ledger_conn, RECORDED_SERVER_VERSIONS) == [(4, None), (9, server)]
+    assert _query(ledger_conn, RECORDED_SERVER_VERSIONS) == [(4, None), (10, server)]
     assert infinite.drift(ledger_conn).differences == ()
 
 
@@ -594,6 +598,7 @@ def test_install_accepts_the_fingerprint_server_step_when_the_column_is_already_
         ("fingerprint_server", "accepted"),
         ("acknowledgement", "applied"),
         ("drift", "applied"),
+        ("archive", "applied"),
     ]
 
 
@@ -810,7 +815,7 @@ def test_apply_runs_a_whole_changeset_on_an_empty_database(ledger_conn: Any) -> 
     install(ledger_conn)
     entries = apply(ledger_conn, APP)
     assert [(e.changeset, e.label, e.outcome) for e in entries] == [("app", s.label, "applied") for s in APP.steps]
-    assert [e.version for e in entries] == [8, 9, 10]
+    assert [e.version for e in entries] == [9, 10, 11]
     assert [e.checksum for e in entries] == [s.checksum for s in APP.steps]
     assert all(e.duration_ms is not None and e.duration_ms >= 0 and e.error is None for e in entries)
     assert _exists(ledger_conn, "nozdormu_test.t") and _exists(ledger_conn, "nozdormu_test.t_id")
@@ -945,11 +950,11 @@ def test_a_failing_step_is_rolled_back_recorded_and_raised(ledger_conn: Any) -> 
     with pytest.raises(StepFailed) as failed:
         apply(ledger_conn, FAILING)
     _assert_idle(ledger_conn)
-    assert (failed.value.label, failed.value.version) == ("bad", 9)
+    assert (failed.value.label, failed.value.version) == ("bad", 10)
     assert isinstance(failed.value.__cause__, DRIVER_ERRORS)
     assert _query(ledger_conn, APP_ROWS) == [("schema", "applied"), ("bad", "failed")]
     row = _query(ledger_conn, "SELECT version, error, duration_ms FROM caverns.ledger WHERE outcome = 'failed'")[0]
-    assert row[0] == 9 and row[1] == "22012: division by zero" and row[2] >= 0
+    assert row[0] == 10 and row[1] == "22012: division by zero" and row[2] >= 0
     assert not _exists(ledger_conn, "nozdormu_test.bad")  # rolled back with its transaction
     assert not _exists(ledger_conn, "nozdormu_test.later")  # later steps did not run
     assert _statuses(ledger_conn, FAILING) == {"schema": Status.APPLIED, "bad": Status.PENDING, "later": Status.PENDING}
@@ -1564,9 +1569,9 @@ def test_the_default_schemas_are_every_one_but_the_system_ones_and_caverns(ledge
 def test_apply_records_one_fingerprint_at_the_last_ledger_row(ledger_conn: Any) -> None:
     install(ledger_conn)
     entries = apply(ledger_conn, FIRST_TWO)
-    assert [e.version for e in entries] == [8, 9]
+    assert [e.version for e in entries] == [9, 10]
     live = take_fingerprint(ledger_conn)
-    assert _query(ledger_conn, FINGERPRINT_ROWS) == [(9, list(live.schemas), live.hash)]
+    assert _query(ledger_conn, FINGERPRINT_ROWS) == [(10, list(live.schemas), live.hash)]
     assert _query(ledger_conn, "SELECT document FROM caverns.fingerprint") == [(live.document,)]
     assert "nozdormu_test" in live.schemas and live.document["nozdormu_test"]["table"] == {"t": {"kind": "r"}}
 
@@ -1588,9 +1593,9 @@ def test_a_failing_step_records_the_fingerprint_with_its_failed_row(ledger_conn:
     install(ledger_conn)
     with pytest.raises(StepFailed) as failed:
         apply(ledger_conn, FAILING)
-    assert failed.value.version == 9
+    assert failed.value.version == 10
     live = take_fingerprint(ledger_conn)  # the failed step was rolled back: this is what the first step left
-    assert _query(ledger_conn, FINGERPRINT_ROWS) == [(9, list(live.schemas), live.hash)]
+    assert _query(ledger_conn, FINGERPRINT_ROWS) == [(10, list(live.schemas), live.hash)]
     assert "nozdormu_test" in live.schemas and live.document["nozdormu_test"]["table"] == {}
 
 
@@ -1644,7 +1649,7 @@ def test_apply_warns_of_drift_before_it_runs(ledger_conn: Any, caplog: pytest.Lo
         apply(ledger_conn, APP, on_drift="warn")
     warnings = [r.getMessage() for r in caplog.records if r.name == "caverns_of_time.nozdormu"]
     assert warnings == ["drift before applying changeset app: added column nozdormu_test.t.note"]
-    assert [row[0] for row in _query(ledger_conn, FINGERPRINT_ROWS)] == [9, 10]  # the run went ahead
+    assert [row[0] for row in _query(ledger_conn, FINGERPRINT_ROWS)] == [10, 11]  # the run went ahead
     caplog.clear()
     with caplog.at_level(logging.WARNING):  # the new fingerprint holds the column: no difference left
         apply(ledger_conn, Changeset("app", [*APP.steps, Step("more", "CREATE TABLE nozdormu_test.more ()")]))
@@ -1655,7 +1660,7 @@ def test_apply_warns_of_drift_before_it_runs(ledger_conn: Any, caplog: pytest.Lo
 
 
 def _history_ledger(conn: Any) -> None:
-    """The ledger with its own rows (1 to 7), then app's three steps (8 to 10) and one other changeset's row."""
+    """The ledger with its own rows (1 to 8), then app's three steps (9 to 11) and one other changeset's row."""
     install(conn)
     apply(conn, APP)
     _execute(
@@ -1669,10 +1674,10 @@ def _history_ledger(conn: Any) -> None:
 def test_history_is_the_whole_ledger_newest_first(ledger_conn: Any) -> None:
     _history_ledger(ledger_conn)
     entries = history(ledger_conn)
-    assert [e.version for e in entries] == [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+    assert [e.version for e in entries] == [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
     assert [(e.changeset, e.label) for e in entries] == [
         ("other", "x"), ("app", "index"), ("app", "table"), ("app", "schema"),
-        ("caverns", "drift"), ("caverns", "acknowledgement"), ("caverns", "fingerprint_server"),
+        ("caverns", "archive"), ("caverns", "drift"), ("caverns", "acknowledgement"), ("caverns", "fingerprint_server"),
         ("caverns", "privileges"), ("caverns", "epochs"), ("caverns", "fingerprint"), ("caverns", "ledger"),
     ]  # fmt: skip
     _assert_idle(ledger_conn)
@@ -1682,6 +1687,7 @@ def test_history_of_one_changeset(ledger_conn: Any) -> None:
     _history_ledger(ledger_conn)
     assert [e.label for e in history(ledger_conn, changeset="app")] == ["index", "table", "schema"]
     assert [e.label for e in history(ledger_conn, changeset="caverns")] == [
+        "archive",
         "drift",
         "acknowledgement",
         "fingerprint_server",
@@ -1695,9 +1701,9 @@ def test_history_of_one_changeset(ledger_conn: Any) -> None:
 
 def test_history_limit_keeps_the_newest_rows(ledger_conn: Any) -> None:
     _history_ledger(ledger_conn)
-    assert [e.version for e in history(ledger_conn, limit=2)] == [11, 10]
-    assert [e.version for e in history(ledger_conn, changeset="app", limit=1)] == [10]
-    assert len(history(ledger_conn, limit=100)) == 11
+    assert [e.version for e in history(ledger_conn, limit=2)] == [12, 11]
+    assert [e.version for e in history(ledger_conn, changeset="app", limit=1)] == [11]
+    assert len(history(ledger_conn, limit=100)) == 12
 
 
 def test_history_refuses_a_ledger_that_is_not_installed(ledger_conn: Any) -> None:
@@ -1992,6 +1998,7 @@ def test_install_accepts_the_acknowledgement_step_when_the_table_is_already_ther
     assert [(e.label, e.outcome) for e in install(ledger_conn)] == [
         ("acknowledgement", "accepted"),
         ("drift", "applied"),
+        ("archive", "applied"),
     ]
 
 
@@ -2301,7 +2308,7 @@ WITH_MORE = Changeset("app", [SCHEMA, TABLE, INDEX, MORE])
 
 
 def _drifted(conn: Any) -> None:
-    """The first two steps of `APP` applied (a fingerprint recorded at ledger version 9), then an out-of-band column."""
+    """The first two steps of `APP` applied (a fingerprint recorded at ledger version 10), then a stray column."""
     _applied_prefix(conn)
     _execute(conn, ADD_NOTE)
 
@@ -2316,13 +2323,13 @@ def test_apply_refuses_drift_by_default_and_writes_nothing(ledger_conn: Any) -> 
     before = _written(ledger_conn)
     with pytest.raises(DriftRefused) as refused:
         apply(ledger_conn, APP)
-    assert refused.value.fingerprint_version == 9
+    assert refused.value.fingerprint_version == 10
     assert [(d.change, d.kind, d.name) for d in refused.value.differences] == [
         ("added", "column", "nozdormu_test.t.note")
     ]
     assert isinstance(refused.value.differences, tuple)
     assert str(refused.value) == (
-        "the live schema differs from the fingerprint at ledger version 9: added column nozdormu_test.t.note: "
+        "the live schema differs from the fingerprint at ledger version 10: added column nozdormu_test.t.note: "
         "apply with on_drift='warn' to proceed and record the drift"
     )
     _assert_idle(ledger_conn)
@@ -2352,7 +2359,7 @@ def test_the_refusal_lists_the_first_five_differences_and_counts_the_rest(ledger
     if created > 5:
         listing += f", and {created - 5} more"
     assert str(refused.value) == (
-        f"the live schema differs from the fingerprint at ledger version 9: {listing}: "
+        f"the live schema differs from the fingerprint at ledger version 10: {listing}: "
         "apply with on_drift='warn' to proceed and record the drift"
     )
 
@@ -2363,14 +2370,14 @@ def test_warn_proceeds_logs_and_records_the_drift_with_the_first_row(
     _drifted(ledger_conn)
     with caplog.at_level(logging.WARNING):
         entries = apply(ledger_conn, WITH_MORE, on_drift="warn")
-    assert [(e.label, e.version) for e in entries] == [("index", 10), ("more", 11)]
+    assert [(e.label, e.version) for e in entries] == [("index", 11), ("more", 12)]
     warnings = [r.getMessage() for r in caplog.records if r.name == WARNINGS]
     assert warnings == ["drift before applying changeset app: added column nozdormu_test.t.note"]
     (row,) = _query(ledger_conn, DRIFT_ROWS)  # one record for the run, at its first row
-    recorded = _query(ledger_conn, "SELECT schemas FROM caverns.fingerprint WHERE version = 9")[0][0]
-    assert row == (10, 9, recorded, [NOTE_ADDED])
+    recorded = _query(ledger_conn, "SELECT schemas FROM caverns.fingerprint WHERE version = 10")[0][0]
+    assert row == (11, 10, recorded, [NOTE_ADDED])
     assert "nozdormu_test" in row[2]
-    assert [r[0] for r in _query(ledger_conn, FINGERPRINT_ROWS)] == [9, 11]
+    assert [r[0] for r in _query(ledger_conn, FINGERPRINT_ROWS)] == [10, 12]
     assert _query(ledger_conn, DRIFT_COUNT) == [(1,)]
     assert _query(ledger_conn, "SELECT recorded_at IS NOT NULL FROM caverns.drift") == [(True,)]
 
@@ -2383,7 +2390,7 @@ def test_the_next_apply_after_a_warn_run_sees_no_drift(ledger_conn: Any, caplog:
         entries = apply(ledger_conn, WITH_MORE)  # the default refuses on drift: none is left
     assert [e.label for e in entries] == ["more"]
     assert "drift before" not in caplog.text
-    assert [row[0] for row in _query(ledger_conn, DRIFT_ROWS)] == [10]
+    assert [row[0] for row in _query(ledger_conn, DRIFT_ROWS)] == [11]
 
 
 def test_drift_is_recorded_with_a_failed_first_row(ledger_conn: Any) -> None:
@@ -2392,10 +2399,10 @@ def test_drift_is_recorded_with_a_failed_first_row(ledger_conn: Any) -> None:
     _execute(ledger_conn, "CREATE TABLE nozdormu_test.oob ()")
     with pytest.raises(StepFailed) as failed:
         apply(ledger_conn, FAILING, on_drift="warn")
-    assert failed.value.version == 9
+    assert failed.value.version == 10
     differences = [{"kind": "table", "name": "nozdormu_test.oob", "change": "added"}]
-    assert [row[:2] + row[3:] for row in _query(ledger_conn, DRIFT_ROWS)] == [(9, 8, differences)]
-    assert [row[0] for row in _query(ledger_conn, FINGERPRINT_ROWS)] == [8, 9]
+    assert [row[:2] + row[3:] for row in _query(ledger_conn, DRIFT_ROWS)] == [(10, 9, differences)]
+    assert [row[0] for row in _query(ledger_conn, FINGERPRINT_ROWS)] == [9, 10]
 
 
 def test_drift_is_recorded_with_a_failed_first_row_of_a_non_transactional_step(ledger_conn: Any) -> None:
@@ -2404,7 +2411,7 @@ def test_drift_is_recorded_with_a_failed_first_row_of_a_non_transactional_step(l
     _execute(ledger_conn, "CREATE TABLE nozdormu_test.oob ()")
     with pytest.raises(StepFailed) as failed:
         apply(ledger_conn, UNIQUE_APP, on_drift="warn")
-    assert [row[:2] for row in _query(ledger_conn, DRIFT_ROWS)] == [(failed.value.version, 10)]
+    assert [row[:2] for row in _query(ledger_conn, DRIFT_ROWS)] == [(failed.value.version, 11)]
 
 
 def test_drift_is_recorded_with_an_accepted_first_row(ledger_conn: Any) -> None:
@@ -2412,9 +2419,9 @@ def test_drift_is_recorded_with_an_accepted_first_row(ledger_conn: Any) -> None:
     apply(ledger_conn, Changeset("app", [SCHEMA]))
     _execute(ledger_conn, TABLE.sql)  # present without a row: drift, and the step reads `unknown`
     entries = apply(ledger_conn, FIRST_TWO, accept=["table"], on_drift="warn")
-    assert [(e.label, e.outcome, e.version) for e in entries] == [("table", "accepted", 9)]
+    assert [(e.label, e.outcome, e.version) for e in entries] == [("table", "accepted", 10)]
     assert [(row[0], row[1], [d["name"] for d in row[3]]) for row in _query(ledger_conn, DRIFT_ROWS)] == [
-        (9, 8, ["nozdormu_test.t", "nozdormu_test.t.id"])
+        (10, 9, ["nozdormu_test.t", "nozdormu_test.t.id"])
     ]
 
 
@@ -2430,7 +2437,7 @@ def test_drift_goes_with_the_next_row_when_another_runner_applied_the_first_step
         ledger_conn, APP, stale, frozenset(), frozenset(), consumer=True, on_drift="warn"
     )
     assert [e.label for e in entries] == ["index"]
-    assert [row[:2] for row in _query(ledger_conn, DRIFT_ROWS)] == [(entries[0].version, 8)]
+    assert [row[:2] for row in _query(ledger_conn, DRIFT_ROWS)] == [(entries[0].version, 9)]
 
 
 def test_a_run_whose_steps_are_all_applied_elsewhere_records_no_drift(ledger_conn: Any, second_conn: Any) -> None:
@@ -2488,7 +2495,7 @@ def test_the_refusals_come_in_order_status_acknowledge_guard_drift(ledger_conn: 
         apply(ledger_conn, GUARDED, acknowledge=["drop"])
     assert _query(ledger_conn, DRIFT_COUNT) == [(0,)]
     assert [e.label for e in apply(ledger_conn, GUARDED, acknowledge=["drop"], on_drift="warn")] == ["drop"]
-    assert [row[0] for row in _query(ledger_conn, DRIFT_ROWS)] == [10]
+    assert [row[0] for row in _query(ledger_conn, DRIFT_ROWS)] == [11]
 
 
 def test_the_own_changeset_is_never_checked_for_drift(ledger_conn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2510,7 +2517,7 @@ def test_a_run_that_refuses_drift_in_a_read_only_transaction_leaves_the_session_
 
 
 def _recorded_drift(conn: Any) -> None:
-    """A drift record at ledger version 10, with the fingerprint it refers to at 9."""
+    """A drift record at ledger version 11, with the fingerprint it refers to at 10."""
     _drifted(conn)
     apply(conn, APP, on_drift="warn")
 
@@ -2542,7 +2549,10 @@ def test_install_accepts_the_drift_step_when_the_table_is_already_there(
 ) -> None:
     _install_own_steps(ledger_conn, monkeypatch, 6)
     _execute(ledger_conn, nozdormu._DRIFT_DDL_SQL)  # a restore that kept the table but not the row
-    assert [(e.label, e.outcome) for e in install(ledger_conn)] == [("drift", "accepted")]
+    assert [(e.label, e.outcome) for e in install(ledger_conn)] == [
+        ("drift", "accepted"),
+        ("archive", "applied"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2560,11 +2570,11 @@ def test_the_drift_table_is_append_only(ledger_conn: Any, statement: str) -> Non
 @pytest.mark.parametrize(
     ("version", "fingerprint_version", "differences", "message"),
     [
-        (999, 9, '[{"kind": "table"}]', "violates foreign key constraint"),
+        (999, 10, '[{"kind": "table"}]', "violates foreign key constraint"),
         (1, 999, '[{"kind": "table"}]', "violates foreign key constraint"),
-        (1, 9, "[]", "violates check constraint"),
-        (1, 9, '{"kind": "table"}', "violates check constraint"),
-        (10, 9, '[{"kind": "table"}]', "duplicate key value"),
+        (1, 10, "[]", "violates check constraint"),
+        (1, 10, '{"kind": "table"}', "violates check constraint"),
+        (11, 10, '[{"kind": "table"}]', "duplicate key value"),
     ],
 )
 def test_the_drift_table_refuses_an_inconsistent_row(
@@ -2597,4 +2607,149 @@ def test_a_runner_role_with_the_documented_grants_records_drift(ledger_conn: Any
         apply(ledger_conn, changeset)
     assert [e.label for e in apply(ledger_conn, changeset, on_drift="warn")] == ["noop"]
     _run(ledger_conn, "RESET ROLE")
-    assert [row[0] for row in _query(ledger_conn, DRIFT_ROWS)] == [10]
+    assert [row[0] for row in _query(ledger_conn, DRIFT_ROWS)] == [11]
+
+
+# --- the step archive, Caverns' eighth own step --------------------------------------------
+
+ARCHIVE_ROWS = "SELECT checksum, sql FROM caverns.step_archive ORDER BY checksum"
+ARCHIVE_STEP = nozdormu._OWN_CHANGESET.steps[7]
+
+
+def _archived(conn: Any, *steps: Step) -> list[tuple[str, str]]:
+    """The archive rows the *steps* make, in the archive's order (by checksum)."""
+    return sorted((step.checksum, step.sql) for step in steps)
+
+
+def test_install_archives_its_own_last_step_only(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    # The seven steps before it ran before the archive existed; its own row finds the table its transaction made.
+    assert _query(ledger_conn, ARCHIVE_ROWS) == [(ARCHIVE_STEP.checksum, nozdormu._ARCHIVE_DDL_SQL)]
+    assert ARCHIVE_STEP.label == "archive"
+    assert install(ledger_conn) == []  # applying twice writes nothing the second time
+    assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
+    assert len(_query(ledger_conn, ARCHIVE_ROWS)) == 1
+
+
+def test_apply_archives_the_sql_of_each_applied_step_by_its_checksum(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, APP)
+    assert _query(ledger_conn, ARCHIVE_ROWS) == _archived(ledger_conn, ARCHIVE_STEP, *APP.steps)
+    assert _query(ledger_conn, "SELECT count(*) FROM caverns.step_archive WHERE recorded_at IS NULL") == [(0,)]
+
+
+def test_the_archive_holds_the_step_sql_and_not_its_check(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, FIRST_TWO)
+    stored = " ".join(sql for _, sql in _query(ledger_conn, ARCHIVE_ROWS))
+    assert SCHEMA.sql in stored and TABLE.sql in stored
+    assert str(SCHEMA.check) not in stored and str(TABLE.check) not in stored
+
+
+def test_a_failed_step_is_archived(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    with pytest.raises(StepFailed):
+        apply(ledger_conn, FAILING)
+    assert _query(ledger_conn, ARCHIVE_ROWS) == _archived(ledger_conn, ARCHIVE_STEP, SCHEMA, BAD)  # LATER never ran
+
+
+def test_an_accepted_step_is_archived(ledger_conn: Any) -> None:
+    _applied_prefix(ledger_conn)
+    apply(ledger_conn, EDITED, accept=["table"])
+    archived = dict(_query(ledger_conn, ARCHIVE_ROWS))
+    assert archived[EDITED.steps[1].checksum] == EDITED.steps[1].sql  # accepted, never run
+    assert archived[TABLE.checksum] == TABLE.sql  # the earlier version stays
+
+
+def test_a_baseline_archives_the_sql_of_each_of_its_rows(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    _existing_database(ledger_conn)
+    baseline(ledger_conn, APP, through="table")
+    assert _query(ledger_conn, ARCHIVE_ROWS) == _archived(ledger_conn, ARCHIVE_STEP, SCHEMA, TABLE)  # not INDEX
+
+
+def test_a_checksum_is_archived_once_however_often_it_is_recorded(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    for _ in range(2):  # a failed step is retried: a second failed row with the same checksum
+        with pytest.raises(StepFailed):
+            apply(ledger_conn, FAILING)
+    for name in ("one", "two"):  # the same step in two changesets
+        apply(ledger_conn, Changeset(name, [NOOP]))
+    assert _query(ledger_conn, "SELECT count(*) FROM caverns.ledger WHERE label = 'bad'") == [(2,)]
+    assert _query(ledger_conn, "SELECT count(*) FROM caverns.ledger WHERE label = 'noop'") == [(2,)]
+    assert _query(ledger_conn, ARCHIVE_ROWS) == _archived(ledger_conn, ARCHIVE_STEP, SCHEMA, BAD, NOOP)
+
+
+def test_an_installation_of_the_previous_release_gets_the_archive_step_without_a_backfill(
+    ledger_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as patch:  # the previous release: seven own steps, no archive
+        patch.setattr(nozdormu, "_OWN_CHANGESET", Changeset("caverns", nozdormu._OWN_CHANGESET.steps[:7]))
+        install(ledger_conn)
+        apply(ledger_conn, FIRST_TWO)  # rows written while the archive does not exist
+    assert not _exists(ledger_conn, "caverns.step_archive")
+    assert _query(ledger_conn, nozdormu._ARCHIVE_EXISTS_SQL) == [(False,)]
+    with pytest.raises(LedgerNotInstalled, match="call install"):
+        preflight(ledger_conn, APP)
+    _assert_idle(ledger_conn)
+    entries = install(ledger_conn)
+    assert [(e.version, e.changeset, e.label, e.outcome) for e in entries] == [(10, "caverns", "archive", "applied")]
+    assert entries[0].checksum == ARCHIVE_STEP.checksum
+    assert _query(ledger_conn, nozdormu._ARCHIVE_EXISTS_SQL) == [(True,)]
+    assert _query(ledger_conn, ARCHIVE_ROWS) == [(ARCHIVE_STEP.checksum, nozdormu._ARCHIVE_DDL_SQL)]  # no backfill
+    assert install(ledger_conn) == []
+    apply(ledger_conn, APP)  # from now on the steps it runs are archived: `index`, the other two ran before
+    assert _query(ledger_conn, ARCHIVE_ROWS) == _archived(ledger_conn, ARCHIVE_STEP, INDEX)
+
+
+def test_install_accepts_the_archive_step_when_the_table_is_already_there(
+    ledger_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_own_steps(ledger_conn, monkeypatch, 7)
+    _execute(ledger_conn, nozdormu._ARCHIVE_DDL_SQL)  # a restore that kept the table but not the row
+    assert [(e.label, e.outcome) for e in install(ledger_conn)] == [("archive", "accepted")]
+    assert _query(ledger_conn, ARCHIVE_ROWS) == [(ARCHIVE_STEP.checksum, nozdormu._ARCHIVE_DDL_SQL)]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["UPDATE caverns.step_archive SET sql = sql", "DELETE FROM caverns.step_archive", "TRUNCATE caverns.step_archive"],
+)
+def test_the_step_archive_is_append_only(ledger_conn: Any, statement: str) -> None:
+    install(ledger_conn)
+    before = _query(ledger_conn, ARCHIVE_ROWS)
+    assert len(before) == 1
+    _refused(ledger_conn, statement, "caverns.step_archive is append-only")
+    assert _query(ledger_conn, ARCHIVE_ROWS) == before
+
+
+@pytest.mark.parametrize(
+    ("checksum", "message"),
+    [("abc", "violates check constraint"), ("A" * 64, "violates check constraint"), (None, "not-null constraint")],
+)
+def test_the_step_archive_refuses_a_malformed_checksum(ledger_conn: Any, checksum: str | None, message: str) -> None:
+    install(ledger_conn)
+    insert = "INSERT INTO caverns.step_archive (checksum, sql) VALUES (%s, 'SELECT 1')"
+    _refused(ledger_conn, insert, message, (checksum,))
+    assert len(_query(ledger_conn, ARCHIVE_ROWS)) == 1
+
+
+def test_public_holds_no_privilege_on_the_step_archive(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    privileges = _query(
+        ledger_conn,
+        "SELECT has_table_privilege('public', 'caverns.step_archive', p)"
+        " FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) AS p",
+    )
+    assert privileges == [(False,)] * 7
+
+
+def test_a_runner_role_with_the_documented_grants_archives_the_steps_it_applies(
+    ledger_conn: Any, roles: tuple[str, str, str]
+) -> None:
+    _, _, runner = roles
+    install(ledger_conn)
+    _run(ledger_conn, *(grant.format(role=runner) for grant in RUNNER_GRANTS), f"SET ROLE {runner}")
+    assert [e.label for e in apply(ledger_conn, Changeset("app", [NOOP]))] == ["noop"]
+    _run(ledger_conn, "RESET ROLE")
+    assert _query(ledger_conn, ARCHIVE_ROWS) == _archived(ledger_conn, ARCHIVE_STEP, NOOP)

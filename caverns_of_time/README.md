@@ -44,12 +44,12 @@ for it. Such a step must hold exactly one statement (`ChangesetError` otherwise,
 comments are not statements). The marker is part of the SQL, so the checksum covers it and the ledger is unchanged.
 
 **Nozdormu, the ledger.** Every recorded change is a row of `caverns.ledger`. Caverns creates it itself:
-`install(connection)` applies Caverns' own changeset (named `caverns`, seven steps: `ledger`, then `fingerprint`,
+`install(connection)` applies Caverns' own changeset (named `caverns`, eight steps: `ledger`, then `fingerprint`,
 the table of recorded fingerprints, then `epochs`, the epoch tables, then `privileges`, below, then `fingerprint_server`,
-the fingerprint table's `server_version` column, then `acknowledgement`, the table of acknowledged risky steps, then `drift`, the table of drift a run proceeded past) and records each step as a ledger row, in the same transaction as its DDL.
+the fingerprint table's `server_version` column, then `acknowledgement`, the table of acknowledged risky steps, then `drift`, the table of drift a run proceeded past, then `archive`, the table of step SQL) and records each step as a ledger row, in the same transaction as its DDL.
 Installing again writes nothing and returns `[]`. Until the ledger exists, reading it behaves as an empty
 ledger; that is how the own changeset bootstraps. A database installed before the `fingerprint`, the `epochs`, the
-`privileges`, the `fingerprint_server`, the `acknowledgement` or the `drift` step existed lacks its row: call `install()` again after upgrading, which applies each missing step
+`privileges`, the `fingerprint_server`, the `acknowledgement`, the `drift` or the `archive` step existed lacks its row: call `install()` again after upgrading, which applies each missing step
 as a pending step; until then `preflight`, `apply` and `baseline` raise `LedgerNotInstalled` (`history` needs only
 the ledger table and keeps working), and so do the epoch functions until `epochs` is applied. `drift` raises it before
 the `fingerprint` step; before the `epochs` step it does so only given a changeset (its `preflight` runs first):
@@ -70,7 +70,7 @@ that inherits its privileges is accepted. The grants a role needs to run `apply`
 ```sql
 GRANT USAGE ON SCHEMA caverns TO runner;
 GRANT SELECT, INSERT ON caverns.ledger, caverns.fingerprint, caverns.epoch, caverns.epoch_source,
-    caverns.epoch_row, caverns.epoch_deletion, caverns.acknowledgement, caverns.drift TO runner;
+    caverns.epoch_row, caverns.epoch_deletion, caverns.acknowledgement, caverns.drift, caverns.step_archive TO runner;
 GRANT SELECT, INSERT, UPDATE, DELETE ON caverns.epoch_table TO runner;  -- the mutable registry
 GRANT DELETE ON caverns.epoch_row TO runner;                           -- `delete` removes a deleted epoch's rows
 ```
@@ -251,6 +251,17 @@ writes nothing. The table is append-only like the ledger: triggers reject UPDATE
 `baseline` raise `LedgerNotInstalled`, and a runner role needs the grant above on `caverns.drift`. **`apply` now
 refuses on drift by default:** a consumer whose runs used to pass with drift only logged must pass
 `on_drift="warn"` once to accept it (the run's fingerprint then absorbs the drift), or remove the drift.
+
+**The step archive.** `caverns.step_archive`, created by the own step `archive`, keeps the SQL of every step a ledger
+row records, keyed by the step's checksum: `checksum` (primary key, 64 lowercase hex digits, a check), `sql` and
+`recorded_at` (`timestamptz`, default `clock_timestamp()`). A row is written in the transaction of the step's ledger
+row for every outcome (`applied`, `accepted`, `failed`, `baseline`), with `ON CONFLICT DO NOTHING`: a checksum already
+archived stays as it was, so the table holds each distinct step once. The step's check SQL is not archived. Steps
+recorded before the table existed are not backfilled, and the own steps before `archive` are not archived (the table
+did not exist when they ran). It is append-only like the ledger (triggers reject UPDATE, DELETE and TRUNCATE through
+`caverns.append_only()`). No function or command reads it in this release: query the table. **Upgrade:** run
+`install()` once after upgrading, as the schema's owner; it applies `archive`. Until then `preflight`, `apply` and
+`baseline` raise `LedgerNotInstalled`, and a runner role needs the grant above on `caverns.step_archive`.
 
 **Nozdormu, baseline.** `baseline(connection, changeset, *, through=None, schemas=None)` adopts a database
 that already holds a changeset's effects. It writes one `baseline` row per step from the first through the `through` step (default the last), in

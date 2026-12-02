@@ -459,6 +459,21 @@ CREATE OR REPLACE TRIGGER drift_no_truncate BEFORE TRUNCATE ON caverns.drift
     FOR EACH STATEMENT EXECUTE FUNCTION caverns.append_only();
 """
 _DRIFT_EXISTS_SQL = "SELECT to_regclass('caverns.drift') IS NOT NULL"
+# WARNING: this statement ships with the release: never edit it once released; its checksum is recorded
+# in every consumer's ledger. A change to the step archive is a new step of the own changeset (hard rule 6).
+_ARCHIVE_DDL_SQL = """
+CREATE TABLE IF NOT EXISTS caverns.step_archive (
+    checksum    text        PRIMARY KEY CHECK (checksum ~ '^[0-9a-f]{64}$'),
+    sql         text        NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON caverns.step_archive FROM PUBLIC;
+CREATE OR REPLACE TRIGGER step_archive_no_update_delete BEFORE UPDATE OR DELETE ON caverns.step_archive
+    FOR EACH ROW EXECUTE FUNCTION caverns.append_only();
+CREATE OR REPLACE TRIGGER step_archive_no_truncate BEFORE TRUNCATE ON caverns.step_archive
+    FOR EACH STATEMENT EXECUTE FUNCTION caverns.append_only();
+"""
+_ARCHIVE_EXISTS_SQL = "SELECT to_regclass('caverns.step_archive') IS NOT NULL"
 _OWN_CHANGESET = Changeset(
     _OWN_CHANGESET_NAME,
     [
@@ -469,6 +484,7 @@ _OWN_CHANGESET = Changeset(
         Step("fingerprint_server", _FINGERPRINT_SERVER_DDL_SQL, check=FINGERPRINT_SERVER_SQL),
         Step("acknowledgement", _ACKNOWLEDGEMENT_DDL_SQL, check=_ACKNOWLEDGEMENT_EXISTS_SQL),
         Step("drift", _DRIFT_DDL_SQL, check=_DRIFT_EXISTS_SQL),
+        Step("archive", _ARCHIVE_DDL_SQL, check=_ARCHIVE_EXISTS_SQL),
     ],
 )
 
@@ -497,6 +513,9 @@ _INVALID_INDEXES_SQL = (
 _INSERT_ACKNOWLEDGEMENT_SQL = "INSERT INTO caverns.acknowledgement (version, risk, findings) VALUES (%s, %s, %s::jsonb)"
 _INSERT_DRIFT_SQL = (
     "INSERT INTO caverns.drift (version, fingerprint_version, schemas, differences) VALUES (%s, %s, %s, %s::jsonb)"
+)
+_INSERT_ARCHIVE_SQL = (
+    "INSERT INTO caverns.step_archive (checksum, sql) VALUES (%s, %s) ON CONFLICT (checksum) DO NOTHING"
 )
 
 _ON_DRIFT_REFUSE = "refuse"
@@ -797,9 +816,10 @@ def _record_row(
     error: str | None = None,
     duration_ms: int | None = None,
 ) -> LedgerEntry:
-    """The one place a step's ledger row is written, with its acknowledgement, the drift of the run's first row
-    and, when asked, the fingerprint."""
+    """The one place a step's ledger row is written, with its SQL in the step archive, its acknowledgement, the
+    drift of the run's first row and, when asked, the fingerprint."""
     entry = _insert(cursor, changeset.name, step, outcome, error=error, duration_ms=duration_ms)
+    _archive_steps(cursor, [step])
     if acknowledgement is not None:
         _record_acknowledgement(cursor, entry, acknowledgement)
     if drift is not None:
@@ -807,6 +827,20 @@ def _record_row(
     if with_fingerprint:
         _record_fingerprint(cursor, entry)
     return entry
+
+
+def _archive_steps(cursor: Cursor, steps: Sequence[Step]) -> None:
+    """Store each step's SQL, keyed by its checksum, in the step archive (a checksum already there is kept as is).
+
+    The one writer of the archive. Nothing is stored while the archive does not exist yet: Caverns' own steps
+    before `archive`, and an installation of an earlier release, write their rows first. The check SQL is not stored.
+    """
+    cursor.execute(_ARCHIVE_EXISTS_SQL)
+    row = cursor.fetchone()
+    if row is None or not row[0]:
+        return
+    for step in steps:
+        cursor.execute(_INSERT_ARCHIVE_SQL, (step.checksum, step.sql))
 
 
 def _record_fingerprint(cursor: Cursor, entry: LedgerEntry) -> None:
@@ -1299,6 +1333,7 @@ def baseline(
         fingerprint = capture(cursor, resolve_schemas(cursor, named, BaselineRefused, default_schemas))
         for step in steps:
             entry = _insert(cursor, changeset.name, step, _OUTCOME_BASELINE, fingerprint=fingerprint.hash)
+        _archive_steps(cursor, steps)
         record(cursor, entry.version, fingerprint)
     _log.info("baseline of changeset %s at step %s: ledger version %d", entry.changeset, entry.label, entry.version)
     return entry
