@@ -12,7 +12,7 @@ import argparse
 import json
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,26 +48,23 @@ class UsageError(Exception):
     """A usage or environment problem; the CLI reports it and exits with code 2."""
 
 
-def _non_negative_int(text: str) -> int:
-    """An argparse type: an integer of 0 or more."""
-    try:
-        value = int(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
-    if value < 0:
-        raise argparse.ArgumentTypeError(f"{text!r} is negative")
-    return value
+def _integer_from(minimum: int) -> Callable[[str], int]:
+    """An argparse type: an integer of *minimum* or more."""
+
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+        if value < minimum:
+            raise argparse.ArgumentTypeError(f"{text!r} is less than {minimum}")
+        return value
+
+    return parse
 
 
-def _positive_int(text: str) -> int:
-    """An argparse type: an integer of 1 or more."""
-    try:
-        value = int(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
-    if value < 1:
-        raise argparse.ArgumentTypeError(f"{text!r} is not positive")
-    return value
+_non_negative_int = _integer_from(0)
+_positive_int = _integer_from(1)
 
 
 def _table_name(text: str) -> tuple[str, str]:
@@ -163,8 +160,11 @@ def resolve_dsn(argument: str | None, environ: Mapping[str, str], variable: str 
     return argument or environ.get(variable) or None
 
 
-def connect(dsn: str) -> _ClosableConnection:
-    """Open a psycopg 3 connection (autocommit off); the message never contains the connection string."""
+def connect(dsn: str, *, target: str | None = None) -> _ClosableConnection:
+    """Open a psycopg 3 connection (autocommit off); the message never contains the connection string.
+
+    *target* names the database in the failure message when it is not the main one (the scratch database).
+    """
     try:
         import psycopg
     except ImportError as exc:
@@ -172,7 +172,7 @@ def connect(dsn: str) -> _ClosableConnection:
     try:
         return psycopg.connect(dsn)
     except psycopg.Error as exc:
-        raise UsageError(f"cannot connect: {exc}") from None
+        raise UsageError(f"cannot connect{f' to {target}' if target else ''}: {exc}") from None
 
 
 def _utc(moment: datetime) -> str:
@@ -499,11 +499,12 @@ def _timewalk(args: argparse.Namespace, connection: Connection) -> int:
     if scratch_dsn is None:
         raise UsageError(f"No scratch connection string — pass --scratch-dsn or set {ENV_SCRATCH_DSN}.")
     changesets = [_directory_changeset(directory, None) for directory in args.changesets or ()]
-    scratch = connect(scratch_dsn)
+    scratch = connect(scratch_dsn, target="the scratch database")
     try:
         result = timewalking.timewalk(connection, scratch, args.version, changesets=changesets)
     except TimewalkFailed as exc:  # before main's CavernsError path: a replay failure is a finding, not usage
-        console.error(str(exc))
+        console.error(f"Step failed: {exc.label} (ledger version {exc.version})\n{exc.reason}")
+        console.warning("The scratch database is left as the failure left it.")
         return EXIT_FINDING
     finally:
         scratch.close()
@@ -518,21 +519,24 @@ def _timewalk(args: argparse.Namespace, connection: Connection) -> int:
     if rows:
         console.table(["VERSION", "CHANGESET", "LABEL", "REPLAYED"], rows, right=[0])
     else:
-        console.info(f"Nothing was replayed after the schema dump of version {result.dump_version}.")
+        console.info(f"Nothing to replay — no ledger row after the schema dump of version {result.dump_version}.")
     if left_out:
         console.warning(
-            f"{_plural(len(left_out), 'row')} left out (failed or accepted): the rebuilt schema lacks their effect."
+            f"{_plural(len(left_out), 'failed or accepted row')} left out:"
+            " the rebuilt schema may differ from the recorded one."
         )
     if result.fingerprint_version is None:
         console.info(f"No fingerprint recorded at version {version}: the rebuilt schema was not compared.")
-    elif not result.differences:
-        console.success(f"The rebuilt schema matches the fingerprint recorded at version {version}.")
+        return code
+    console.info(
+        f"Comparing with the fingerprint at ledger version {result.fingerprint_version}"
+        f" (schemas: {', '.join(result.schemas)})."
+    )
+    console.table(None, _difference_rows(result.differences))
+    if result.differences:
+        console.error(f"Rebuild differs: {_plural(len(result.differences), 'difference')}.")
     else:
-        console.table(None, _difference_rows(result.differences))
-        console.warning(
-            f"The rebuilt schema differs from the fingerprint recorded at version {version}:"
-            f" {_plural(len(result.differences), 'difference')}."
-        )
+        console.success(f"The rebuilt schema matches the fingerprint recorded at version {version}.")
     return code
 
 
@@ -541,10 +545,11 @@ def _show(args: argparse.Namespace, connection: Connection) -> int:
     shown = timewalking.show(connection, args.version)
     entry = shown.entry
     if shown.sql is None:
-        raise UsageError(
+        console.error(
             f"Version {entry.version} (changeset {entry.changeset}, step {entry.label}) has no archived SQL"
             " — the row predates the step archive."
         )
+        return EXIT_USAGE
     if args.format == "json":
         console.emit_json(
             {

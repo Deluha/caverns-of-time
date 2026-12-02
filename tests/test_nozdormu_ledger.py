@@ -201,6 +201,15 @@ def _install_first_three_steps(conn: Any, patch: pytest.MonkeyPatch) -> None:
     _install_own_steps(conn, patch, 3)
 
 
+def test_exists_runs_a_boolean_query_with_or_without_parameters(ledger_conn: Any) -> None:
+    with ledger_conn.cursor() as cursor:
+        assert _connection.exists(cursor, "SELECT true")
+        assert not _connection.exists(cursor, "SELECT false")
+        assert _connection.exists(cursor, "SELECT %s = 1", (1,))
+        assert not _connection.exists(cursor, "SELECT 1 WHERE false")  # no row is false
+    ledger_conn.rollback()
+
+
 def test_install_leaves_public_no_privilege_in_the_own_schema(ledger_conn: Any) -> None:
     install(ledger_conn)
     assert _query(ledger_conn, PUBLIC_ACL_ROWS) == [(0, 0)]  # the schema, and every table and sequence in it
@@ -2876,17 +2885,20 @@ def test_a_baseline_refused_for_other_reasons_stores_no_dump(ledger_conn: Any, t
     assert _query(ledger_conn, DUMP_ROWS) == []
 
 
-def test_a_dump_on_an_installation_without_the_dump_table_is_refused_and_nothing_is_written(
+def test_a_dump_on_an_installation_without_the_dump_step_is_not_installed_and_nothing_is_written(
     ledger_conn: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
-    _install_own_steps(ledger_conn, monkeypatch, 8)  # the previous release: no `schema_dump`
+    with pytest.raises(LedgerNotInstalled, match="call install"):  # never installed: the same refusal as without a dump
+        baseline(ledger_conn, APP, dump=_dump_file(tmp_path))
+    _assert_idle(ledger_conn)
+    _install_own_steps(ledger_conn, monkeypatch, 7)  # the previous release: seven own steps, no `schema_dump`
     before = _query(ledger_conn, LEDGER_ROWS)
     assert _query(ledger_conn, _connection.SCHEMA_DUMP_EXISTS_SQL) == [(False,)]
-    with pytest.raises(BaselineRefused, match=r"caverns\.schema_dump does not exist.*call install\(\) first"):
+    with pytest.raises(LedgerNotInstalled, match="call install"):
         baseline(ledger_conn, APP, dump=_dump_file(tmp_path))
     _assert_idle(ledger_conn)
     assert _query(ledger_conn, LEDGER_ROWS) == before
-    with pytest.raises(LedgerNotInstalled, match="call install"):  # without a dump the old refusal stands
+    with pytest.raises(LedgerNotInstalled, match="call install"):  # without a dump the refusal is the same
         baseline(ledger_conn, APP)
     install(ledger_conn)
     entry = baseline(ledger_conn, APP, dump=_dump_file(tmp_path))

@@ -13,6 +13,7 @@ import secrets
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -22,6 +23,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from caverns_of_time import _connection
+from caverns_of_time.nozdormu import Changeset, Step, apply, baseline, history, install
 
 DSN_VARIABLE = "CAVERNS_TEST_DSN"
 REQUIRE_DB_VARIABLE = "CAVERNS_REQUIRE_DB"
@@ -294,3 +296,89 @@ def throwaway_roles(conn: Any, *kinds: tuple[str, str]) -> Iterator[tuple[str, .
             failures += _execute_each(conn, (f"DROP OWNED BY {role}", f"DROP ROLE IF EXISTS {role}"))
     if failures:
         raise failures[0]
+
+
+# --- the Timewalking fixtures shared by test_timewalking and test_chromie ---------------------
+
+TOKEN = "fixture"  # pg_dump writes a random token here
+# What `pg_dump --schema-only --no-owner --no-privileges --format=plain` writes (PostgreSQL 18), in short: it sets
+# session settings (also `search_path`, to empty) that a restore must not leave behind.
+DUMP = f"""--
+-- PostgreSQL database dump
+--
+
+\\restrict {TOKEN}
+
+SET statement_timeout = 0;
+SET check_function_bodies = false;
+SET client_encoding = 'UTF8';
+SELECT pg_catalog.set_config('search_path', '', false);
+
+CREATE SCHEMA nozdormu_test;
+
+CREATE TABLE nozdormu_test.users (
+    id integer NOT NULL,
+    name text
+);
+
+ALTER TABLE ONLY nozdormu_test.users
+    ADD CONSTRAINT users_pkey PRIMARY KEY (id);
+
+\\unrestrict {TOKEN}
+"""
+# The database the dump describes, as the baseline finds it.
+SOURCE_SQL = "CREATE SCHEMA nozdormu_test; CREATE TABLE nozdormu_test.users (id integer PRIMARY KEY, name text)"
+NO_TRANSACTION = "-- caverns:no-transaction"
+BASE = Changeset("app", [Step("users", "SELECT 1 /* the baseline's step; never run */")])
+LATER = Changeset(
+    "app_later",
+    [
+        Step("email", "ALTER TABLE nozdormu_test.users ADD COLUMN email text"),
+        Step("orders", "CREATE TABLE nozdormu_test.orders (id integer PRIMARY KEY, total integer)"),
+        Step(
+            "orders_idx", f"{NO_TRANSACTION}\nCREATE INDEX CONCURRENTLY orders_by_total ON nozdormu_test.orders (total)"
+        ),
+    ],
+)
+INSERT_ROW_SQL = (
+    "INSERT INTO caverns.ledger (changeset, label, checksum, outcome, caverns_version)"
+    " VALUES (%s, %s, %s, %s, 'test') RETURNING version"
+)
+
+
+def query(conn: Any, sql: str, params: tuple[Any, ...] | None = None) -> list[tuple[Any, ...]]:
+    """Rows of a read, with the transaction it opened ended: Caverns wants a connection with no open work."""
+    with conn.cursor() as cursor:
+        cursor.execute(sql, params)
+        rows = [tuple(row) for row in cursor.fetchall()]
+    conn.commit()
+    return rows
+
+
+def execute(conn: Any, sql: str, params: tuple[Any, ...] | None = None) -> None:
+    """Run a statement and commit."""
+    with conn.cursor() as cursor:
+        cursor.execute(sql, params)
+    conn.commit()
+
+
+def write_dump(directory: Path, text: str = DUMP) -> Path:
+    """A plain-format dump file in *directory*; its path."""
+    path = directory / "baseline.sql"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def record_row(conn: Any, step: Step, changeset: str = "app_later", outcome: str = "applied") -> int:
+    """Write a ledger row by hand, without running or archiving its step: what a row from before the archive is."""
+    ((version,),) = query(conn, INSERT_ROW_SQL, (changeset, step.label, step.checksum, outcome))
+    return int(version)
+
+
+def timeline(conn: Any, directory: Path) -> tuple[int, list[int]]:
+    """Install, baseline an existing schema with its dump and apply `LATER`: the baseline's version, the steps'."""
+    install(conn)
+    execute(conn, SOURCE_SQL)
+    entry = baseline(conn, BASE, dump=write_dump(directory))
+    apply(conn, LATER)
+    return entry.version, [e.version for e in reversed(history(conn, changeset=LATER.name))]

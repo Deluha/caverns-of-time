@@ -23,6 +23,7 @@ from caverns_of_time._connection import (
     Cursor,
     check_connection,
     check_writable,
+    exists,
     lock,
     pin_output_settings,
     pin_search_path,
@@ -372,9 +373,7 @@ def _validate_key(key: Sequence[str] | None) -> list[str] | None:
 
 
 def _require_installed(cursor: Cursor) -> None:
-    cursor.execute(EPOCHS_EXISTS_SQL)
-    row = cursor.fetchone()
-    if row is None or not row[0]:
+    if not exists(cursor, EPOCHS_EXISTS_SQL):
         raise LedgerNotInstalled(
             "the epoch tables are not installed (Caverns' own step epochs is not applied): call install()"
         )
@@ -399,9 +398,7 @@ def _key_columns(cursor: Cursor, schema: str, table: str, key: list[str] | None)
     Raises `EpochRefused` for a table that is missing or not a table, a key column the table lacks, or no key given
     and no primary key.
     """
-    cursor.execute(_TABLE_EXISTS_SQL, (schema, table))
-    row = cursor.fetchone()
-    if row is None or not row[0]:
+    if not exists(cursor, _TABLE_EXISTS_SQL, (schema, table)):
         raise EpochRefused(f"{schema}.{table} does not exist or is not a table")
     if key is None:
         cursor.execute(_PRIMARY_KEY_SQL, (schema, table))

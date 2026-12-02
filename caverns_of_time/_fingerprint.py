@@ -14,7 +14,7 @@ from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from caverns_of_time._connection import Cursor, names, pin_definition_settings, pin_search_path
+from caverns_of_time._connection import Cursor, exists, names, pin_definition_settings, pin_search_path
 from caverns_of_time.errors import CavernsError, ChangesetError
 
 __all__ = [
@@ -256,16 +256,12 @@ def missing_schemas(cursor: Cursor, schemas: Sequence[str]) -> list[str]:
 
 def fingerprint_table_exists(cursor: Cursor) -> bool:
     """Whether `caverns.fingerprint` exists."""
-    cursor.execute(FINGERPRINT_EXISTS_SQL)
-    row = cursor.fetchone()
-    return row is not None and bool(row[0])
+    return exists(cursor, FINGERPRINT_EXISTS_SQL)
 
 
 def fingerprint_current(cursor: Cursor) -> bool:
     """Whether `caverns.fingerprint` exists with its `server_version` column (the own step `fingerprint_server`)."""
-    cursor.execute(FINGERPRINT_SERVER_SQL)
-    row = cursor.fetchone()
-    return row is not None and bool(row[0])
+    return exists(cursor, FINGERPRINT_SERVER_SQL)
 
 
 def _recorded(row: Sequence[Any] | None) -> tuple[int, Fingerprint] | None:

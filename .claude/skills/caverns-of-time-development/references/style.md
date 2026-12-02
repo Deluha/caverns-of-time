@@ -35,6 +35,8 @@ Comments explain **why**, not **what**.
 
 - A message names the object it is about (the step label, the epoch, the table), never "it".
 - Errors go to stderr, results to stdout, so output can be piped.
+- **Undecorated output** (`console.text`) is for a command whose stdout is the data itself (`chromie show` prints a
+  step's SQL): no icon, no heading, nothing else on stdout.
 
 ## CLI
 

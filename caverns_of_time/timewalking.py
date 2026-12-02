@@ -13,42 +13,54 @@ imports no database driver. Contract and behaviour: `caverns_of_time/README.md`.
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from caverns_of_time import _dump
 from caverns_of_time._connection import (
-    ARCHIVE_EXISTS_SQL,
-    LEDGER_EXISTS_SQL,
     OUTCOME_ACCEPTED,
     OUTCOME_APPLIED,
     OUTCOME_BASELINE,
     OUTCOME_FAILED,
     OWN_CHANGESET_NAME,
-    SCHEMA_DUMP_EXISTS_SQL,
     Connection,
     Cursor,
     autocommit,
     check_connection,
     check_writable,
+    exists,
     lock,
     read_only,
     recorded_error,
+    sqlstate,
     transaction,
 )
 from caverns_of_time._fingerprint import Difference, Fingerprint, differences_from, fingerprint_at
 from caverns_of_time.errors import (
     ChangesetError,
-    LedgerNotInstalled,
     TimewalkFailed,
     TimewalkRefused,
     VersionNotFound,
 )
-from caverns_of_time.nozdormu import Changeset, LedgerEntry, Step, own_changeset
+from caverns_of_time.nozdormu import Changeset, LedgerEntry, Step, own_changeset, require_installed
 
-__all__ = ["ArchivedStep", "Replayed", "Skipped", "Timewalk", "record_dump", "show", "timewalk"]
+__all__ = [
+    "DUMP_LABEL",
+    "SKIPPED_ACCEPTED",
+    "SKIPPED_CAVERNS",
+    "SKIPPED_FAILED",
+    "SOURCE_ARCHIVE",
+    "SOURCE_CHANGESET",
+    "ArchivedStep",
+    "Replayed",
+    "Skipped",
+    "Timewalk",
+    "record_dump",
+    "show",
+    "timewalk",
+]
 
 _log = logging.getLogger(__name__)
 
@@ -83,15 +95,47 @@ _SCRATCH_SCHEMAS_SQL = (
     "SELECT nspname::text FROM pg_namespace WHERE nspname NOT IN ('public', 'pg_catalog', 'information_schema',"
     " 'pg_toast') AND nspname !~ '^pg_(toast_)?temp_' ORDER BY 1"
 )
-# What `public` holds: relations (indexes and sequences included), routines and standalone types (a table's row
-# type and every array type come with their owner).
+# What `public` holds, as (what, how many) for each kind with at least one object: relations (indexes and sequences
+# included), routines, standalone types (a table's row type and every array type come with their owner), collations,
+# operators, operator classes and families, text search objects and conversions.
 _SCRATCH_PUBLIC_SQL = (
-    "SELECT (SELECT count(*) FROM pg_class WHERE relnamespace = to_regnamespace('public')),"
-    " (SELECT count(*) FROM pg_proc WHERE pronamespace = to_regnamespace('public')),"
-    " (SELECT count(*) FROM pg_type WHERE typnamespace = to_regnamespace('public') AND typrelid = 0"
-    " AND typcategory <> 'A')"
+    "SELECT what, n FROM ("
+    " SELECT 1 AS ord, 'relations' AS what, count(*) AS n FROM pg_class"
+    " WHERE relnamespace = to_regnamespace('public')"
+    " UNION ALL SELECT 2, 'routines', count(*) FROM pg_proc WHERE pronamespace = to_regnamespace('public')"
+    " UNION ALL SELECT 3, 'types', count(*) FROM pg_type"
+    " WHERE typnamespace = to_regnamespace('public') AND typrelid = 0 AND typcategory <> 'A'"
+    " UNION ALL SELECT 4, 'collations', count(*) FROM pg_collation WHERE collnamespace = to_regnamespace('public')"
+    " UNION ALL SELECT 5, 'operators', count(*) FROM pg_operator WHERE oprnamespace = to_regnamespace('public')"
+    " UNION ALL SELECT 6, 'operator classes', count(*) FROM pg_opclass"
+    " WHERE opcnamespace = to_regnamespace('public')"
+    " UNION ALL SELECT 7, 'operator families', count(*) FROM pg_opfamily"
+    " WHERE opfnamespace = to_regnamespace('public')"
+    " UNION ALL SELECT 8, 'text search configurations', count(*) FROM pg_ts_config"
+    " WHERE cfgnamespace = to_regnamespace('public')"
+    " UNION ALL SELECT 9, 'text search dictionaries', count(*) FROM pg_ts_dict"
+    " WHERE dictnamespace = to_regnamespace('public')"
+    " UNION ALL SELECT 10, 'text search parsers', count(*) FROM pg_ts_parser"
+    " WHERE prsnamespace = to_regnamespace('public')"
+    " UNION ALL SELECT 11, 'text search templates', count(*) FROM pg_ts_template"
+    " WHERE tmplnamespace = to_regnamespace('public')"
+    " UNION ALL SELECT 12, 'conversions', count(*) FROM pg_conversion"
+    " WHERE connamespace = to_regnamespace('public')"
+    ") AS found WHERE n > 0 ORDER BY ord"
 )
-_SCRATCH_EXTENSIONS_SQL = "SELECT extname::text FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1"
+# What the database holds outside any schema, as (what, names) for each kind with at least one: extensions other than
+# `plpgsql`, foreign data wrappers, foreign servers, publications and event triggers.
+_SCRATCH_DATABASE_SQL = (
+    "SELECT what, names FROM ("
+    " SELECT 1 AS ord, 'extensions' AS what, array_agg(extname::text ORDER BY extname) AS names FROM pg_extension"
+    " WHERE extname <> 'plpgsql'"
+    " UNION ALL SELECT 2, 'foreign data wrappers', array_agg(fdwname::text ORDER BY fdwname)"
+    " FROM pg_foreign_data_wrapper"
+    " UNION ALL SELECT 3, 'foreign servers', array_agg(srvname::text ORDER BY srvname) FROM pg_foreign_server"
+    " UNION ALL SELECT 4, 'publications', array_agg(pubname::text ORDER BY pubname) FROM pg_publication"
+    " UNION ALL SELECT 5, 'event triggers', array_agg(evtname::text ORDER BY evtname) FROM pg_event_trigger"
+    ") AS found WHERE names IS NOT NULL ORDER BY ord"
+)
 # The settings a session may change; a dump changes some (`search_path`, `statement_timeout`, ...) for the session.
 _SETTINGS_SQL = "SELECT name, setting FROM pg_settings WHERE context IN ('user', 'superuser')"
 _SET_SETTING_SQL = "SELECT set_config(%s, %s, false)"
@@ -119,9 +163,9 @@ class Timewalk:
     """A rebuilt schema: the ledger *version*, the version of the *dump* restored first, the rows replayed after it and
     the rows skipped, each in version order.
 
-    `fingerprint_version` is *version* when a fingerprint is recorded at exactly that version, and then `differences`
-    holds what differs between it and the rebuilt schema; None and empty when none is recorded there (nothing was
-    compared).
+    `fingerprint_version` is *version* when a fingerprint is recorded at exactly that version, and then `schemas`
+    holds the schemas it covers (the ones compared) and `differences` what differs between it and the rebuilt schema;
+    None and empty when none is recorded there (nothing was compared).
     """
 
     version: int
@@ -130,6 +174,7 @@ class Timewalk:
     skipped: tuple[Skipped, ...]
     fingerprint_version: int | None = None
     differences: tuple[Difference, ...] = ()
+    schemas: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -171,32 +216,6 @@ def _supplied_steps(changesets: object) -> dict[str, Step]:
     return {step.checksum: step for changeset in supplied for step in changeset.steps}
 
 
-def _first_is_true(row: Sequence[Any] | None) -> bool:
-    return row is not None and bool(row[0])
-
-
-def _exists(cursor: Cursor, sql: str) -> bool:
-    cursor.execute(sql)
-    return _first_is_true(cursor.fetchone())
-
-
-def _dump_stored(cursor: Cursor, version: int) -> bool:
-    cursor.execute(_DUMP_STORED_SQL, (version,))
-    return _first_is_true(cursor.fetchone())
-
-
-def _require_tables(cursor: Cursor) -> None:
-    """The ledger, the step archive and the schema dump table exist: `LedgerNotInstalled` without the ledger,
-    `TimewalkRefused` without the other two (an install of an earlier release)."""
-    if not _exists(cursor, LEDGER_EXISTS_SQL):
-        raise LedgerNotInstalled("the ledger is not installed (caverns.ledger does not exist): call install()")
-    tables = (("caverns.step_archive", ARCHIVE_EXISTS_SQL), ("caverns.schema_dump", SCHEMA_DUMP_EXISTS_SQL))
-    missing = [table for table, sql in tables if not _exists(cursor, sql)]
-    if missing:
-        names = " and ".join(missing)
-        raise TimewalkRefused([f"{names} does not exist (an earlier release's install): call install() first"])
-
-
 def _needs_sql(entry: LedgerEntry) -> bool:
     """Whether a timewalk runs the row's step: a consumer's `applied` row."""
     return entry.changeset != OWN_CHANGESET_NAME and entry.outcome == OUTCOME_APPLIED
@@ -206,7 +225,7 @@ def _read_source(source: Connection, version: int) -> _Source:
     """Read the ledger through *version*, its latest dump, the archived SQL and the fingerprint recorded at *version*,
     in one read-only REPEATABLE READ transaction; `VersionNotFound` when no row has the version."""
     with read_only(source, repeatable_read=True) as cursor:
-        _require_tables(cursor)
+        require_installed(cursor)
         cursor.execute(_SELECT_THROUGH_SQL, (version,))
         entries = tuple(LedgerEntry(*row) for row in cursor.fetchall())
         if not entries or entries[-1].version != version:
@@ -225,8 +244,10 @@ def _read_source(source: Connection, version: int) -> _Source:
     return _Source(entries, dump, archive, identity, recorded)
 
 
-def _plan(source: _Source, supplied: Mapping[str, Step]) -> tuple[list[tuple[Replayed, str]], list[Skipped], list[str]]:
-    """What a timewalk does, decided before the scratch database is touched: the rows to replay with their SQL, the
+def _plan(
+    source: _Source, supplied: Mapping[str, Step]
+) -> tuple[list[tuple[Replayed, Step]], list[Skipped], list[str]]:
+    """What a timewalk does, decided before the scratch database is touched: the rows to replay with their step, the
     rows skipped and every reason the run is refused (none when it may go on).
 
     Rows at or before the dump are neither replayed nor skipped.
@@ -235,7 +256,7 @@ def _plan(source: _Source, supplied: Mapping[str, Step]) -> tuple[list[tuple[Rep
     if source.dump is None:
         return [], [], [f"no schema dump at or before version {version} (baseline with dump=, or record_dump)"]
     dump_version = source.dump[0]
-    replay: list[tuple[Replayed, str]] = []
+    replay: list[tuple[Replayed, Step]] = []
     skipped: list[Skipped] = []
     reasons: list[str] = []
     for entry in (e for e in source.entries if e.version > dump_version):
@@ -251,9 +272,9 @@ def _plan(source: _Source, supplied: Mapping[str, Step]) -> tuple[list[tuple[Rep
                 "without a dump of its own"
             )
         elif entry.checksum in source.archive:
-            replay.append((Replayed(entry, SOURCE_ARCHIVE), source.archive[entry.checksum]))
+            replay.append((Replayed(entry, SOURCE_ARCHIVE), Step(entry.label, source.archive[entry.checksum])))
         elif entry.checksum in supplied:
-            replay.append((Replayed(entry, SOURCE_CHANGESET), supplied[entry.checksum].sql))
+            replay.append((Replayed(entry, SOURCE_CHANGESET), supplied[entry.checksum]))
         else:
             reasons.append(
                 f"version {entry.version} (changeset {entry.changeset!r}, step {entry.label!r}) has no archived SQL: "
@@ -272,18 +293,15 @@ def _scratch_refusals(scratch: Connection, source_identity: tuple[object, ...]) 
         cursor.execute(_SCRATCH_SCHEMAS_SQL)
         schemas = [str(row[0]) for row in cursor.fetchall()]
         cursor.execute(_SCRATCH_PUBLIC_SQL)
-        counts = cursor.fetchone() or (0, 0, 0)
-        cursor.execute(_SCRATCH_EXTENSIONS_SQL)
-        extensions = [str(row[0]) for row in cursor.fetchall()]
+        public = [f"{row[1]} {row[0]}" for row in cursor.fetchall()]
+        cursor.execute(_SCRATCH_DATABASE_SQL)
+        database = [f"the {row[0]} {', '.join(row[1])}" for row in cursor.fetchall()]
     found = []
     if schemas:
         found.append(f"the schemas {', '.join(schemas)}")
-    nouns = ("relations", "routines", "types")
-    objects = [f"{count} {noun}" for count, noun in zip(counts, nouns, strict=True) if count]
-    if objects:
-        found.append(f"{', '.join(objects)} in public")
-    if extensions:
-        found.append(f"the extensions {', '.join(extensions)}")
+    if public:
+        found.append(f"{', '.join(public)} in public")
+    found += database
     if found:
         reasons.append(f"the scratch database is not empty: it holds {' and '.join(found)}")
     return reasons
@@ -294,40 +312,47 @@ def _settings(cursor: Cursor) -> dict[str, str]:
     return {str(row[0]): str(row[1]) for row in cursor.fetchall()}
 
 
+@contextmanager
+def _failing(version: int, label: str) -> Iterator[None]:
+    """`TimewalkFailed` from an error the database raised (it carries a SQLSTATE) other than a connection exception
+    (class 08); anything else, a lost connection included, propagates as it is."""
+    try:
+        yield
+    except Exception as error:
+        code = sqlstate(error)
+        if code is None or code.startswith("08"):
+            raise
+        raise TimewalkFailed(version, label, recorded_error(error)) from error
+
+
 def _restore(scratch: Connection, version: int, dump: str) -> None:
     """Run the dump on the scratch database in one transaction, then put back the session settings it changed.
 
     A dump sets session settings (`search_path` empty, `statement_timeout`, ...); the steps replay under the scratch
     session's own, so each setting that differs afterwards is set back before the commit. `TimewalkFailed` from the
-    driver's error, the transaction rolled back, when anything fails.
+    database's error, the transaction rolled back, when a statement fails.
     """
-    try:
-        with transaction(scratch) as cursor:
-            before = _settings(cursor)
-            cursor.execute(_dump.restorable(dump))
-            for name, value in _settings(cursor).items():
-                if name in before and before[name] != value:
-                    cursor.execute(_SET_SETTING_SQL, (name, before[name]))
-    except Exception as error:
-        raise TimewalkFailed(version, DUMP_LABEL, recorded_error(error)) from error
+    with _failing(version, DUMP_LABEL), transaction(scratch) as cursor:
+        before = _settings(cursor)
+        cursor.execute(_dump.restorable(dump))
+        for name, value in _settings(cursor).items():
+            if name in before and before[name] != value:
+                cursor.execute(_SET_SETTING_SQL, (name, before[name]))
     _log.info("restored the schema dump of ledger version %d", version)
 
 
-def _replay(scratch: Connection, planned: list[tuple[Replayed, str]]) -> None:
+def _replay(scratch: Connection, planned: list[tuple[Replayed, Step]]) -> None:
     """Run each planned step on the scratch database in order, one transaction each (a step outside a transaction in
-    autocommit); `TimewalkFailed` from the driver's error at the first failure, the earlier steps stay committed."""
-    for replayed, sql in planned:
+    autocommit); `TimewalkFailed` from the database's error at the first failure, the earlier steps stay committed."""
+    for replayed, step in planned:
         entry = replayed.entry
-        try:
-            step = Step(entry.label, sql)
+        with _failing(entry.version, entry.label):
             if step.transactional:
                 with transaction(scratch) as cursor:
                     cursor.execute(step.sql)
             else:
                 with autocommit(scratch, lock_timeout=None) as cursor:
                     cursor.execute(step.sql)
-        except Exception as error:
-            raise TimewalkFailed(entry.version, entry.label, recorded_error(error)) from error
         _log.info(
             "replayed step %s of changeset %s: ledger version %d (from the %s)",
             entry.label,
@@ -360,24 +385,27 @@ def timewalk(
     Then, when a fingerprint is recorded at exactly *version* (a row of a multi-step run may have none), the scratch
     database is read over the schemas that fingerprint covers, in a read-only transaction under the settings
     `infinite.fingerprint` pins, and compared as `infinite.drift` compares: `Timewalk.fingerprint_version` is
-    *version* and `Timewalk.differences` what differs (`removed`: recorded, not rebuilt; `added`: rebuilt, not
-    recorded; a recorded schema the rebuild lacks shows its objects as `removed`). Without one, `fingerprint_version`
-    is None and nothing is compared.
+    *version*, `Timewalk.schemas` the schemas compared and `Timewalk.differences` what differs (`removed`: recorded,
+    not rebuilt; `added`: rebuilt, not recorded; a recorded schema the rebuild lacks shows its objects as
+    `removed`). Without one, `fingerprint_version` is None and nothing is compared.
 
     Everything is decided before the scratch database is touched, and every reason is collected into one
     `TimewalkRefused`: no dump at or before *version*, a `baseline` row after the dump without a dump of its own, an
     `applied` row with no archived SQL and no supplied step of its checksum, a scratch database that is the source
-    (same name and server start time) or not empty (a schema other than `public` and the system ones, a relation,
-    routine or standalone type in `public`, an extension other than `plpgsql`). `LedgerNotInstalled` before
-    `install()`, `TimewalkRefused` on an install of an earlier release without the step archive or the schema dump
-    table, `VersionNotFound` for a version no row has, `ChangesetError` for a *version* that is not a positive
-    integer or *changesets* that is not a collection of `Changeset` values, `CavernsError` for a scratch database
-    on a standby or in a read-only session.
+    (same name and server start time) or not empty (a schema other than `public` and the system ones; in `public` a
+    relation, routine, standalone type, collation, operator, operator class or family, text search object or
+    conversion; an extension other than `plpgsql`, a foreign data wrapper, a foreign server, a publication or an
+    event trigger). `LedgerNotInstalled` unless every own step is applied (before `install()`, or on an install of an
+    earlier release), `VersionNotFound` for a version no row has, `ChangesetError` for a *version* that is not a
+    positive integer or *changesets* that is not a collection of `Changeset` values, `CavernsError` for a scratch
+    database on a standby or in a read-only session.
 
     The dump's session settings are put back after its restore, so steps run under the scratch session's own. A
-    failure (`TimewalkFailed`, `version` and `label`; the dump is `"schema dump"`) leaves the scratch database as it
-    is: a failed dump is rolled back, the steps before a failed step stay committed. The consumer creates the
-    scratch database and drops it; Caverns never does.
+    failure (`TimewalkFailed`, `version` and `label`; the dump is `"schema dump"`) is an error the database raised
+    for a statement (one with a SQLSTATE that is not a connection exception, class 08); it leaves the scratch
+    database as it is: a failed dump is rolled back, the steps before a failed step stay committed. Any other error,
+    a lost connection included, propagates as it is. The consumer creates the scratch database and drops it;
+    Caverns never does.
     """
     _validate_version(version)
     supplied = _supplied_steps(changesets)
@@ -401,6 +429,7 @@ def timewalk(
         tuple(skipped),
         None if read.fingerprint is None else version,
         differences,
+        () if read.fingerprint is None else tuple(read.fingerprint.schemas),
     )
 
 
@@ -413,17 +442,16 @@ def show(connection: Connection, version: int, *, changesets: Collection[Changes
     has `sql` and `source` None (a row from before the archive). A `failed`, `accepted` or `baseline` row shows its
     step's SQL the same way. The SQL is stored and shown verbatim, as the step held it.
 
-    The row and the archive are read in one read-only transaction. `LedgerNotInstalled` before `install()`,
-    `TimewalkRefused` on an install of an earlier release without the step archive or the schema dump table (as
-    `timewalk` refuses), `VersionNotFound` for a version no row has, `ChangesetError` for a *version* that is not a
-    positive integer or *changesets* that is not a collection of `Changeset` values, `CavernsError` for a connection
-    with autocommit on.
+    The row and the archive are read in one read-only transaction. `LedgerNotInstalled` unless every own step is
+    applied (as for `timewalk`), `VersionNotFound` for a version no row has, `ChangesetError` for a *version* that
+    is not a positive integer or *changesets* that is not a collection of `Changeset` values, `CavernsError` for a
+    connection with autocommit on.
     """
     _validate_version(version)
     supplied = {step.checksum: step for step in own_changeset().steps} | _supplied_steps(changesets)
     check_connection(connection)
     with read_only(connection) as cursor:
-        _require_tables(cursor)
+        require_installed(cursor)
         cursor.execute(_SELECT_ENTRY_SQL, (version,))
         row = cursor.fetchone()
         if row is None:
@@ -443,11 +471,10 @@ def record_dump(connection: Connection, version: int, dump: Path) -> None:
 
     For a baseline taken without a dump; stored once, verbatim, in `caverns.schema_dump` (as `baseline(dump=)` does)
     after the same scan. `ChangesetError` for a *version* that is not a positive integer or a *dump* that is not a
-    `Path`; `BaselineRefused` for a dump that is unusable (see `nozdormu.baseline`); `LedgerNotInstalled`;
-    `VersionNotFound` for a version no row has; `TimewalkRefused` for a row that is not a `baseline` row, a version
-    that has a dump already (a dump is never replaced) and an install of an earlier release without the step
-    archive or the schema dump table. Nothing is written when it refuses; `CavernsError` on a standby or a
-    read-only session.
+    `Path`; `BaselineRefused` for a dump that is unusable (see `nozdormu.baseline`); `LedgerNotInstalled` unless
+    every own step is applied; `VersionNotFound` for a version no row has; `TimewalkRefused` for a row that is not
+    a `baseline` row and a version that has a dump already (a dump is never replaced). Nothing is written when it
+    refuses; `CavernsError` on a standby or a read-only session.
     """
     _validate_version(version)
     check_connection(connection)
@@ -455,7 +482,7 @@ def record_dump(connection: Connection, version: int, dump: Path) -> None:
     text = _dump.load(dump)
     with transaction(connection) as cursor:
         lock(cursor)
-        _require_tables(cursor)
+        require_installed(cursor)
         cursor.execute(_LEDGER_OUTCOME_SQL, (version,))
         row = cursor.fetchone()
         if row is None:
@@ -464,7 +491,7 @@ def record_dump(connection: Connection, version: int, dump: Path) -> None:
             raise TimewalkRefused(
                 [f"version {version} is not a baseline row ({row[0]}): a dump attaches to a baseline row only"]
             )
-        if _dump_stored(cursor, version):
+        if exists(cursor, _DUMP_STORED_SQL, (version,)):
             raise TimewalkRefused([f"version {version} has a dump already: a dump is never replaced"])
         _dump.record(cursor, version, text)
     _log.info("recorded a schema dump at ledger version %d", version)

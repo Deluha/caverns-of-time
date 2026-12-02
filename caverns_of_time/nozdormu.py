@@ -40,6 +40,7 @@ from caverns_of_time._connection import (
     autocommit,
     check_connection,
     check_writable,
+    exists,
     lock,
     names,
     read_only,
@@ -557,15 +558,9 @@ def _reject_reserved(changeset: Changeset) -> None:
         raise ChangesetError(f"the changeset name {changeset.name!r} is reserved for Caverns' own changeset")
 
 
-def _ledger_exists(cursor: Cursor) -> bool:
-    cursor.execute(LEDGER_EXISTS_SQL)
-    row = cursor.fetchone()
-    return row is not None and bool(row[0])
-
-
 def _read_entries(cursor: Cursor, changeset: str) -> list[LedgerEntry]:
     """The changeset's ledger rows, oldest first; none while the ledger does not exist yet."""
-    if not _ledger_exists(cursor):
+    if not exists(cursor, LEDGER_EXISTS_SQL):
         return []
     cursor.execute(_SELECT_ENTRIES_SQL, (changeset,))
     return [LedgerEntry(*values) for values in cursor.fetchall()]
@@ -649,7 +644,9 @@ def _statuses(cursor: Cursor, changeset: Changeset) -> list[StepStatus]:
     return _decide(changeset, entries, lambda label, check: run_check(cursor, label, check))
 
 
-def _require_installed(cursor: Cursor) -> None:
+def require_installed(cursor: Cursor) -> None:
+    """`LedgerNotInstalled` unless every own step is applied, for the package's other modules (`timewalking`); not
+    part of the public surface."""
     own = _statuses(cursor, _OWN_CHANGESET)
     if any(status.status is not Status.APPLIED for status in own):
         raise LedgerNotInstalled("the ledger is not installed (Caverns' own changeset is not applied): call install()")
@@ -664,7 +661,7 @@ def preflight(connection: Connection, changeset: Changeset) -> list[StepStatus]:
     check_connection(connection)
     _reject_reserved(changeset)
     with read_only(connection) as cursor:
-        _require_installed(cursor)
+        require_installed(cursor)
         return _statuses(cursor, changeset)
 
 
@@ -679,7 +676,7 @@ def history(connection: Connection, *, changeset: str | None = None, limit: int 
         validate_name("changeset name", changeset)
     validate_limit(limit)
     with read_only(connection) as cursor:
-        if not _ledger_exists(cursor):
+        if not exists(cursor, LEDGER_EXISTS_SQL):
             raise LedgerNotInstalled("the ledger is not installed (caverns.ledger does not exist): call install()")
         cursor.execute(_HISTORY_SQL, (changeset, changeset, limit))
         return [LedgerEntry(*values) for values in cursor.fetchall()]
@@ -791,7 +788,7 @@ def _record_failure(
     try:
         with transaction(connection) as cursor:
             lock(cursor, lock_timeout=lock_timeout, unbounded_wait=True)
-            if not _ledger_exists(cursor):
+            if not exists(cursor, LEDGER_EXISTS_SQL):
                 raise CavernsError("the ledger does not exist")
             entry = _record_row(
                 cursor,
@@ -843,9 +840,7 @@ def _archive_steps(cursor: Cursor, steps: Sequence[Step]) -> None:
     The one writer of the archive. Nothing is stored while the archive does not exist yet: Caverns' own steps
     before `archive`, and an installation of an earlier release, write their rows first. The check SQL is not stored.
     """
-    cursor.execute(ARCHIVE_EXISTS_SQL)
-    row = cursor.fetchone()
-    if row is None or not row[0]:
+    if not exists(cursor, ARCHIVE_EXISTS_SQL):
         return
     for step in steps:
         cursor.execute(_INSERT_ARCHIVE_SQL, (step.checksum, step.sql))
@@ -1332,8 +1327,9 @@ def baseline(
     a bare string included), stored verbatim in `caverns.schema_dump` at the last row's version, in the same
     transaction, for Timewalking to restore. Read and scanned before anything is written; `BaselineRefused` when
     it is unreadable, custom-format or not UTF-8, holds data (`COPY`, `INSERT`), a subscription, a user mapping, a
-    `caverns` schema or a psql command other than `\\restrict` / `\\unrestrict`, or when `caverns.schema_dump` does
-    not exist yet (run `install()`). The dump is kept for good: it must not carry secrets.
+    `caverns` schema or a psql command other than `\\restrict` / `\\unrestrict`. `LedgerNotInstalled` before
+    `install()` has applied every own step, `schema_dump` included. The dump is kept for good: it must not carry
+    secrets.
     """
     check_connection(connection)
     check_writable(connection)
@@ -1342,14 +1338,7 @@ def baseline(
     named = named_schemas(schemas)
     text = None if dump is None else _dump.load(dump)
     with read_only(connection) as cursor:
-        if text is not None:
-            cursor.execute(SCHEMA_DUMP_EXISTS_SQL)
-            exists = cursor.fetchone()
-            if exists is None or not exists[0]:
-                raise BaselineRefused(
-                    "caverns.schema_dump does not exist (an earlier release's install): call install() first"
-                )
-        _require_installed(cursor)
+        require_installed(cursor)
     with transaction(connection) as cursor:
         lock(cursor)
         if _read_entries(cursor, changeset.name):

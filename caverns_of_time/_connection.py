@@ -35,6 +35,7 @@ __all__ = [
     "autocommit",
     "check_connection",
     "check_writable",
+    "exists",
     "lock",
     "names",
     "pin_definition_settings",
@@ -465,6 +466,13 @@ def names(argument: str, values: Collection[str]) -> frozenset[str]:
     if isinstance(values, str):
         raise ChangesetError(f"{argument} must be a collection of names, not the string {values!r}")
     return frozenset(values)
+
+
+def exists(cursor: Cursor, sql: str, params: Sequence[Any] | None = None) -> bool:
+    """Run a query that returns one boolean and say whether it is true; no row counts as false."""
+    cursor.execute(sql, params)
+    row = cursor.fetchone()
+    return row is not None and bool(row[0])
 
 
 def has_more_results(cursor: Cursor) -> bool:
