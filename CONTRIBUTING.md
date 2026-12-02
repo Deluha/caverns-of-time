@@ -35,7 +35,7 @@ One line each; the contracts are in the pointers (`qa-and-ci.md` and `checkers.m
 | `dev_tools/check_docs_sync.py` | The docs-sync guard of the commit-msg hook and `ci-docs-sync` (`checkers.md#checker-docs-sync`) |
 | `dev_tools/verify.py` | The one command to run before a PR: every step above plus `ruff`, `mypy` and `pytest`, one pass/fail table (`qa-and-ci.md#verify`) |
 | `dev_tools/database.py` | Starts and stops the local test instance (`qa-and-ci.md#test-database`) |
-| `.claude/hooks/` | Claude Code session hooks: dev setup and test database at session start, lint after an edit (`qa-and-ci.md#gates`) |
+| `.claude/hooks/` | Claude Code session hooks: dev setup and test database at session start, the fast checks after an edit and before a session stops (`qa-and-ci.md#gates`) |
 | gitleaks (`.gitleaks.toml`) | Secret scan: staged changes locally, commit range and tree in CI; a finding is fixed, never allow-listed to get green |
 
 ## Branch and PR flow

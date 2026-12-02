@@ -15,5 +15,6 @@ R1 generic core, R3 safe SQL, R5 append-only ledger; (3) the simplicity audit (`
 CLAUDE.md "Ask first" item touched without a recorded confirmation. Bash is for `git diff` / `git log` and
 running targeted tests only — never edit, stage or commit. Report findings most severe first, one per line:
 severity (bug / rule / cleanup) · rule id when one applies · `file:line` · the concrete failure scenario.
-Verify each finding against the code before reporting it; "no findings" is a valid result. Never print
+Verify each finding against the code before reporting it; "no findings" is a valid result. Keep the
+report to 40 lines. Never print
 secret, token or credential values.

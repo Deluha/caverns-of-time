@@ -33,7 +33,7 @@ library only, so each script runs on a bare Python. Not part of the distribution
 | `verify.py` | 0 every step passed · 1 a step failed · 2 git failure |
 | `check_conventions.py` | 0 clean · 1 violations · 2 git failure |
 | `check_guidance_integrity.py` | 0 clean · 1 violations |
-| `check_docs_sync.py` | 0 in sync or exempt · 1 a doc is missing · 2 git failure |
+| `check_docs_sync.py` | 0 in sync or exempt · 1 a documented area changed without its doc · 2 git failure |
 | `database.py` | 0 done · 1 the instance could not start or is not running |
 
 `check_docs_sync.git` and `GitError` are shared by `verify.py` and `check_conventions.py`.
