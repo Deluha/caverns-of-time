@@ -3,10 +3,11 @@
 ## Purpose & scope
 
 The importable package. It is generic: nothing here names a consumer or assumes a consumer's schema
-(hard rule 1). It holds the version, the shared exceptions, the console helpers and, so far, five
+(hard rule 1). It holds the version, the shared exceptions, the console helpers and, so far, six
 components: Nozdormu, the migration ledger, Chromie, the command line, Infinite, the schema fingerprint,
 Epochs, the snapshots of opted-in tables (their registry, the snapshot, the catalog, a table as of an epoch, the
-difference of two epochs and their deletion), and Murozond, the classifier of destructive SQL, which guards `apply`.
+difference of two epochs and their deletion), Murozond, the classifier of destructive SQL, which guards `apply`, and
+Timewalking, the rebuild of the schema at a past ledger version in a scratch database.
 
 ## Files & entry points
 
@@ -14,8 +15,8 @@ difference of two epochs and their deletion), and Murozond, the classifier of de
 |---|---|
 | `__init__.py` | `__version__`, read from the installed distribution's metadata |
 | `errors.py` | The exception types, all in one module |
-| `_connection.py` | Shared private plumbing, not a component: the `Connection` and `Cursor` protocols, the connection guard and the writable check (`check_connection`, `check_writable`), the transaction helpers, the advisory lock every Caverns write takes (`ADVISORY_LOCK_KEY`, `lock`; `session_lock` for a REPEATABLE READ `transaction` or an `autocommit` statement, whose failed release is a `CavernsError`), `autocommit` (a cursor with autocommit on and a session `lock_timeout`, both restored, for a step that runs outside a transaction) and its lock timeout (`DEFAULT_LOCK_TIMEOUT`, `set_lock_timeout`), the SQLSTATE reader `sqlstate`, the name, limit and lock timeout validation (`validate_name`, `validate_limit`, `validate_lock_timeout`), the pinned search path and settings (`pin_search_path`, `pin_output_settings`, `pin_definition_settings`), the one-statement check runner and the collection-of-names guard |
-| `_dump.py` | Shared private baseline-dump reading, not a component: `read` (a plain-format dump file as UTF-8 text), `restorable` (without the `\restrict` lines), `problems` (what a restore may not run), `checksum`; no database access |
+| `_connection.py` | Shared private plumbing, not a component: the `Connection` and `Cursor` protocols, the connection guard and the writable check (`check_connection`, `check_writable`), the transaction helpers, the advisory lock every Caverns write takes (`ADVISORY_LOCK_KEY`, `lock`; `session_lock` for a REPEATABLE READ `transaction` or an `autocommit` statement, whose failed release is a `CavernsError`), `autocommit` (a cursor with autocommit on and a session `lock_timeout`, both restored, for a step that runs outside a transaction) and its lock timeout (`DEFAULT_LOCK_TIMEOUT`, `set_lock_timeout`), the SQLSTATE reader `sqlstate` and the error text a record keeps (`recorded_error`), a `read_only` transaction that can be REPEATABLE READ, the ledger's vocabulary the components share (`OWN_CHANGESET_NAME`, the `OUTCOME_*` strings and the `*_EXISTS_SQL` checks of the ledger, the step archive and the schema dump), the name, limit and lock timeout validation (`validate_name`, `validate_limit`, `validate_lock_timeout`), the pinned search path and settings (`pin_search_path`, `pin_output_settings`, `pin_definition_settings`), the one-statement check runner and the collection-of-names guard |
+| `_dump.py` | Shared private baseline-dump handling, not a component: `read` (a plain-format dump file as UTF-8 text), `load` (the checked `Path` argument, the file read and scanned), `restorable` (without the `\restrict` lines), `problems` (what a restore may not run), `checksum` and `record`, the one writer of `caverns.schema_dump`; only `record` touches a database |
 | `_fingerprint.py` | Shared private fingerprint machinery, not a component: `Fingerprint`, the catalog queries, the document and its hash, the default, watched and missing schemas, `Difference`, `restrict` and `compare`, and the storage of fingerprints in `caverns.fingerprint` (`record`, `latest`) |
 | `_sql.py` | Shared private SQL reading, not a component: the lexer and the splitter of SQL text into statements of tokens (`split`, `Statement`, `Token`, `Kind`); no database access |
 | `console.py` | The console helpers: status lines with their icons, tables and JSON, the confirmation prompt (`confirm`, `interactive`); the only module that prints or reads |
@@ -24,6 +25,7 @@ difference of two epochs and their deletion), and Murozond, the classifier of de
 | `infinite.py` | Infinite: `fingerprint` and the `Fingerprint` it returns, `drift` and the `Drift` and `Difference` it returns |
 | `murozond.py` | Murozond: `classify` and the `Classification`, `Finding` and `Risk` it returns; pure, no database and no Nozdormu import |
 | `epochs.py` | Epochs: the registry of tracked tables (`register`, `unregister`, `tracked`, `TrackedTable`) in `caverns.epoch_table`, `snapshot`, `catalog`, `as_of`, `diff`, `delete` and the `Epoch`, `EpochTable`, `Column`, `TableAt` and `EpochDiff` (with `TableDiff`, `ColumnChange`, `RowChange`) they return |
+| `timewalking.py` | Timewalking: `timewalk` (the schema at a ledger version rebuilt in a scratch database) and the `Timewalk`, `Replayed` and `Skipped` it returns, and `record_dump` (a dump attached to a baseline row) |
 
 ## How it works
 
@@ -247,7 +249,7 @@ role cannot apply either: grant it the privilege above on `caverns.acknowledgeme
 The row is written in the transaction of the run's first written row; a step another runner applied first writes
 none, so the drift goes with the next row the run writes, and a run that writes no row records none. A refused run
 writes nothing. The table is append-only like the ledger: triggers reject UPDATE, DELETE and TRUNCATE (through
-`caverns.append_only()`). No function or command reads it in this release: query the table. **Upgrade:** run
+`caverns.append_only()`). `timewalk` reads it (below); nothing else does: query the table. **Upgrade:** run
 `install()` once after upgrading, as the schema's owner; it applies `drift`. Until then `preflight`, `apply` and
 `baseline` raise `LedgerNotInstalled`, and a runner role needs the grant above on `caverns.drift`. **`apply` now
 refuses on drift by default:** a consumer whose runs used to pass with drift only logged must pass
@@ -296,8 +298,8 @@ It is append-only like the ledger (triggers reject UPDATE, DELETE and TRUNCATE t
 revoked from `PUBLIC`. **A dump is kept for good and stored as it is, with no redaction: it must not carry secrets**
 (for example a default value, a comment or a function body that holds one); only the schema's owner and the roles
 granted `SELECT` on the table can read it. **Upgrade:** run `install()` once after upgrading, as the schema's owner;
-a runner role needs `SELECT, INSERT` on `caverns.schema_dump` (the grants above). No function or command reads the
-table in this release: query it.
+a runner role needs `SELECT, INSERT` on `caverns.schema_dump` (the grants above). `timewalk` reads the table
+(below) and `record_dump` attaches a dump to a baseline taken without one; nothing else reads it: query it.
 
 **Infinite, the fingerprint.** `infinite.fingerprint(connection, *, schemas=None)` reads the shape of a
 database's schemas from the system catalogs, in one read-only transaction that writes nothing and is always
@@ -513,6 +515,59 @@ Truncating `epoch` or `epoch_source` is also refused by the foreign keys unless 
 triggers. `snapshot` writes the catalog, the sources and the rows; `delete` writes the tombstones and deletes the
 rows of the epochs it deletes: nothing else updates or deletes in these tables.
 
+**Timewalking.** `timewalk(source, scratch, version, *, changesets=()) -> Timewalk` rebuilds the schema as it was at
+ledger `version` in a scratch database: it restores the baseline's dump there, then replays the steps recorded after it.
+Two connections, both DB-API 2.0 with autocommit off (the same guard as every function): `source`, the database that
+holds the ledger, is only read, in one read-only REPEATABLE READ transaction (one consistent view; it takes no
+lock); `scratch` is an empty database **the consumer creates and drops**, Caverns never does. `version` is a positive
+integer (a bool, a float or a string is a `ChangesetError`); `changesets` is a collection of `Changeset` values (a bare
+`Changeset`, a string, `None` or a non-`Changeset` inside is a `ChangesetError`).
+
+*What runs.* The latest dump at or before `version` (at ledger version D, `Timewalk.dump_version`) is restored in one
+transaction on the scratch database. A dump sets session settings (`pg_dump` empties `search_path`); each setting a
+user can set that differs afterwards is set back before the commit, so the steps run under the scratch session's own
+settings and the session is left as it was. Then every ledger row with a version above D through `version` is read in
+version order: an `applied` row of a consumer's changeset is replayed, one transaction per step (a step that is not
+`transactional`, see the model, in autocommit, restored afterwards), with the SQL the step archive holds for its
+checksum (`Replayed.source` is `"archive"`), else the SQL of the step of a supplied changeset with the same checksum
+(`"changeset"`: the way to replay a row recorded before the archive existed). Rows at or before D are neither replayed nor
+listed. Skipped, and listed in `Timewalk.skipped` with the reason: a `failed` row (`"failed"`: it did not take effect), an `accepted`
+row (`"accepted"`: its effect was there without Caverns running it, so replaying it could not rebuild what the dump
+lacks) and Caverns' own changeset (`"caverns"`: its tables are not part of a consumer's schema). The strings are the
+constants `SOURCE_ARCHIVE`, `SOURCE_CHANGESET`, `SKIPPED_FAILED`, `SKIPPED_ACCEPTED` and `SKIPPED_CAVERNS`.
+
+*What it returns.* `Timewalk(version, dump_version, replayed, skipped)`, frozen: `replayed` a tuple of `Replayed(entry,
+source)`, `skipped` a tuple of `Skipped(entry, reason)`, `entry` the `LedgerEntry`, both in version order.
+
+*Refusals.* Everything is decided, from the source's snapshot and read-only queries of the scratch database, before
+anything is written to the scratch database, and every reason found goes into one `TimewalkRefused` (`.reasons`, a
+tuple of strings, all in the message): no dump at or before `version` ("baseline with dump=, or record_dump"); a
+`baseline` row after the dump without a dump of its own (the baseline of another changeset, taken later, needs
+`record_dump`); an `applied` row with neither archived SQL nor a supplied step of its checksum (naming its version,
+changeset and label); a scratch database that is the source (the same `current_database()` and
+`pg_postmaster_start_time()`); a scratch database that is not empty (a schema other than `public`, `pg_catalog`,
+`information_schema`, `pg_toast` and temporary schemas; a relation, routine or standalone type in `public`; an extension other
+than `plpgsql`; the reason names what was found). `VersionNotFound` (`.version`) when no ledger row has `version`;
+`LedgerNotInstalled` before `install()`; `TimewalkRefused` on an install of an earlier release that lacks
+`caverns.step_archive` or `caverns.schema_dump` ("call install() first").
+
+*Failures.* A statement that fails raises `TimewalkFailed` from the driver's error (`.version` the row's ledger
+version and `.label` its label; for the dump, D and `"schema dump"`; `.reason` is `SQLSTATE: message`, never the
+statement). A failed dump is rolled back. **The scratch database is left as the failure left it**: the steps before the
+failed one stay committed (a failed step outside a transaction may leave its partial effect), so drop the scratch
+database and create a new one to try again. Each replayed step is logged through the `caverns_of_time.timewalking`
+logger at INFO. Step SQL and dumps run on the scratch database as stored; a step that reads or writes outside the
+database (a `COPY ... PROGRAM`, a call to another database) runs there too. This release does not compare the rebuilt
+schema with the recorded fingerprint, and has no command.
+
+`record_dump(connection, version, dump)` attaches a dump to a `baseline` row that has none (a baseline taken before
+dumps existed, or without one): `dump` is a `pathlib.Path` (a `ChangesetError` for anything else) to a plain-format,
+schema-only `pg_dump` file, read and scanned as `baseline(dump=)` does it (`BaselineRefused` for a file that cannot be
+used) and stored, once and verbatim, in `caverns.schema_dump` in one transaction under the advisory lock, through the
+same writer. `VersionNotFound` for a version no row has; `TimewalkRefused` for a row that is not a `baseline` row, a
+version that has a dump already (it is never replaced) and an install without the step archive or the schema dump table;
+`LedgerNotInstalled`; `CavernsError` on a standby or a read-only session. Nothing is written when it refuses.
+
 **Chromie, the command line.** `chromie` is installed with the `cli` extra
 (`pip install 'caverns-of-time[cli]'`), which brings its driver, psycopg 3; the library itself imports
 none. The connection string is required, from `--dsn`, else the `CAVERNS_DSN` environment variable: with neither
@@ -681,7 +736,7 @@ With nothing found: `✅ No drift — the live schema matches the fingerprint at
   `SET`, transaction-level locks). A psycopg 3 connection inside `with conn.transaction():` is unsupported,
   because Caverns must commit and roll back itself. A step's SQL and check run exactly as written, with no parameters, so a
   `%` in them is literal.
-- Every write (`install`, `apply`, `baseline`, `register`, `unregister`, `snapshot` and `delete` without `dry_run`)
+- Every write (`install`, `apply`, `baseline`, `record_dump`, `register`, `unregister`, `snapshot` and `delete` without `dry_run`)
   also refuses, with a `CavernsError` and before it writes anything, a database that is a standby
   (`pg_is_in_recovery()`: "the database is a standby (in recovery): Caverns writes only to a primary") and a
   session that cannot write (`transaction_read_only` is `on`, as when `default_transaction_read_only` is set:
@@ -807,10 +862,13 @@ With nothing found: `✅ No drift — the live schema matches the fingerprint at
 - The tables `caverns.acknowledgement` (one row per acknowledged step that ran) and `caverns.drift` (one row per run
   that proceeded past drift) are append-only own tables, created by the own steps `acknowledgement` and `drift`;
   their columns are documented above, and no function reads them in this release: query them.
+- `timewalking.timewalk(source, scratch, version, *, changesets=()) -> Timewalk` and
+  `timewalking.record_dump(connection, version, dump) -> None`: see Timewalking. `Timewalk(version, dump_version,
+  replayed, skipped)`, `Replayed(entry, source)` and `Skipped(entry, reason)` are frozen dataclasses.
 - The public names are `Connection`, `LedgerEntry`, `Status`, `StepStatus`, `Step`, `Changeset`, `Fingerprint`,
-  `Difference`, `Drift`, `Classification`, `Finding`, `Risk`, `TrackedTable`, `Epoch`, `EpochTable`, `Column`, `TableAt`, `EpochDiff`, `TableDiff`, `ColumnChange`, `RowChange` and the functions above; the exceptions, all in `caverns_of_time.errors`, are
+  `Difference`, `Drift`, `Classification`, `Finding`, `Risk`, `TrackedTable`, `Epoch`, `EpochTable`, `Column`, `TableAt`, `EpochDiff`, `TableDiff`, `ColumnChange`, `RowChange`, `Timewalk`, `Replayed`, `Skipped` and the functions above; the exceptions, all in `caverns_of_time.errors`, are
   `CavernsError` (the base), `ChangesetError`, `LedgerNotInstalled`, `PreflightRefused`, `GuardRefused`, `DriftRefused`, `StepFailed`,
-  `BaselineRefused`, `NoFingerprint`, `EpochRefused` and `EpochNotFound`.
+  `BaselineRefused`, `NoFingerprint`, `EpochRefused`, `EpochNotFound`, `VersionNotFound`, `TimewalkRefused` and `TimewalkFailed`.
 - The own changeset is never edited once released: a change to the ledger, the fingerprint table or the epoch
   tables is a new own step (hard rule 6). The DDL of each step is idempotent, and `caverns` is a reserved changeset name.
 - No runtime dependency for the library; the CLI's driver (psycopg 3) is the optional `cli` extra. Adding
@@ -842,6 +900,10 @@ With nothing found: `✅ No drift — the live schema matches the fingerprint at
 - A run stopped after its first row but before its last (killed, connection lost) leaves the latest fingerprint older than
   the ledger; the next `apply` then reads the run's own effect as drift and refuses by default: check `chromie
   drift`, then apply once with `on_drift="warn"`.
+- A timewalk rebuilds only what the dump and the archived steps describe: a row recorded before the step archive
+  existed needs its changeset supplied, a `baseline` row after the dump needs `record_dump`, and an `accepted` row is
+  not replayed (a database changed outside Caverns' steps rebuilds without that change). A failed timewalk leaves its
+  scratch database as it is: drop it and create another.
 - Logical replication of the `caverns` schema is unsupported: the ledger, fingerprint and epoch tables are not
   designed to be replicated, and a subscriber's copy is not a ledger Caverns can write.
 

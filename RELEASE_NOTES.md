@@ -18,6 +18,16 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   --no-subscriptions --exclude-schema=caverns --format=plain`. A dump is kept for good and is not redacted: it must
   not carry secrets. **Upgrade:** run `install()` once, as the schema's owner, and grant `SELECT, INSERT` on
   `caverns.schema_dump` to runner roles.
+- `timewalking.timewalk(source, scratch, version, *, changesets=())` rebuilds the schema as it was at a ledger version in
+  a scratch database the consumer creates: it restores the latest dump at or before the version, then replays each
+  `applied` row after it from the step archive (else from a supplied changeset of the same checksum), one transaction
+  per step. `failed`, `accepted` and Caverns' own rows are skipped and listed. The source is only read (one read-only
+  REPEATABLE READ transaction). Refused with every reason in one `TimewalkRefused`, before the scratch database is
+  touched: no dump, a `baseline` row after the dump without its own, a row with no SQL, a scratch database that is the
+  source or not empty. A failing step raises `TimewalkFailed` and leaves the scratch database as it is.
+  `timewalking.record_dump(connection, version, path)` attaches a dump, once, to a `baseline` row taken without one.
+  New exceptions `VersionNotFound`, `TimewalkRefused` and `TimewalkFailed`. The comparison with the recorded fingerprint
+  and the `chromie` commands follow.
 
 ### Phase 5 — Murozond
 

@@ -18,16 +18,19 @@ from typing import Any
 import psycopg
 import psycopg2
 import pytest
-from psycopg.conninfo import conninfo_to_dict
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from caverns_of_time import _connection
 
 DSN_VARIABLE = "CAVERNS_TEST_DSN"
 REQUIRE_DB_VARIABLE = "CAVERNS_REQUIRE_DB"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
-DB_FIXTURES = {"db_dsn", "db_conn", "ledger_conn", "second_conn"}
+DB_FIXTURES = {"db_dsn", "db_conn", "ledger_conn", "second_conn", "scratch_conn"}
 DB_MARKER = "db"
 LEDGER_DRIVERS = {"psycopg": psycopg, "psycopg2": psycopg2}
+# The throwaway database `scratch_conn` creates beside the test database and drops after each test.
+SCRATCH_DATABASE = "caverns_test_scratch"
 # Schemas the ledger tests create objects in, dropped around each test: `caverns` is Caverns' own,
 # `nozdormu_test` is where the test changesets build their tables.
 LEDGER_TEST_DROPS = (
@@ -197,6 +200,38 @@ def second_conn(request: pytest.FixtureRequest, ledger_conn: Any, db_dsn: str) -
         yield conn
     finally:
         conn.close()
+
+
+@contextmanager
+def _admin_connection(dsn: str) -> Iterator[psycopg.Connection]:
+    """An autocommit connection to the test instance, for the statements that cannot run in a transaction."""
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        yield admin
+
+
+@pytest.fixture
+def scratch_conn(request: pytest.FixtureRequest, ledger_conn: Any, db_dsn: str) -> Iterator[Any]:
+    """A non-autocommit connection, on the driver of `ledger_conn`, to an empty throwaway database for Timewalking.
+
+    The database `SCRATCH_DATABASE` is created on the local test instance (the guarded `db_dsn`, its database name
+    replaced) before the test, dropped first if a crashed run left it, and dropped with `FORCE` after. It depends
+    on `ledger_conn`, so its connection is closed before that one's schema drops.
+    """
+    driver = LEDGER_DRIVERS[request.node.callspec.params["ledger_conn"]]
+    name = sql.Identifier(SCRATCH_DATABASE)
+    drop = sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(name)
+    with _admin_connection(db_dsn) as admin:
+        admin.execute(drop)
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(name))
+    conn = None
+    try:
+        conn = driver.connect(make_conninfo(db_dsn, dbname=SCRATCH_DATABASE))
+        yield conn
+    finally:
+        if conn is not None:
+            conn.close()
+        with _admin_connection(db_dsn) as admin:
+            admin.execute(drop)
 
 
 def wait_for_a_waiting_lock(conn: Any) -> None:

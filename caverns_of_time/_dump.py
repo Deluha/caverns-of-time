@@ -1,9 +1,10 @@
-"""The baseline schema dump: reading a plain-format `pg_dump` file and deciding whether Timewalking may restore it.
+"""The baseline schema dump: reading a plain-format `pg_dump` file, deciding whether Timewalking may restore it and
+storing it.
 
 Input: a dump file's path or its text. Output: the dump as text, the statements in it that no restore may run, the
-text a restore runs and the dump's checksum. Nothing is run and no database is touched; the statements are read with
-the lexer of `_sql`. Not public: Nozdormu's `baseline` stores the dump and Timewalking restores it. Contract:
-`caverns_of_time/README.md`.
+text a restore runs, the dump's checksum and its row in `caverns.schema_dump`. Only `record` touches a database (the
+cursor it is given); the statements are read with the lexer of `_sql`. Not public: Nozdormu's `baseline` and
+Timewalking's `record_dump` store the dump and Timewalking restores it. Contract: `caverns_of_time/README.md`.
 """
 
 from __future__ import annotations
@@ -12,14 +13,17 @@ import hashlib
 import re
 from pathlib import Path
 
+from caverns_of_time._connection import Cursor
 from caverns_of_time._sql import Statement, split
+from caverns_of_time.errors import BaselineRefused, ChangesetError
 
-__all__ = ["RESTRICT_LINE", "checksum", "problems", "read", "restorable"]
+__all__ = ["RESTRICT_LINE", "checksum", "load", "problems", "read", "record", "restorable"]
 
 # pg_dump 18 brackets a dump with `\restrict KEY` and `\unrestrict KEY`: the only psql commands a dump may hold
 RESTRICT_LINE = re.compile(r"^\\(?:un)?restrict[ \t]+\S+\r?$", re.MULTILINE)
 _CUSTOM_FORMAT = b"PGDMP"
 _OWN_SCHEMA = "caverns"
+_INSERT_SCHEMA_DUMP_SQL = "INSERT INTO caverns.schema_dump (version, dump, checksum) VALUES (%s, %s, %s)"
 
 
 def read(path: Path) -> str:
@@ -37,6 +41,29 @@ def read(path: Path) -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError as error:
         raise ValueError("the dump is not UTF-8; supply a UTF-8 plain-format dump") from error
+
+
+def load(path: object) -> str:
+    """The text of a dump file, scanned; `BaselineRefused` (naming the file, not its text) if unusable.
+
+    *path* must be a `pathlib.Path`: `ChangesetError` for anything else, a bare string included.
+    """
+    if not isinstance(path, Path):
+        raise ChangesetError(f"dump must be a pathlib.Path, not a {type(path).__name__}; wrap the path in Path(...)")
+    try:
+        text = read(path)
+    except ValueError as error:
+        raise BaselineRefused(f"cannot use dump {path.name!r}: {error}") from error
+    except OSError as error:
+        raise BaselineRefused(f"cannot read dump {path.name!r}: {error.strerror or type(error).__name__}") from error
+    if found := problems(text):
+        raise BaselineRefused(f"dump {path.name!r} cannot be restored: {'; '.join(found)}")
+    return text
+
+
+def record(cursor: Cursor, version: int, dump: str) -> None:
+    """Store *dump* verbatim, with its checksum, at ledger *version*: the one writer of `caverns.schema_dump`."""
+    cursor.execute(_INSERT_SCHEMA_DUMP_SQL, (version, dump, checksum(dump)))
 
 
 def restorable(dump: str) -> str:

@@ -4,7 +4,8 @@ Not public: the components import it, a consumer imports `Connection` from `nozd
 connection (autocommit off). Output: cursors in transactions Caverns commits or rolls back itself (or, for a step
 that cannot run in one, in autocommit), the advisory lock every Caverns write takes (per transaction, or per session
 ahead of a REPEATABLE READ transaction or an autocommit statement), and the
-validation and catalog helpers the components share (names, limits, the pinned search path and settings).
+validation and catalog helpers the components share (names, limits, the pinned search path and settings), and the
+ledger's vocabulary they share (the own changeset's name, the outcomes, the checks that an own table exists).
 """
 
 from __future__ import annotations
@@ -18,9 +19,17 @@ from caverns_of_time.errors import CavernsError, ChangesetError
 
 __all__ = [
     "ADVISORY_LOCK_KEY",
+    "ARCHIVE_EXISTS_SQL",
     "DEFAULT_LOCK_TIMEOUT",
     "EPOCHS_EXISTS_SQL",
+    "LEDGER_EXISTS_SQL",
     "MILLISECONDS",
+    "OUTCOME_ACCEPTED",
+    "OUTCOME_APPLIED",
+    "OUTCOME_BASELINE",
+    "OUTCOME_FAILED",
+    "OWN_CHANGESET_NAME",
+    "SCHEMA_DUMP_EXISTS_SQL",
     "Connection",
     "Cursor",
     "autocommit",
@@ -32,6 +41,7 @@ __all__ = [
     "pin_output_settings",
     "pin_search_path",
     "read_only",
+    "recorded_error",
     "run_check",
     "session_lock",
     "set_lock_timeout",
@@ -112,6 +122,17 @@ _PIN_DEFINITION_SETTINGS_SQL = (
     "SELECT set_config('quote_all_identifiers', 'off', true), set_config('standard_conforming_strings', 'on', true)"
 )
 _LIMIT_MAX = 2**63 - 1  # a bigint, what `LIMIT` takes
+# Caverns' own changeset; its name is also the schema that holds the ledger.
+OWN_CHANGESET_NAME = "caverns"
+OUTCOME_APPLIED = "applied"
+OUTCOME_FAILED = "failed"
+OUTCOME_ACCEPTED = "accepted"
+OUTCOME_BASELINE = "baseline"
+# True only when the own table exists. Used by the own step that creates it (nozdormu) and by the components that
+# read it, which refuse with it before that step ran.
+LEDGER_EXISTS_SQL = "SELECT to_regclass('caverns.ledger') IS NOT NULL"
+ARCHIVE_EXISTS_SQL = "SELECT to_regclass('caverns.step_archive') IS NOT NULL"
+SCHEMA_DUMP_EXISTS_SQL = "SELECT to_regclass('caverns.schema_dump') IS NOT NULL"
 # True only when all five epoch tables exist. Used by the `epochs` own step's check (nozdormu) and by the epoch
 # functions (`epochs`), which refuse with it before that step ran.
 EPOCHS_EXISTS_SQL = (
@@ -192,11 +213,13 @@ def transaction(connection: Connection, *, repeatable_read: bool = False) -> Ite
 
 
 @contextmanager
-def read_only(connection: Connection) -> Iterator[Cursor]:
-    """A read-only transaction that is always rolled back."""
+def read_only(connection: Connection, *, repeatable_read: bool = False) -> Iterator[Cursor]:
+    """A read-only transaction that is always rolled back; with *repeatable_read* every read sees one snapshot."""
     try:
         with cursor(connection) as cur:
             cur.execute(_READ_ONLY_SQL)
+            if repeatable_read:
+                cur.execute(_REPEATABLE_READ_SQL)
             yield cur
     finally:
         connection.rollback()
@@ -206,6 +229,20 @@ def sqlstate(error: BaseException) -> str | None:
     """The SQLSTATE of a driver's error (psycopg 3 `sqlstate`, psycopg2 `pgcode`), read without importing a driver."""
     code = getattr(error, "sqlstate", None) or getattr(error, "pgcode", None)
     return code if isinstance(code, str) and code else None
+
+
+def recorded_error(error: Exception) -> str:
+    """What a `failed` row keeps of *error*: `<SQLSTATE>: <primary message>`, never DETAIL, HINT or CONTEXT.
+
+    Read by duck typing (psycopg 3 `sqlstate`, psycopg2 `pgcode`, both `diag.message_primary`) so that no driver is
+    imported; an error without them keeps the first line of its text, else its class name.
+    """
+    code = sqlstate(error)
+    primary = getattr(getattr(error, "diag", None), "message_primary", None)
+    if code and primary and isinstance(primary, str):
+        return f"{code}: {primary}"
+    lines = str(error).strip().splitlines()
+    return lines[0].strip() if lines and lines[0].strip() else type(error).__name__
 
 
 def _milliseconds(seconds: float) -> int:

@@ -1,0 +1,605 @@
+"""Timewalking against PostgreSQL, once per driver: the replay from the baseline's dump into a scratch database, its
+refusals before the scratch database is touched, its failures, and `record_dump`."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from caverns_of_time import _connection, timewalking
+from caverns_of_time.errors import (
+    BaselineRefused,
+    CavernsError,
+    ChangesetError,
+    LedgerNotInstalled,
+    StepFailed,
+    TimewalkFailed,
+    TimewalkRefused,
+    VersionNotFound,
+)
+from caverns_of_time.nozdormu import Changeset, Step, apply, baseline, history, install
+from caverns_of_time.timewalking import Replayed, Skipped, Timewalk, record_dump, timewalk
+
+TOKEN = "fixture"  # pg_dump writes a random token here
+# What `pg_dump --schema-only --no-owner --no-privileges --format=plain` writes (PostgreSQL 18), in short: it sets
+# session settings (also `search_path`, to empty) that a restore must not leave behind.
+DUMP = f"""--
+-- PostgreSQL database dump
+--
+
+\\restrict {TOKEN}
+
+SET statement_timeout = 0;
+SET check_function_bodies = false;
+SET client_encoding = 'UTF8';
+SELECT pg_catalog.set_config('search_path', '', false);
+
+CREATE SCHEMA nozdormu_test;
+
+CREATE TABLE nozdormu_test.users (
+    id integer NOT NULL,
+    name text
+);
+
+ALTER TABLE ONLY nozdormu_test.users
+    ADD CONSTRAINT users_pkey PRIMARY KEY (id);
+
+\\unrestrict {TOKEN}
+"""
+# The database the dump describes, as the baseline finds it.
+SOURCE_SQL = "CREATE SCHEMA nozdormu_test; CREATE TABLE nozdormu_test.users (id integer PRIMARY KEY, name text)"
+NO_TRANSACTION = "-- caverns:no-transaction"
+BASE = Changeset("app", [Step("users", "SELECT 1 /* the baseline's step; never run */")])
+LATER = Changeset(
+    "app_later",
+    [
+        Step("email", "ALTER TABLE nozdormu_test.users ADD COLUMN email text"),
+        Step("orders", "CREATE TABLE nozdormu_test.orders (id integer PRIMARY KEY, total integer)"),
+        Step(
+            "orders_idx", f"{NO_TRANSACTION}\nCREATE INDEX CONCURRENTLY orders_by_total ON nozdormu_test.orders (total)"
+        ),
+    ],
+)
+INSERT_ROW_SQL = (
+    "INSERT INTO caverns.ledger (changeset, label, checksum, outcome, caverns_version)"
+    " VALUES (%s, %s, %s, %s, 'test') RETURNING version"
+)
+COLUMNS_SQL = (
+    "SELECT column_name::text FROM information_schema.columns"
+    " WHERE table_schema = 'nozdormu_test' AND table_name = %s ORDER BY ordinal_position"
+)
+RELATIONS_SQL = (
+    "SELECT relname::text FROM pg_class WHERE relnamespace = to_regnamespace('nozdormu_test')"
+    " AND relkind IN ('r', 'i') ORDER BY 1"
+)
+VALID_INDEX_SQL = "SELECT indisvalid FROM pg_index WHERE indexrelid = %s::regclass"
+SCHEMA_EXISTS_SQL = "SELECT to_regnamespace('nozdormu_test') IS NOT NULL"
+STORED_DUMPS_SQL = "SELECT version, dump, checksum FROM caverns.schema_dump ORDER BY version"
+LEDGER_COUNT_SQL = "SELECT count(*) FROM caverns.ledger"
+
+
+def _query(conn: Any, sql: str, params: tuple[Any, ...] | None = None) -> list[tuple[Any, ...]]:
+    """Rows of a read, with the transaction it opened ended: Caverns wants a connection with no open work."""
+    with conn.cursor() as cursor:
+        cursor.execute(sql, params)
+        rows = [tuple(row) for row in cursor.fetchall()]
+    conn.commit()
+    return rows
+
+
+def _execute(conn: Any, sql: str, params: tuple[Any, ...] | None = None) -> None:
+    with conn.cursor() as cursor:
+        cursor.execute(sql, params)
+    conn.commit()
+
+
+def _write_dump(directory: Path, text: str = DUMP) -> Path:
+    path = directory / "baseline.sql"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _record(conn: Any, step: Step, changeset: str = "app_later", outcome: str = "applied") -> int:
+    """Write a ledger row by hand, without running or archiving its step: what a row from before the archive is."""
+    ((version,),) = _query(conn, INSERT_ROW_SQL, (changeset, step.label, step.checksum, outcome))
+    return int(version)
+
+
+def _timeline(conn: Any, directory: Path) -> tuple[int, list[int]]:
+    """Install, baseline an existing schema with its dump and apply `LATER`: the baseline's version, the steps'."""
+    install(conn)
+    _execute(conn, SOURCE_SQL)
+    entry = baseline(conn, BASE, dump=_write_dump(directory))
+    apply(conn, LATER)
+    return entry.version, [e.version for e in reversed(history(conn, changeset=LATER.name))]
+
+
+def _setting(conn: Any, name: str) -> str:
+    return str(_query(conn, "SELECT current_setting(%s)", (name,))[0][0])
+
+
+# --- the replay ----------------------------------------------------------------------------
+
+
+def test_a_timewalk_to_the_latest_version_rebuilds_every_table(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    base, versions = _timeline(ledger_conn, tmp_path)
+    ledgers = _query(ledger_conn, LEDGER_COUNT_SQL)
+    stored = _query(ledger_conn, STORED_DUMPS_SQL)
+
+    result = timewalk(ledger_conn, scratch_conn, versions[-1])
+
+    assert isinstance(result, Timewalk)
+    assert (result.version, result.dump_version) == (versions[-1], base)
+    assert [(r.entry.version, r.entry.label, r.source) for r in result.replayed] == [
+        (versions[0], "email", "archive"),
+        (versions[1], "orders", "archive"),
+        (versions[2], "orders_idx", "archive"),
+    ]
+    assert result.skipped == ()
+    assert _query(scratch_conn, COLUMNS_SQL, ("users",)) == [("id",), ("name",), ("email",)]
+    assert _query(scratch_conn, RELATIONS_SQL) == [
+        ("orders",), ("orders_by_total",), ("orders_pkey",), ("users",), ("users_pkey",)
+    ]  # fmt: skip
+    assert _query(scratch_conn, VALID_INDEX_SQL, ("nozdormu_test.orders_by_total",)) == [(True,)]
+    assert _query(ledger_conn, LEDGER_COUNT_SQL) == ledgers  # the source is never written
+    assert _query(ledger_conn, STORED_DUMPS_SQL) == stored
+
+
+def test_a_timewalk_to_an_intermediate_version_stops_there(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    base, versions = _timeline(ledger_conn, tmp_path)
+
+    result = timewalk(ledger_conn, scratch_conn, versions[0])
+
+    assert [r.entry.label for r in result.replayed] == ["email"]
+    assert _query(scratch_conn, COLUMNS_SQL, ("users",)) == [("id",), ("name",), ("email",)]
+    assert _query(scratch_conn, COLUMNS_SQL, ("orders",)) == []
+
+
+def test_a_timewalk_to_the_baseline_restores_the_dump_alone(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    base, _ = _timeline(ledger_conn, tmp_path)
+
+    result = timewalk(ledger_conn, scratch_conn, base)
+
+    assert (result.dump_version, result.replayed, result.skipped) == (base, (), ())
+    assert _query(scratch_conn, COLUMNS_SQL, ("users",)) == [("id",), ("name",)]
+
+
+def test_failed_accepted_and_own_rows_are_skipped_and_listed(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    base, versions = _timeline(ledger_conn, tmp_path)
+    with pytest.raises(StepFailed):
+        apply(
+            ledger_conn,
+            Changeset(
+                "app_failed",
+                [
+                    Step(
+                        "boom",
+                        "CREATE TABLE nozdormu_test.boom (id integer); CREATE TABLE nozdormu_test.boom (id integer)",
+                    )
+                ],
+            ),
+        )
+    apply(ledger_conn, Changeset("app_legacy", [Step("legacy", "SELECT 1", check="SELECT true")]), accept=["legacy"])
+    own = _record(ledger_conn, Step("later_own", "SELECT 'a later release'"), changeset="caverns")
+    last = _record(ledger_conn, Step("last", "SELECT 'last'"))
+    supplied = Changeset("app_later", [Step("last", "SELECT 'last'")])
+
+    result = timewalk(ledger_conn, scratch_conn, last, changesets=[supplied])
+
+    assert [(s.entry.label, s.reason) for s in result.skipped] == [
+        ("boom", "failed"),
+        ("legacy", "accepted"),
+        ("later_own", "caverns"),
+    ]
+    assert all(isinstance(s, Skipped) for s in result.skipped)
+    assert own in [s.entry.version for s in result.skipped]
+    assert [(r.entry.label, r.source) for r in result.replayed] == [
+        ("email", "archive"),
+        ("orders", "archive"),
+        ("orders_idx", "archive"),
+        ("last", "changeset"),
+    ]
+    assert all(isinstance(r, Replayed) for r in result.replayed)
+    assert versions[0] in [r.entry.version for r in result.replayed]
+
+
+def test_the_constants_are_the_documented_strings() -> None:
+    assert (timewalking.SOURCE_ARCHIVE, timewalking.SOURCE_CHANGESET) == ("archive", "changeset")
+    assert (timewalking.SKIPPED_FAILED, timewalking.SKIPPED_ACCEPTED, timewalking.SKIPPED_CAVERNS) == (
+        "failed",
+        "accepted",
+        "caverns",
+    )
+
+
+def test_a_step_missing_from_the_archive_replays_from_a_supplied_changeset(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    old = Step("manual", "CREATE TABLE nozdormu_test.manual (id integer)")
+    version = _record(ledger_conn, old)
+
+    result = timewalk(ledger_conn, scratch_conn, version, changesets=(Changeset("app_later", [old]),))
+
+    assert [(r.entry.label, r.source) for r in result.replayed][-1] == ("manual", "changeset")
+    assert _query(scratch_conn, COLUMNS_SQL, ("manual",)) == [("id",)]
+
+
+def test_a_step_missing_from_the_archive_is_refused_without_its_changeset(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    old = Step("manual", "CREATE TABLE nozdormu_test.manual (id integer)")
+    version = _record(ledger_conn, old)
+
+    with pytest.raises(TimewalkRefused) as refused:
+        timewalk(ledger_conn, scratch_conn, version)
+
+    assert refused.value.reasons == (
+        f"version {version} (changeset 'app_later', step 'manual') has no archived SQL: supply its changeset",
+    )
+    assert "supply its changeset" in str(refused.value)
+    assert _query(scratch_conn, SCHEMA_EXISTS_SQL) == [(False,)]  # the scratch database was not touched
+
+
+def test_a_changeset_supplied_by_another_checksum_does_not_replay_the_row(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    version = _record(ledger_conn, Step("manual", "SELECT 1"))
+    edited = Changeset("app_later", [Step("manual", "SELECT 2")])
+
+    with pytest.raises(TimewalkRefused, match="no archived SQL"):
+        timewalk(ledger_conn, scratch_conn, version, changesets=[edited])
+
+
+def test_the_archive_wins_over_a_supplied_changeset(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+
+    result = timewalk(ledger_conn, scratch_conn, versions[0], changesets=[LATER])
+
+    assert [r.source for r in result.replayed] == ["archive"]
+
+
+def test_the_dump_changes_to_the_session_are_put_back(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    plain = Step("plain", "CREATE TABLE tw_plain (id integer)")  # unqualified: lands where the scratch search_path says
+    version = _record(ledger_conn, plain)
+    before = {name: _setting(scratch_conn, name) for name in ("search_path", "check_function_bodies")}
+
+    timewalk(ledger_conn, scratch_conn, version, changesets=[Changeset("app_later", [plain])])
+
+    assert {name: _setting(scratch_conn, name) for name in before} == before
+    assert before["check_function_bodies"] == "on"  # the dump sets it off
+    assert _query(scratch_conn, "SELECT to_regclass('public.tw_plain') IS NOT NULL") == [(True,)]
+
+
+def test_each_replayed_step_is_logged(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    with caplog.at_level(logging.INFO, logger="caverns_of_time.timewalking"):
+        timewalk(ledger_conn, scratch_conn, versions[1])
+    assert f"replayed step email of changeset app_later: ledger version {versions[0]} (from the archive)" in caplog.text
+    assert "replayed step orders" in caplog.text
+
+
+def test_a_temporary_table_in_the_scratch_session_is_not_an_object(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    _execute(scratch_conn, "CREATE TEMP TABLE tw_temp (id integer)")
+
+    assert timewalk(ledger_conn, scratch_conn, versions[0]).version == versions[0]
+
+
+def test_the_source_is_read_in_one_read_only_repeatable_read_transaction(ledger_conn: Any) -> None:
+    with _connection.read_only(ledger_conn, repeatable_read=True) as cursor:
+        cursor.execute("SELECT current_setting('transaction_isolation'), current_setting('transaction_read_only')")
+        assert cursor.fetchone() == ("repeatable read", "on")
+    with _connection.read_only(ledger_conn) as cursor:
+        cursor.execute("SELECT current_setting('transaction_isolation')")
+        assert cursor.fetchone() == ("read committed",)
+
+
+# --- the refusals --------------------------------------------------------------------------
+
+
+def test_a_baseline_without_a_dump_is_refused(ledger_conn: Any, scratch_conn: Any) -> None:
+    install(ledger_conn)
+    entry = baseline(ledger_conn, BASE)
+
+    with pytest.raises(TimewalkRefused) as refused:
+        timewalk(ledger_conn, scratch_conn, entry.version)
+
+    assert refused.value.reasons == (
+        f"no schema dump at or before version {entry.version} (baseline with dump=, or record_dump)",
+    )
+
+
+def test_a_version_before_the_dump_is_refused(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    _timeline(ledger_conn, tmp_path)
+    with pytest.raises(TimewalkRefused, match="no schema dump at or before version 1 "):
+        timewalk(ledger_conn, scratch_conn, 1)
+
+
+def test_a_baseline_row_after_the_dump_without_a_dump_of_its_own_is_refused_then_attached(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    base, _ = _timeline(ledger_conn, tmp_path)
+    second = baseline(ledger_conn, Changeset("other", [Step("o", "SELECT 1")]))
+
+    with pytest.raises(TimewalkRefused) as refused:
+        timewalk(ledger_conn, scratch_conn, second.version)
+    assert refused.value.reasons == (
+        f"version {second.version} is a baseline row after the dump at version {base} without a dump of its own",
+    )
+
+    record_dump(ledger_conn, second.version, _write_dump(tmp_path))
+    assert timewalk(ledger_conn, scratch_conn, second.version).dump_version == second.version
+
+
+def test_a_scratch_database_that_is_the_source_is_refused(ledger_conn: Any, second_conn: Any, tmp_path: Path) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    ledgers = _query(ledger_conn, LEDGER_COUNT_SQL)
+
+    with pytest.raises(TimewalkRefused, match="the scratch database is the source database"):
+        timewalk(ledger_conn, second_conn, versions[0])
+
+    assert _query(ledger_conn, LEDGER_COUNT_SQL) == ledgers
+    assert _query(ledger_conn, COLUMNS_SQL, ("users",)) == [("id",), ("name",), ("email",)]  # the source is as it was
+
+
+@pytest.mark.parametrize(
+    ("setup", "found"),
+    [
+        ("CREATE SCHEMA tw_stranger", "the schemas tw_stranger"),
+        ("CREATE TABLE public.tw_t (id integer PRIMARY KEY)", "2 relations in public"),
+        ("CREATE FUNCTION public.tw_f() RETURNS integer LANGUAGE sql AS 'SELECT 1'", "1 routines in public"),
+        ("CREATE TYPE public.tw_mood AS ENUM ('ok')", "1 types in public"),
+        ("CREATE SEQUENCE public.tw_seq", "1 relations in public"),
+        ("CREATE EXTENSION pgcrypto", "the extensions pgcrypto"),
+    ],
+)
+def test_a_scratch_database_that_is_not_empty_is_refused_and_untouched(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path, setup: str, found: str
+) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    _execute(scratch_conn, setup)
+
+    with pytest.raises(TimewalkRefused) as refused:
+        timewalk(ledger_conn, scratch_conn, versions[-1])
+
+    assert len(refused.value.reasons) == 1
+    assert refused.value.reasons[0].startswith("the scratch database is not empty: it holds ")
+    assert found in refused.value.reasons[0]
+    assert _query(scratch_conn, SCHEMA_EXISTS_SQL) == [(False,)]
+
+
+def test_every_refusal_is_collected_into_one(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    base, _ = _timeline(ledger_conn, tmp_path)
+    second = baseline(ledger_conn, Changeset("other", [Step("o", "SELECT 1")]))
+    gone = _record(ledger_conn, Step("gone", "SELECT 2"))
+    _execute(scratch_conn, "CREATE SCHEMA tw_stranger")
+
+    with pytest.raises(TimewalkRefused) as refused:
+        timewalk(ledger_conn, scratch_conn, gone)
+
+    reasons = refused.value.reasons
+    assert len(reasons) == 3
+    assert f"version {second.version} is a baseline row after the dump at version {base}" in reasons[0]
+    assert f"version {gone} (changeset 'app_later', step 'gone')" in reasons[1]
+    assert reasons[2].startswith("the scratch database is not empty")
+    assert all(reason in str(refused.value) for reason in reasons)
+
+
+def test_an_unknown_version_is_not_found(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    _timeline(ledger_conn, tmp_path)
+    with pytest.raises(VersionNotFound) as missing:
+        timewalk(ledger_conn, scratch_conn, 1_000_000)
+    assert missing.value.version == 1_000_000
+    assert "1000000" in str(missing.value)
+
+
+def test_a_timewalk_before_install_is_refused(ledger_conn: Any, scratch_conn: Any) -> None:
+    with pytest.raises(LedgerNotInstalled, match="call install"):
+        timewalk(ledger_conn, scratch_conn, 1)
+
+
+@pytest.mark.parametrize("table", ["step_archive", "schema_dump"])
+def test_an_install_of_an_earlier_release_is_refused(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path, table: str
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    _execute(ledger_conn, f"DROP TABLE caverns.{table} CASCADE")  # a table of the test's own naming, never a consumer's
+
+    with pytest.raises(TimewalkRefused, match=rf"caverns\.{table} does not exist .*call install\(\) first"):
+        timewalk(ledger_conn, scratch_conn, 1)
+
+
+# --- the failures --------------------------------------------------------------------------
+
+
+def test_a_failing_step_names_its_version_and_label_and_keeps_the_earlier_steps(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    bad = Step("bad", "SELECT 1 / 0")
+    version = _record(ledger_conn, bad)
+
+    with pytest.raises(TimewalkFailed) as failed:
+        timewalk(ledger_conn, scratch_conn, version, changesets=[Changeset("app_later", [bad])])
+
+    assert (failed.value.version, failed.value.label) == (version, "bad")
+    assert "22012: division by zero" in str(failed.value)
+    assert "left as it is" in str(failed.value)
+    assert failed.value.__cause__ is not None
+    assert _query(scratch_conn, COLUMNS_SQL, ("orders",)) == [("id",), ("total",)]  # the steps before it stand
+
+
+def test_a_failing_step_outside_a_transaction_restores_autocommit(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    _timeline(ledger_conn, tmp_path)
+    bad = Step("bad_index", f"{NO_TRANSACTION}\nCREATE INDEX CONCURRENTLY tw_idx ON nozdormu_test.nowhere (id)")
+    version = _record(ledger_conn, bad)
+
+    with pytest.raises(TimewalkFailed) as failed:
+        timewalk(ledger_conn, scratch_conn, version, changesets=[Changeset("app_later", [bad])])
+
+    assert failed.value.label == "bad_index"
+    assert scratch_conn.autocommit is False
+    assert _query(scratch_conn, "SELECT 1") == [(1,)]
+
+
+def test_a_failing_dump_is_rolled_back_and_named(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    install(ledger_conn)
+    entry = baseline(ledger_conn, BASE, dump=_write_dump(tmp_path, "CREATE SCHEMA nozdormu_test;\nSELECT 1 / 0;\n"))
+
+    with pytest.raises(TimewalkFailed) as failed:
+        timewalk(ledger_conn, scratch_conn, entry.version)
+
+    assert (failed.value.version, failed.value.label) == (entry.version, "schema dump")
+    assert _query(scratch_conn, SCHEMA_EXISTS_SQL) == [(False,)]
+    assert _query(scratch_conn, "SELECT 1") == [(1,)]
+
+
+# --- the arguments -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("version", [0, -1, True, False, "1", 1.0, None])
+def test_a_version_that_is_not_a_positive_integer_is_refused(ledger_conn: Any, scratch_conn: Any, version: Any) -> None:
+    with pytest.raises(ChangesetError, match="version must be a positive integer"):
+        timewalk(ledger_conn, scratch_conn, version)
+    with pytest.raises(ChangesetError, match="version must be a positive integer"):
+        record_dump(ledger_conn, version, Path("x.sql"))
+
+
+@pytest.mark.parametrize(
+    "changesets",
+    [None, "app", Changeset("app", [Step("a", "SELECT 1")]), [object()], ["app"], 5],
+)
+def test_changesets_that_are_not_a_collection_of_changesets_are_refused(
+    ledger_conn: Any, scratch_conn: Any, changesets: Any
+) -> None:
+    with pytest.raises(ChangesetError, match="changesets"):
+        timewalk(ledger_conn, scratch_conn, 1, changesets=changesets)
+
+
+def test_a_connection_with_autocommit_on_is_refused(ledger_conn: Any, scratch_conn: Any) -> None:
+    scratch_conn.autocommit = True
+    with pytest.raises(CavernsError, match="autocommit"):
+        timewalk(ledger_conn, scratch_conn, 1)
+
+
+# --- record_dump ---------------------------------------------------------------------------
+
+
+def test_a_dump_attaches_to_a_baseline_row_once(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    install(ledger_conn)
+    _execute(ledger_conn, SOURCE_SQL)
+    entry = baseline(ledger_conn, BASE)
+    path = _write_dump(tmp_path)
+
+    assert record_dump(ledger_conn, entry.version, path) is None
+
+    digest = hashlib.sha256(DUMP.encode("utf-8")).hexdigest()
+    assert _query(ledger_conn, STORED_DUMPS_SQL) == [(entry.version, DUMP, digest)]
+    with pytest.raises(TimewalkRefused, match="has a dump already"):
+        record_dump(ledger_conn, entry.version, path)
+    assert _query(ledger_conn, STORED_DUMPS_SQL) == [(entry.version, DUMP, digest)]
+    assert timewalk(ledger_conn, scratch_conn, entry.version).dump_version == entry.version
+
+
+def test_a_dump_is_refused_for_a_row_that_is_not_a_baseline_row(ledger_conn: Any, tmp_path: Path) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    stored = _query(ledger_conn, STORED_DUMPS_SQL)
+
+    with pytest.raises(TimewalkRefused, match=f"version {versions[0]} is not a baseline row"):
+        record_dump(ledger_conn, versions[0], _write_dump(tmp_path))
+
+    assert _query(ledger_conn, STORED_DUMPS_SQL) == stored
+
+
+def test_a_dump_is_refused_for_an_unknown_version(ledger_conn: Any, tmp_path: Path) -> None:
+    install(ledger_conn)
+    with pytest.raises(VersionNotFound):
+        record_dump(ledger_conn, 1_000_000, _write_dump(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["INSERT INTO t VALUES (1);\n", "CREATE SCHEMA caverns;\n", "\\connect other\n", "SELECT 'open;\n"],
+)
+def test_an_unusable_dump_is_refused_and_nothing_is_written(ledger_conn: Any, tmp_path: Path, text: str) -> None:
+    install(ledger_conn)
+    entry = baseline(ledger_conn, BASE)
+    ledgers = _query(ledger_conn, LEDGER_COUNT_SQL)
+
+    with pytest.raises(BaselineRefused, match="baseline.sql"):
+        record_dump(ledger_conn, entry.version, _write_dump(tmp_path, text))
+
+    assert _query(ledger_conn, STORED_DUMPS_SQL) == []
+    assert _query(ledger_conn, LEDGER_COUNT_SQL) == ledgers
+
+
+def test_a_missing_dump_file_is_refused(ledger_conn: Any, tmp_path: Path) -> None:
+    install(ledger_conn)
+    entry = baseline(ledger_conn, BASE)
+    with pytest.raises(BaselineRefused, match="cannot read dump 'absent.sql'"):
+        record_dump(ledger_conn, entry.version, tmp_path / "absent.sql")
+
+
+@pytest.mark.parametrize("dump", ["baseline.sql", None, b"x"])
+def test_a_dump_that_is_not_a_path_is_refused(ledger_conn: Any, dump: Any) -> None:
+    install(ledger_conn)
+    with pytest.raises(ChangesetError, match="dump must be a pathlib.Path"):
+        record_dump(ledger_conn, 1, dump)
+
+
+def test_a_dump_before_install_is_refused(ledger_conn: Any, tmp_path: Path) -> None:
+    with pytest.raises(LedgerNotInstalled, match="call install"):
+        record_dump(ledger_conn, 1, _write_dump(tmp_path))
+
+
+def test_a_dump_on_an_install_without_the_dump_table_is_refused(ledger_conn: Any, tmp_path: Path) -> None:
+    install(ledger_conn)
+    entry = baseline(ledger_conn, BASE)
+    _execute(ledger_conn, "DROP TABLE caverns.schema_dump")
+
+    with pytest.raises(TimewalkRefused, match=r"caverns\.schema_dump does not exist .*call install\(\) first"):
+        record_dump(ledger_conn, entry.version, _write_dump(tmp_path))
+
+
+def test_a_dump_is_refused_on_a_read_only_session(ledger_conn: Any, tmp_path: Path) -> None:
+    install(ledger_conn)
+    entry = baseline(ledger_conn, BASE)
+    _execute(ledger_conn, "SET default_transaction_read_only = on")
+    try:
+        with pytest.raises(CavernsError, match="read-only"):
+            record_dump(ledger_conn, entry.version, _write_dump(tmp_path))
+    finally:
+        _execute(ledger_conn, "SET default_transaction_read_only = off")
+
+
+def test_a_read_only_scratch_session_is_refused_before_anything_runs(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    _, versions = _timeline(ledger_conn, tmp_path)
+    _execute(scratch_conn, "SET default_transaction_read_only = on")
+    try:
+        with pytest.raises(CavernsError, match="read-only"):
+            timewalk(ledger_conn, scratch_conn, versions[-1])
+    finally:
+        _execute(scratch_conn, "SET default_transaction_read_only = off")
+    assert _query(scratch_conn, COLUMNS_SQL, ("users",)) == []

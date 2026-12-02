@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from caverns_of_time import _connection, _fingerprint, epochs, nozdormu
+from caverns_of_time import _connection, _dump, _fingerprint, epochs, nozdormu, timewalking
 from caverns_of_time._fingerprint import Fingerprint
 from caverns_of_time.errors import ChangesetError
 from caverns_of_time.nozdormu import Changeset, LedgerEntry, Status, Step, StepStatus
@@ -289,9 +289,11 @@ def test_the_ledger_column_lists_are_the_ledger_entry_fields() -> None:
     columns = [field.name for field in fields(LedgerEntry)]
     select = re.fullmatch(r"SELECT (.+?) FROM caverns\.ledger .*", nozdormu._SELECT_ENTRIES_SQL)
     history = re.fullmatch(r"SELECT (.+?) FROM caverns\.ledger .*", nozdormu._HISTORY_SQL)
+    through = re.fullmatch(r"SELECT (.+?) FROM caverns\.ledger .*", timewalking._SELECT_THROUGH_SQL)
     returning = re.fullmatch(r".* RETURNING (.+)", nozdormu._INSERT_ENTRY_SQL)
-    assert select and history and returning
+    assert select and history and through and returning
     assert select.group(1).split(", ") == columns
+    assert through.group(1).split(", ") == columns
     assert history.group(1).split(", ") == columns
     assert returning.group(1).split(", ") == columns
 
@@ -307,12 +309,15 @@ def test_the_fingerprint_column_lists_are_the_version_and_the_fingerprint_fields
 
 @pytest.mark.parametrize(
     "table",
-    ["ledger", "fingerprint", "epoch_table", "epoch_source", "epoch_row", "epoch_deletion", "acknowledgement", "drift"],
-)
+    [
+        "ledger", "fingerprint", "epoch_table", "epoch_source", "epoch_row", "epoch_deletion", "acknowledgement",
+        "drift", "step_archive", "schema_dump",
+    ],
+)  # fmt: skip
 def test_every_sql_constant_names_the_own_tables_in_the_own_schema(table: str) -> None:
     constants = {
         f"{module.__name__}.{name}": value
-        for module in (nozdormu, _connection, _fingerprint, epochs)
+        for module in (nozdormu, _connection, _dump, _fingerprint, epochs, timewalking)
         for name, value in vars(module).items()
         if name.endswith("_SQL") and isinstance(value, str)
     }
@@ -320,7 +325,7 @@ def test_every_sql_constant_names_the_own_tables_in_the_own_schema(table: str) -
     assert any(f".{table}" in sql for sql in constants.values())
     for name, sql in constants.items():
         for qualifier in re.findall(rf"(\w+)\.{table}\b", sql):
-            assert qualifier == nozdormu._OWN_CHANGESET_NAME, name
+            assert qualifier == _connection.OWN_CHANGESET_NAME, name
 
 
 def test_the_own_changeset_is_the_nine_own_steps_in_order() -> None:
@@ -352,7 +357,7 @@ def test_every_own_step_is_byte_identical_to_its_pinned_checksum() -> None:
 
 
 def test_the_default_schemas_query_leaves_out_the_own_schema_by_its_name() -> None:
-    assert f"'{nozdormu._OWN_CHANGESET_NAME}'" in _fingerprint._DEFAULT_SCHEMAS_SQL
+    assert f"'{_connection.OWN_CHANGESET_NAME}'" in _fingerprint._DEFAULT_SCHEMAS_SQL
 
 
 # --- the status decision -----------------------------------------------------------------
@@ -480,8 +485,8 @@ def test_a_collection_of_names_is_not_none_or_a_string(values: object) -> None:
 
 
 def test_an_error_without_a_code_records_the_first_line_of_its_text() -> None:
-    assert nozdormu._recorded_error(ValueError("first\nsecond")) == "first"
-    assert nozdormu._recorded_error(ValueError("")) == "ValueError"
+    assert _connection.recorded_error(ValueError("first\nsecond")) == "first"
+    assert _connection.recorded_error(ValueError("")) == "ValueError"
 
 
 @pytest.mark.parametrize("value", [None, 0.001, 0.2, 1, 5, 5.0, 2147483, 2147483.647])
