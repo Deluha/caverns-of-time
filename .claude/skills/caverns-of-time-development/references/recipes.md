@@ -2,6 +2,8 @@
 
 Copy-paste utility: pre-change greps, orchestration, the Implementation Decision format and the lessons loop.
 
+Contents (grep the heading, read that section): Grep before coding · Orchestration · Implementation Decision format · Lessons loop.
+
 ## Grep before coding
 
 ```bash
@@ -79,7 +81,8 @@ criteria and never the author's reasoning.
    append-only ledger, R7 docs, R8 real database tests) and what NOT to touch (⚑ items, public
    signatures, the ledger schema).
 5. **Verify / acceptance criteria** — the commands to run and the expected result.
-6. **Report** — files changed, verify output, and any deviation or uncertainty (flag, don't guess).
+6. **Report** — files changed, verify output, and any deviation or uncertainty (flag, don't guess), within the
+   report cap the agent's own file states.
 
 **Reader guardrails:**
 
@@ -119,7 +122,7 @@ A review finding or a repeated mistake is fixed twice: in the code, and in the c
 it recurring. Prefer, in order:
 
 1. a checker rule (`dev_tools/check_conventions.py`, `dev_tools/check_guidance_integrity.py`) or a test;
-2. a hook or permission (`.claude/settings.json`, `.claude/hooks/post_edit_check.py`, `.pre-commit-config.yaml`);
+2. a hook or permission (`.claude/settings.json`, `.claude/hooks/post_edit_check.py`, `.claude/hooks/stop_check.py`, `.pre-commit-config.yaml`);
 3. one line in the single home of that rule (the skill references) — never a second copy elsewhere;
 4. nothing, with the reason stated in the PR.
 

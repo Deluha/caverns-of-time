@@ -4,6 +4,8 @@ Full forms of the hard rules R1–R9 (short forms: `CLAUDE.md`), the simplicity 
 SQL patterns. Each rule names how it is enforced: a checker rule C1–C9
 (`references/checkers.md#checker-project-conventions`), a test, or review.
 
+Contents (grep the heading, read that section): R1–R9 · Simplicity audit · Error handling · SQL patterns.
+
 ## R1 generic core
 
 The package serves any PostgreSQL project. Nothing inside it names a consumer, a consumer's schema or

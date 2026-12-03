@@ -23,7 +23,8 @@ database.
 | `test_check_conventions.py` | Convention rules C1–C9 on synthetic input, then the real repository | no |
 | `test_check_docs_sync.py` | The docs-sync classifier, token rules, git parsing | no |
 | `test_check_guidance_integrity.py` | Each guidance check on a miniature tree, then the real repository | no |
-| `test_post_edit_check.py` | The post-edit hook: which file it checks, decision order, exit codes | no |
+| `test_post_edit_check.py` | The post-edit hook: which file it checks (`.py`, `.md`), decision order, the 60-line cap, the timeout, exit codes | no |
+| `test_stop_check.py` | The stop hook: blocks once, skips a clean tree, runs only the fast checkers, the cap, fails open; the hook files `.claude/settings.json` names exist | no |
 | `test_verify.py` | The verify step list and the database requirement it exports | no |
 
 ## How it works

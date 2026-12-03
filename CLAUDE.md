@@ -2,34 +2,40 @@
 
 A generic Python library and CLI that gives a PostgreSQL database a recorded past: a migration ledger (Nozdormu),
 a CLI (Chromie), run-level snapshots (Epochs), drift detection (Infinite), a destructive-change guard (Murozond) and
-scratch rebuilds (Timewalking). Every fact lives in ONE file: this one holds the contract, rules and ask-first
+scratch rebuilds (Timewalking). Every fact lives in one file: this one holds the contract, rules and ask-first
 gates; the skill (`.claude/skills/caverns-of-time-development/SKILL.md` — read it first) routes each task to its
 authoritative file, module detail to that module's `README.md`. Planned scope and phase process: `ROADMAP.md`.
 
-## Operating principles (NON-NEGOTIABLE)
+## Operating principles
 
-1. **Flag uncertainties — ask, don't assume.** If intent, a design choice or a consumer-facing behaviour is unclear,
-   ask before writing code. Validate every request against repository patterns first; if it conflicts with an
-   established pattern, flag it — never silently comply. Unattended: take the most reasonable reading and record the
-   assumption explicitly in the reply. The *Ask first* list below and workflow-file ⚑ marks are mandatory gates.
+1. **Flag uncertainties — ask, don't assume.** Unclear intent, design choice or consumer-facing behaviour: ask
+   before coding. Flag a conflict with an established pattern; never silently comply. Unattended: take the most
+   reasonable reading, record the assumption in the reply. *Ask first* and workflow ⚑ marks are mandatory gates.
 2. **The orchestrator designs and signs off; the writer implements; the reader reads; the reviewer reviews.** The
    session model owns ⚑ gates, design, briefs and the done gate (reads the diff, runs the verify). Repo edits →
-   `implementer` (`effort: "high"` on the call for bug fixes, ledger and schema work, edge cases) — except a small
-   edit, which the orchestrator makes itself: one file, ≤ ~20 changed lines, no ⚑ item, no new logic. Reads spanning
-   more than three files → `reader`; diff review → `reviewer`; never `general-purpose` for edits, never a `model` on
-   the call. Briefs, effort, reruns → `.claude/skills/caverns-of-time-development/references/recipes.md#orchestration`
+   `implementer`, except a small edit, made by the orchestrator: one file, ≤ ~20 changed lines, no ⚑ item, no new
+   logic. Reads over three files → `reader`; diff review → `reviewer`; never `general-purpose` for edits, never a
+   `model` on the call. Briefs: skill `references/recipes.md#orchestration`
 3. **Be concise.** Lead with the outcome; checklists and tables over prose; no filler. Never suppress the required
    signals: a confidence label (High/Medium/Low) on architectural calls, a flag for pattern conflicts or spotted
    smells, for/against on non-trivial approaches, and a better approach when one exists.
 4. **Modular — single source of truth.** One canonical definition per helper and constant; few surgical changes over
    sweeping refactors; every PR leaves touched files clearer, more concise and more modular than it found them.
 
-**Workflow for any change:** understand the request (⚑ if ambiguous) → route through the skill and read the routed
-file → grep the established pattern first (`.claude/skills/caverns-of-time-development/references/recipes.md#grep`)
-→ validate against patterns, flag conflicts → implement → verify
-(`.claude/skills/caverns-of-time-development/references/qa-and-ci.md#verify`) → update the changed area's docs →
-simplicity audit (`.claude/skills/caverns-of-time-development/references/conventions.md#simplicity`) and the
-`reviewer` agent on every non-trivial diff.
+**Workflow:** understand the request (⚑ if ambiguous) → read the skill-routed file → grep the pattern first (skill
+`references/recipes.md#grep`) → implement → verify → update the changed area's docs → simplicity audit (skill
+`references/conventions.md#simplicity`) and `reviewer` on every non-trivial diff.
+
+## Commands
+
+- Verify, the done gate (test instance up: `python dev_tools/database.py start`): `python dev_tools/verify.py`
+- One test: `python -m pytest -q tests/test_epochs.py -k <name>` · no database: `python -m pytest -q -x -m "not db"`
+- Lint, types, conventions: `ruff check .` · `python -m mypy` · `python dev_tools/check_conventions.py`
+
+## Compact instructions
+
+`/clear` between unrelated tasks. When compacting, keep the user's decisions, the task and its acceptance criteria,
+the files changed and what is left, and failing-check output; drop file dumps and finished exploration.
 
 ## Hard rules
 
