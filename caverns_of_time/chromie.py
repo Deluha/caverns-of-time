@@ -201,6 +201,30 @@ def build_parser() -> argparse.ArgumentParser:
     apply.add_argument("--dry-run", action="store_true", help="show the plan, apply nothing")
     apply.add_argument("--yes", action="store_true", help="skip the confirmation (required unattended)")
     apply.set_defaults(handler=_apply)
+    baseline = commands.add_parser(
+        "baseline",
+        parents=[_common],
+        help="record an existing database as the starting point of a changeset directory, running nothing",
+    )
+    baseline.add_argument("directory", metavar="DIRECTORY", help="the directory of the changeset's .sql files")
+    baseline.add_argument("--changeset", help="the changeset name (default: the directory's name)")
+    baseline.add_argument("--through", metavar="LABEL", help="record the steps up to this one (default: every step)")
+    baseline.add_argument(
+        "--schema",
+        action="append",
+        dest="schemas",
+        metavar="NAME",
+        help="a schema to watch (repeatable; default: every schema but pg_*, information_schema and caverns)",
+    )
+    baseline.add_argument(
+        "--dump",
+        type=Path,
+        metavar="FILE",
+        help="a plain-format, schema-only pg_dump file, kept for good (Timewalking restores it)",
+    )
+    baseline.add_argument("--dry-run", action="store_true", help="show the steps and schemas, record nothing")
+    baseline.add_argument("--yes", action="store_true", help="skip the confirmation (required unattended)")
+    baseline.set_defaults(handler=_baseline)
     return parser
 
 
@@ -296,13 +320,17 @@ def _print_plan(
         console.table(["LABEL", "STATUS", "VERSION", "RISK", "ACTION"], rows)
 
 
-def _confirmed_apply(args: argparse.Namespace, count: int, name: str) -> bool:
-    """Ask before `apply` writes, as `delete-epoch` does; raise a usage error unattended without `--yes`."""
+def _confirmed(args: argparse.Namespace, command: str, question: str) -> bool:
+    """Ask *question* before *command* writes, as `delete-epoch` does; a usage error unattended without `--yes`."""
     if args.yes:
         return True
     if not console.interactive():
-        raise UsageError("apply needs --yes when not run interactively")
-    return console.confirm(f"Apply {_plural(count, 'step')} of changeset {name}?")
+        raise UsageError(f"{command} needs --yes when not run interactively")
+    return console.confirm(question)
+
+
+def _ledger_missing() -> UsageError:
+    return UsageError("the ledger is not installed — run chromie install first.")
 
 
 def _run_apply(args: argparse.Namespace, connection: Connection, changeset: nozdormu.Changeset) -> int:
@@ -341,7 +369,7 @@ def _apply(args: argparse.Namespace, connection: Connection) -> int:
     try:
         statuses = nozdormu.preflight(connection, changeset)
     except LedgerNotInstalled:
-        raise UsageError("the ledger is not installed — run chromie install first.") from None
+        raise _ledger_missing() from None
     if all(s.status is nozdormu.Status.APPLIED for s in statuses):
         if args.format == "json":
             console.emit_json({"changeset": changeset.name, "written": []})
@@ -355,10 +383,68 @@ def _apply(args: argparse.Namespace, connection: Connection) -> int:
         if args.format == "text":
             console.info("Dry run — nothing applied.")
         return EXIT_OK
-    if not _confirmed_apply(args, sum(a not in ("skip", "refused") for a in actions), changeset.name):
+    count = sum(a not in ("skip", "refused") for a in actions)
+    if not _confirmed(args, "apply", f"Apply {_plural(count, 'step')} of changeset {changeset.name}?"):
         console.info("Aborted — no changes were made.")
         return EXIT_OK
     return _run_apply(args, connection, changeset)
+
+
+def _baseline_labels(changeset: nozdormu.Changeset, through: str | None) -> list[str]:
+    """The labels `baseline` records: the first through *through* (default every step); a usage error if absent."""
+    labels = [step.label for step in changeset.steps]
+    if through is None:
+        return labels
+    if through not in labels:
+        raise UsageError(f"changeset {changeset.name!r} has no step {through!r} to baseline through")
+    return labels[: labels.index(through) + 1]
+
+
+def _baseline_dry_run(args: argparse.Namespace, name: str, labels: Sequence[str], schemas: str) -> int:
+    """Report what `baseline` would record, record nothing."""
+    if args.format == "json":
+        dump = None if args.dump is None else str(args.dump)
+        console.emit_json({"changeset": name, "steps": labels, "schemas": args.schemas, "dump": dump})
+        return EXIT_OK
+    console.info(f"Would record {_plural(len(labels), 'step')} of changeset {name}: {', '.join(labels)}")
+    console.info(f"Schemas watched: {schemas}")
+    if args.dump is not None:
+        console.info(f"Schema dump kept: {args.dump}")
+    console.info("Dry run — nothing recorded.")
+    return EXIT_OK
+
+
+def _baseline(args: argparse.Namespace, connection: Connection) -> int:
+    """`chromie baseline`: record a database as a changeset's starting point after listing the steps and confirming."""
+    changeset = _directory_changeset(args.directory, args.changeset)
+    labels = _baseline_labels(changeset, args.through)
+    try:
+        nozdormu.preflight(connection, changeset)  # before the prompt and the dry run: a ledger is needed
+    except LedgerNotInstalled:
+        raise _ledger_missing() from None
+    schemas = ", ".join(args.schemas) if args.schemas else "every schema but pg_*, information_schema and caverns"
+    if args.dry_run:
+        return _baseline_dry_run(args, changeset.name, labels, schemas)
+    question = (
+        f"Record {_plural(len(labels), 'step')} of changeset {changeset.name} through step {labels[-1]}"
+        f" as already applied (schemas: {schemas})? A baseline cannot be undone."
+    )
+    if not _confirmed(args, "baseline", question):
+        console.info("Aborted — no changes were made.")
+        return EXIT_OK
+    nozdormu.baseline(connection, changeset, through=args.through, schemas=args.schemas, dump=args.dump)
+    written = nozdormu.history(connection, changeset=changeset.name)[::-1]
+    if args.format == "json":
+        console.emit_json({"changeset": changeset.name, "written": [_entry_json(e) for e in written]})
+        return EXIT_OK
+    _written_table(written)
+    first, last = written[0].version, written[-1].version
+    versions = f"ledger version {first}" if first == last else f"ledger versions {first}–{last}"
+    console.success(
+        f"Baseline complete — changeset {changeset.name} recorded through step {labels[-1]}"
+        f" ({versions}; schemas: {schemas})."
+    )
+    return EXIT_OK
 
 
 def _log(args: argparse.Namespace, connection: Connection) -> int:

@@ -620,8 +620,8 @@ client does, so name the host and database in the string. Every command takes
 0 success, 1 a finding the command exists to report, 2 a usage or environment error (bad arguments, no
 connection string, a refused connection, a Caverns error); any other error, a driver or OS one included, is
 also exit 2, never a finding. Every command only reads (`timewalk` writes the scratch database alone, `show` nothing) except `install`, which
-writes the ledger without asking, `apply`, which writes the ledger and runs a changeset's SQL after asking, and
-`delete-epoch`, which deletes epochs' rows and asks first.
+writes the ledger without asking, `apply`, which writes the ledger and runs a changeset's SQL after asking,
+`baseline`, which writes the ledger and runs nothing after asking, and `delete-epoch`, which deletes epochs' rows and asks first.
 
 `chromie install` creates or updates the ledger by applying Caverns' own changeset (`nozdormu.install`): it writes
 one ledger row per own step not yet applied, takes no argument beyond `--dsn` and `--format`, and asks nothing. It
@@ -663,6 +663,21 @@ accepted drift) go to stderr. A refusal prints the library message and the flag 
 line and exits 1; the failure is recorded as a `failed` row. `--format json` prints `{"changeset", "written": [...]}`,
 the rows in the shape of `chromie log` (`[]` when nothing was applied); with `--dry-run` it prints
 `{"changeset", "steps": [...]}`, the `status` objects each with an `action`,.
+
+`chromie baseline DIRECTORY` records an existing database as the starting point of a changeset directory
+(`nozdormu.baseline`; the changeset is named after the directory unless `--changeset NAME` says otherwise): one
+`baseline` ledger row per step, nothing executed. Flags: `--through LABEL` (record the steps up to it; default every
+step), `--schema NAME` (repeatable; the schemas watched, default every schema but `pg_*`, `information_schema` and
+`caverns`), `--dump FILE` (a plain-format, schema-only `pg_dump` file, kept in the database for good; Timewalking
+restores it), `--dry-run` and `--yes`. Without a ledger it exits 2 naming `chromie install`. `--dry-run` lists the steps that
+would be recorded, the schemas watched and the dump file, then `ℹ️ Dry run — nothing recorded.`, and writes nothing. Otherwise
+it asks `Record N steps of changeset X through step Y as already applied (schemas: ...)? A baseline cannot be undone. [y/N]`
+(default no; unattended it needs `--yes`, else exit 2), then prints the rows written as a `VERSION LABEL OUTCOME` table and
+`✅ Baseline complete — changeset X recorded through step Y (ledger versions A–B; schemas: ...).` (`ledger version A` for a
+single row). A declined question prints `Aborted — no changes were made.`, exit 0. A refusal (the changeset already has
+ledger rows, a missing schema, an unusable dump, an unknown `--through` step) exits 2. `--format json` prints
+`{"changeset", "written": [...]}`, the rows in the shape of `chromie log`; with `--dry-run`
+`{"changeset", "steps": [labels], "schemas": [...] or null, "dump": path or null}`.
 
 `chromie log [--changeset NAME] [--limit N]` shows the ledger, newest first, as a table (`--limit` defaults to
 20, `0` shows every row; `--format json` is a list of objects with every ledger column, `recorded_at` as ISO 8601
