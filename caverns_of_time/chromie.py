@@ -40,6 +40,7 @@ EXIT_FINDING = 1
 EXIT_USAGE = 2
 DEFAULT_LIMIT = 20
 _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+_DEFAULT_SCHEMAS = "every schema but pg_*, information_schema and caverns"
 
 # Shared by every subcommand: each passes `parents=[_common]`.
 _common = argparse.ArgumentParser(add_help=False)
@@ -217,7 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         dest="schemas",
         metavar="NAME",
-        help="a schema to watch (repeatable; default: every schema but pg_*, information_schema and caverns)",
+        help=f"a schema to watch (repeatable; default: {_DEFAULT_SCHEMAS})",
     )
     baseline.add_argument(
         "--dump",
@@ -284,14 +285,22 @@ def _install(args: argparse.Namespace, connection: Connection) -> int:
 
 
 def _action(step: nozdormu.StepStatus, args: argparse.Namespace) -> str:
-    """What `apply` does with a step: `skip`, `accept`, `reapply`, `run`, or `refused` (a refusal flag is missing)."""
-    if step.status is nozdormu.Status.APPLIED:
-        return "skip"
-    if step.step.label in args.accept:
+    """What `apply` does with a step: `skip`, `accept`, `reapply`, `run`, or `refused` (the flags do not fit it).
+
+    Mirrors `nozdormu._acknowledged` and `_plan`, so the two stay in step.
+    """
+    status, label = step.status, step.step.label
+    statuses = nozdormu.Status
+    if label in args.accept and status in (statuses.CONFLICT, statuses.UNKNOWN, statuses.BEFORE_BASELINE):
         return "accept"
-    if step.step.label in args.reapply:
+    if label in args.reapply and status in (statuses.CONFLICT, statuses.BEFORE_BASELINE):
         return "reapply"
-    return "run" if step.status is nozdormu.Status.PENDING else "refused"
+    if label not in args.accept and label not in args.reapply:
+        if status is statuses.APPLIED:
+            return "skip"
+        if status is statuses.PENDING:
+            return "run"
+    return "refused"
 
 
 _REFUSAL_HINTS = (
@@ -324,7 +333,7 @@ def _print_plan(
 
 
 def _confirmed(args: argparse.Namespace, command: str, question: str) -> bool:
-    """Ask *question* before *command* writes, as `delete-epoch` does; a usage error unattended without `--yes`."""
+    """Ask *question* before *command* writes; a usage error unattended without `--yes`."""
     if args.yes:
         return True
     if not console.interactive():
@@ -334,6 +343,11 @@ def _confirmed(args: argparse.Namespace, command: str, question: str) -> bool:
 
 def _ledger_missing() -> UsageError:
     return UsageError("the ledger is not installed — run chromie install first.")
+
+
+def _step_failed(label: str, version: int, error: str) -> None:
+    """Report the step that failed and why."""
+    console.error(f"Step failed: {label} (ledger version {version})\n{error}")
 
 
 def _run_apply(args: argparse.Namespace, connection: Connection, changeset: nozdormu.Changeset) -> int:
@@ -350,7 +364,7 @@ def _run_apply(args: argparse.Namespace, connection: Connection, changeset: nozd
         )
     except StepFailed as exc:  # before main's CavernsError path: a failed step is a finding, not usage
         cause = recorded_error(exc.__cause__) if isinstance(exc.__cause__, Exception) else "no database error kept"
-        console.error(f"Step failed: {exc.label} (ledger version {exc.version})\n{cause}")
+        _step_failed(exc.label, exc.version, cause)
         return EXIT_FINDING
     except CavernsError as exc:
         hint = _refusal_hint(exc)
@@ -360,6 +374,8 @@ def _run_apply(args: argparse.Namespace, connection: Connection, changeset: nozd
         return EXIT_USAGE
     if args.format == "json":
         console.emit_json({"changeset": changeset.name, "written": [_entry_json(e) for e in written]})
+    elif not written:
+        console.info(f"Nothing to apply — every step of changeset {changeset.name} is applied.")
     else:
         _written_table(written)
         console.success(f"Apply complete — {_plural(len(written), 'step')} recorded for changeset {changeset.name}.")
@@ -373,20 +389,18 @@ def _apply(args: argparse.Namespace, connection: Connection) -> int:
         statuses = nozdormu.preflight(connection, changeset)
     except LedgerNotInstalled:
         raise _ledger_missing() from None
-    if all(s.status is nozdormu.Status.APPLIED for s in statuses):
-        if args.format == "json":
-            console.emit_json({"changeset": changeset.name, "written": []})
-        else:
-            console.info(f"Nothing to apply — every step of changeset {changeset.name} is applied.")
-        return EXIT_OK
     actions = [_action(s, args) for s in statuses]
+    if all(a == "skip" for a in actions):  # the library still validates the flags' labels and writes nothing
+        return _run_apply(args, connection, changeset)
     if args.dry_run or args.format == "text":
         _print_plan(args, changeset.name, statuses, actions)
     if args.dry_run:
         if args.format == "text":
             console.info("Dry run — nothing applied.")
         return EXIT_OK
-    count = sum(a not in ("skip", "refused") for a in actions)
+    if "refused" in actions:  # the library's refusal names the flag; no confirmation for a run that cannot go on
+        return _run_apply(args, connection, changeset)
+    count = sum(a != "skip" for a in actions)
     if not _confirmed(args, "apply", f"Apply {_plural(count, 'step')} of changeset {changeset.name}?"):
         console.info("Aborted — no changes were made.")
         return EXIT_OK
@@ -394,7 +408,10 @@ def _apply(args: argparse.Namespace, connection: Connection) -> int:
 
 
 def _baseline_labels(changeset: nozdormu.Changeset, through: str | None) -> list[str]:
-    """The labels `baseline` records: the first through *through* (default every step); a usage error if absent."""
+    """The labels `baseline` records: the first through *through* (default every step); a usage error if absent.
+
+    Mirrors `nozdormu._baseline_steps`, so the two stay in step.
+    """
     labels = [step.label for step in changeset.steps]
     if through is None:
         return labels
@@ -422,10 +439,10 @@ def _baseline(args: argparse.Namespace, connection: Connection) -> int:
     changeset = _directory_changeset(args.directory, args.changeset)
     labels = _baseline_labels(changeset, args.through)
     try:
-        nozdormu.preflight(connection, changeset)  # before the prompt and the dry run: a ledger is needed
+        nozdormu.history(connection, changeset=changeset.name, limit=1)  # before the prompt: a ledger is needed
     except LedgerNotInstalled:
         raise _ledger_missing() from None
-    schemas = ", ".join(args.schemas) if args.schemas else "every schema but pg_*, information_schema and caverns"
+    schemas = ", ".join(args.schemas) if args.schemas else _DEFAULT_SCHEMAS
     if args.dry_run:
         return _baseline_dry_run(args, changeset.name, labels, schemas)
     question = (
@@ -435,8 +452,11 @@ def _baseline(args: argparse.Namespace, connection: Connection) -> int:
     if not _confirmed(args, "baseline", question):
         console.info("Aborted — no changes were made.")
         return EXIT_OK
-    nozdormu.baseline(connection, changeset, through=args.through, schemas=args.schemas, dump=args.dump)
-    written = nozdormu.history(connection, changeset=changeset.name)[::-1]
+    try:
+        entry = nozdormu.baseline(connection, changeset, through=args.through, schemas=args.schemas, dump=args.dump)
+    except LedgerNotInstalled:
+        raise _ledger_missing() from None
+    written = [e for e in nozdormu.history(connection, changeset=changeset.name)[::-1] if e.version <= entry.version]
     if args.format == "json":
         console.emit_json({"changeset": changeset.name, "written": [_entry_json(e) for e in written]})
         return EXIT_OK
@@ -723,16 +743,12 @@ def _delete_epoch(args: argparse.Namespace, connection: Connection) -> int:
             console.info(f"Would delete epoch {e.name} ({counted}, taken {_utc(e.taken_at)} UTC).")
         console.info("Dry run — nothing deleted.")
         return EXIT_OK
-    if not args.yes:
-        if not console.interactive():
-            raise UsageError("delete-epoch needs --yes when not run interactively")
-        listed = ", ".join(e.name for e in plan)
-        question = (
-            f"Delete {_plural(len(plan), 'epoch')} ({listed}) and their {_plural(sum(map(_row_count, plan)), 'row')}?"
-        )
-        if not console.confirm(question):
-            console.info("Aborted — no changes were made.")
-            return EXIT_OK
+    listed = ", ".join(e.name for e in plan)
+    rows = _plural(sum(map(_row_count, plan)), "row")
+    question = f"Delete {_plural(len(plan), 'epoch')} ({listed}) and their {rows}?"
+    if not _confirmed(args, "delete-epoch", question):
+        console.info("Aborted — no changes were made.")
+        return EXIT_OK
     deleted = epochs.delete(connection, [e.name for e in plan])
     if args.format == "json":
         console.emit_json([_epoch_json(e) for e in deleted])
@@ -778,7 +794,7 @@ def _timewalk(args: argparse.Namespace, connection: Connection) -> int:
     try:
         result = timewalking.timewalk(connection, scratch, args.version, changesets=changesets)
     except TimewalkFailed as exc:  # before main's CavernsError path: a replay failure is a finding, not usage
-        console.error(f"Step failed: {exc.label} (ledger version {exc.version})\n{exc.reason}")
+        _step_failed(exc.label, exc.version, exc.reason)
         console.warning("The scratch database is left as the failure left it.")
         return EXIT_FINDING
     finally:

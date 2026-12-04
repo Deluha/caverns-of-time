@@ -650,9 +650,11 @@ VERSION  LABEL               OUTCOME
 directory unless `--changeset NAME` says otherwise). It never installs the ledger: without one it exits 2 naming
 `chromie install`. Flags: `--reapply LABEL`, `--accept LABEL` and `--acknowledge LABEL` (each repeatable, passed to
 `apply`'s `reapply`, `accept` and `acknowledge`), `--on-drift refuse|warn` (default `refuse`), `--lock-timeout SECONDS`
-(default 5; `0` keeps the session's own `lock_timeout`), `--dry-run` and `--yes`. It first prints the plan, the `status`
+(default 5; `0` keeps the session's own `lock_timeout`), `--dry-run` and `--yes`. In text mode it first prints the plan (in JSON only with `--dry-run`), the `status`
 table with an `ACTION` column: `skip` (applied), `run` (pending), `reapply` or `accept` (named by the flag), `refused` (a
-conflict, unknown or before-baseline step no flag names). When every step is applied it prints
+step the flags do not fit: an unnamed conflict, unknown or before-baseline step, or a named step of another status). With a
+`refused` step it skips the question and prints the library's refusal and hint (exit 2). When every step is applied it
+still validates the flags' labels (exit 2 for a typo), then prints
 `ℹ️ Nothing to apply — every step of changeset X is applied.` and exits 0. `--dry-run` prints the plan and
 `ℹ️ Dry run — nothing applied.`, writes nothing and is advisory: the guard and the drift check are not run, so the real run
 may still refuse. Otherwise it asks `Apply N steps of changeset X? [y/N]` (default no; unattended it needs `--yes`, else
@@ -663,7 +665,7 @@ accepted drift) go to stderr. A refusal prints the library message and the flag 
 2. A failed step prints `Step failed: LABEL (ledger version N)` and the database error (`SQLSTATE: message`) on the next
 line and exits 1; the failure is recorded as a `failed` row. `--format json` prints `{"changeset", "written": [...]}`,
 the rows in the shape of `chromie log` (`[]` when nothing was applied); with `--dry-run` it prints
-`{"changeset", "steps": [...]}`, the `status` objects each with an `action`,.
+`{"changeset", "steps": [...]}`, the `status` objects each with an `action`.
 
 `chromie baseline DIRECTORY` records an existing database as the starting point of a changeset directory
 (`nozdormu.baseline`; the changeset is named after the directory unless `--changeset NAME` says otherwise): one

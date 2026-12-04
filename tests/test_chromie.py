@@ -1973,6 +1973,49 @@ def test_apply_drift_refusal_names_on_drift_warn_and_the_flag_proceeds(
     assert code == 0 and "✅ Apply complete — 1 step recorded for changeset app." in out
 
 
+def test_apply_a_flag_that_does_not_fit_a_step_is_refused_with_the_librarys_hint(
+    ledger_conn: Any,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    monkeypatch.setattr(console, "interactive", lambda: False)
+    code, out, _ = _apply(capsys, db_dsn, directory, "--dry-run", "--accept", "1_schema")
+    assert code == 0 and out.splitlines()[1].split()[-1] == "refused"
+    code, _, err = _apply(capsys, db_dsn, directory, "--accept", "1_schema", yes=False)
+    assert code == chromie.EXIT_USAGE and "--yes" not in err
+    _write_steps(directory, {"1_schema.check.sql": "SELECT true"})  # present without a ledger row: unknown
+    code, out, _ = _apply(capsys, db_dsn, directory, "--dry-run", "--reapply", "1_schema")
+    assert code == 0 and out.splitlines()[1].split()[-2:] == ["safe", "refused"]
+
+
+def test_apply_unattended_without_yes_on_a_conflict_names_the_flags_not_yes(
+    ledger_conn: Any,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    _installed_and_applied(ledger_conn, directory)
+    _write_steps(directory, {"2_table.sql": "CREATE TABLE nozdormu_test.t (id int, x int)"})
+    monkeypatch.setattr(console, "interactive", lambda: False)
+    code, _, err = _apply(capsys, db_dsn, directory, yes=False)
+    assert code == chromie.EXIT_USAGE and "--reapply LABEL" in err and "--yes" not in err
+
+
+def test_apply_with_every_step_applied_still_validates_the_labels(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    _installed_and_applied(ledger_conn, directory)
+    code, out, err = _apply(capsys, db_dsn, directory, "--acknowledge", "typo")
+    assert code == chromie.EXIT_USAGE and out == "" and "typo" in err
+
+
 def _baseline(
     capsys: pytest.CaptureFixture[str], db_dsn: str, directory: Path, *argv: str, yes: bool = True
 ) -> tuple[int, str, str]:
@@ -2011,6 +2054,16 @@ def test_baseline_through_records_a_prefix_and_later_steps_stay_pending(
     code, out, _ = _run(capsys, "status", str(directory), "--dsn", db_dsn)
     assert code == chromie.EXIT_FINDING
     assert [line.split()[:2] for line in out.splitlines()[1:3]] == [["1_schema", "applied"], ["2_table", "pending"]]
+
+
+def test_baseline_ignores_a_check_that_errors_on_a_step_past_through(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    _write_steps(directory, {"2_table.check.sql": "SELECT true FROM nozdormu_test.missing"})
+    nozdormu.install(ledger_conn)
+    code, _, err = _baseline(capsys, db_dsn, directory, "--through", "1_schema")
+    assert (code, err) == (0, "")
 
 
 def test_baseline_through_an_unknown_step_is_a_usage_error(
@@ -2119,7 +2172,8 @@ def test_baseline_keeps_a_valid_dump_and_refuses_one_with_data(
     code, out, _ = _baseline(capsys, db_dsn, directory, "--dump", str(bad))
     assert (code, out) == (chromie.EXIT_USAGE, "")
     ledger_conn.rollback()
-    good = write_dump(tmp_path / "..", DUMP)
+    (tmp_path / "good").mkdir()
+    good = write_dump(tmp_path / "good", DUMP)
     code, out, err = _baseline(capsys, db_dsn, directory, "--dump", str(good))
     assert (code, err) == (0, "")
     ledger_conn.rollback()
