@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from psycopg.conninfo import make_conninfo
 
+import caverns_of_time
 from caverns_of_time import chromie, console, epochs, nozdormu
 from caverns_of_time.nozdormu import Changeset, Step
 from tests.conftest import DUMP, LATER, record_row, timeline, write_dump
@@ -43,6 +44,16 @@ def test_main_without_a_command_is_a_usage_error() -> None:
     with pytest.raises(SystemExit) as raised:
         chromie.main([])
     assert raised.value.code == chromie.EXIT_USAGE == 2
+
+
+def test_version_prints_the_version_and_exits_0_without_a_connection(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(chromie.ENV_DSN, raising=False)
+    with pytest.raises(SystemExit) as raised:
+        chromie.main(["--version"])
+    assert raised.value.code == 0
+    assert capsys.readouterr().out == f"chromie {caverns_of_time.__version__}\n"
 
 
 # --- console -----------------------------------------------------------------------------

@@ -615,7 +615,8 @@ row has. `chromie show` is the command.
 (`pip install 'caverns-of-time[cli]'`), which brings its driver, psycopg 3; the library itself imports
 none. The connection string is required, from `--dsn`, else the `CAVERNS_DSN` environment variable: with neither
 the command exits 2. libpq fills what the string omits from the standard `PG*` variables, as every libpq
-client does, so name the host and database in the string. Every command takes
+client does, so name the host and database in the string. `chromie --version` prints `chromie <version>` and
+exits 0 without connecting. Every command takes
 `--format text|json` (default `text`). Results go to stdout, warnings and errors to stderr. Exit codes:
 0 success, 1 a finding the command exists to report, 2 a usage or environment error (bad arguments, no
 connection string, a refused connection, a Caverns error); any other error, a driver or OS one included, is

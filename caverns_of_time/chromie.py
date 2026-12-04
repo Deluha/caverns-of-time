@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, TypeVar
 
-from caverns_of_time import console, epochs, infinite, murozond, nozdormu, timewalking
+from caverns_of_time import __version__, console, epochs, infinite, murozond, nozdormu, timewalking
 from caverns_of_time._connection import DEFAULT_LOCK_TIMEOUT, recorded_error
 from caverns_of_time.errors import (
     CavernsError,
@@ -97,6 +97,9 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the `chromie` parser; each subcommand sets `handler` with `set_defaults`."""
     parser = argparse.ArgumentParser(
         prog="chromie", description="the timeline of a PostgreSQL database: its ledger and drift"
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"chromie {__version__}", help="show the version and exit"
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     log = commands.add_parser("log", parents=[_common], help="show the ledger, newest first")
