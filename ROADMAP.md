@@ -90,7 +90,7 @@ changed outside the timeline. The first consumer is not the design target.
 | 4 — Hardening | Merged | [#7](https://github.com/Deluha/caverns-of-time/pull/7) |
 | 5 — Murozond | Merged | [#8](https://github.com/Deluha/caverns-of-time/pull/8) |
 | 6 — Timewalking | Merged | [#9](https://github.com/Deluha/caverns-of-time/pull/9) |
-| 7 — Chromie write commands | In progress | |
+| 7 — Chromie write commands | In review | [#11](https://github.com/Deluha/caverns-of-time/pull/11) |
 | 8 — First consumer adoption and release | Not started | |
 
 ### Running a phase
