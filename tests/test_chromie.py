@@ -228,6 +228,52 @@ def test_log_without_an_installed_ledger_is_a_usage_error(
     assert "call install()" in err
 
 
+OWN_LABELS = [
+    "ledger", "fingerprint", "epochs", "privileges", "fingerprint_server",
+    "acknowledgement", "drift", "archive", "schema_dump",
+]  # fmt: skip
+
+
+def test_install_creates_the_ledger_then_says_it_is_up_to_date(
+    ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = _run(capsys, "install", "--dsn", db_dsn)
+    lines = out.splitlines()
+    assert (code, err) == (0, "")
+    assert lines[0].split() == ["VERSION", "LABEL", "OUTCOME"]
+    assert [line.split() for line in lines[1:-1]] == [
+        [str(n), label, "applied"] for n, label in enumerate(OWN_LABELS, start=1)
+    ]
+    assert lines[-1] == "✅ Install complete — 9 own steps recorded."
+    assert [e.label for e in nozdormu.history(ledger_conn, changeset="caverns", limit=None)] == OWN_LABELS[::-1]
+    assert _run(capsys, "install", "--dsn", db_dsn) == (0, "ℹ️ Nothing to install — the ledger is up to date.\n", "")
+
+
+def test_install_json_lists_the_rows_written_then_an_empty_list(
+    ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = _run(capsys, "install", "--dsn", db_dsn, "--format", "json")
+    rows = json.loads(out)
+    assert (code, err) == (0, "")
+    assert [row["label"] for row in rows] == OWN_LABELS
+    assert re.search(r"[+-]\d\d:\d\d$", rows[0]["recorded_at"])
+    code, out, _ = _run(capsys, "install", "--dsn", db_dsn, "--format", "json")
+    assert (code, json.loads(out)) == (0, [])
+
+
+def test_install_on_a_read_only_session_is_refused_with_exit_2(
+    ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    read_only = make_conninfo(db_dsn, options="-c default_transaction_read_only=on")
+    code, out, err = _run(capsys, "install", "--dsn", read_only)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "read-only" in err
+    with ledger_conn.cursor() as cursor:
+        cursor.execute("SELECT to_regclass('caverns.ledger')")
+        assert cursor.fetchone() == (None,)
+    ledger_conn.rollback()
+
+
 def _installed_and_applied(conn: Any, directory: Path) -> Changeset:
     """Install the ledger and apply the directory's changeset, so the ledger holds four rows."""
     changeset = Changeset.from_directory(directory.name, directory)

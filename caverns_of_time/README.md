@@ -619,8 +619,30 @@ client does, so name the host and database in the string. Every command takes
 `--format text|json` (default `text`). Results go to stdout, warnings and errors to stderr. Exit codes:
 0 success, 1 a finding the command exists to report, 2 a usage or environment error (bad arguments, no
 connection string, a refused connection, a Caverns error); any other error, a driver or OS one included, is
-also exit 2, never a finding. Every command only reads (`timewalk` writes the scratch database alone, `show` nothing) except `delete-epoch`, which deletes epochs' rows and asks
-first.
+also exit 2, never a finding. Every command only reads (`timewalk` writes the scratch database alone, `show` nothing) except `install`, which
+writes the ledger without asking, and `delete-epoch`, which deletes epochs' rows and asks first.
+
+`chromie install` creates or updates the ledger by applying Caverns' own changeset (`nozdormu.install`): it writes
+one ledger row per own step not yet applied, takes no argument beyond `--dsn` and `--format`, and asks nothing. It
+prints the rows written as a `VERSION LABEL OUTCOME` table and `✅ Install complete — N own steps recorded.`; when the ledger
+is already up to date it writes nothing and prints `ℹ️ Nothing to install — the ledger is up to date.`. `--format json`
+prints the list of ledger rows written, in the shape of `chromie log` (`[]` when nothing was written), and no status
+lines. Exit 0 on success, installing or not; 2 when Caverns refuses (a read-only session or a standby, for one) or the
+connection fails:
+
+```text
+VERSION  LABEL               OUTCOME
+      1  ledger              applied
+      2  fingerprint         applied
+      3  epochs              applied
+      4  privileges          applied
+      5  fingerprint_server  applied
+      6  acknowledgement     applied
+      7  drift               applied
+      8  archive             applied
+      9  schema_dump         applied
+✅ Install complete — 9 own steps recorded.
+```
 
 `chromie log [--changeset NAME] [--limit N]` shows the ledger, newest first, as a table (`--limit` defaults to
 20, `0` shows every row; `--format json` is a list of objects with every ledger column, `recorded_at` as ISO 8601

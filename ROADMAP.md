@@ -89,8 +89,8 @@ changed outside the timeline. The first consumer is not the design target.
 | 3 — Epochs | Merged | [#4](https://github.com/Deluha/caverns-of-time/pull/4) |
 | 4 — Hardening | Merged | [#7](https://github.com/Deluha/caverns-of-time/pull/7) |
 | 5 — Murozond | Merged | [#8](https://github.com/Deluha/caverns-of-time/pull/8) |
-| 6 — Timewalking | In review | [#9](https://github.com/Deluha/caverns-of-time/pull/9) |
-| 7 — Chromie write commands | Not started | |
+| 6 — Timewalking | Merged | [#9](https://github.com/Deluha/caverns-of-time/pull/9) |
+| 7 — Chromie write commands | In progress | |
 | 8 — First consumer adoption and release | Not started | |
 
 ### Running a phase
@@ -351,6 +351,19 @@ Sign-off decisions (owner, 2026-12-02: T1–T12 confirmed as proposed; T13 after
 Sign-off: command names, flags and output; confirmation and `--yes` behaviour (as `delete-epoch`, E6); how
 `reapply`, `accept` and Murozond's acknowledgements are given on the command line; a `--dry-run` for
 `apply`; exit codes; whether `snapshot`, `track` and `untrack` commands join.
+
+Sign-off decisions (owner, 2026-12-04: W1–W8 confirmed as proposed):
+
+| # | Item | Decision |
+|---|---|---|
+| W1 | `chromie install` | `--dsn` and `--format` only; no confirmation (it writes only Caverns' own schema, idempotently). Text: a `VERSION LABEL OUTCOME` table of the rows written, then `Install complete — N own steps recorded.`, or `Nothing to install — the ledger is up to date.` JSON: the rows written, as `log` prints them. Exit 0; 2 a refusal. |
+| W2 | `chromie apply DIRECTORY` | `--changeset NAME`, `--reapply LABEL`, `--accept LABEL`, `--acknowledge LABEL` (each repeatable, passed to `apply`'s `reapply`, `accept`, `acknowledge`), `--on-drift refuse\|warn` (default `refuse`), `--lock-timeout SECONDS` (default 5; 0 keeps the session's own), `--dry-run`, `--yes`. No implicit install: without a ledger, exit 2 naming `chromie install`. |
+| W3 | Apply flow and output | The plan first: the `status` table plus an `ACTION` column (`run`, `reapply`, `accept`, `skip`). Every step applied: `Nothing to apply — every step of changeset X is applied.`, exit 0. Otherwise a confirmation (default no; `--yes` required unattended, as `delete-epoch`), then the run: a `VERSION LABEL OUTCOME` table and `Apply complete — ...`. A refusal names the flag that resolves it (`--acknowledge LABEL`, `--reapply` / `--accept`, `--on-drift warn`). A failed step: `Step failed: <label>`, the database error on the next line. Library warnings reach stderr through `logging`. |
+| W4 | `apply --dry-run` | Prints the W3 plan and writes nothing. Advisory: the guard and drift refusals are not re-implemented in the CLI; the real run refuses before writing anything. No library `dry_run`. |
+| W5 | `chromie baseline DIRECTORY` | `--changeset NAME`, `--through LABEL`, `--schema NAME` (repeatable), `--dump FILE`, `--dry-run`, `--yes`. Confirmation (default no; `--yes` unattended): a wrong baseline cannot be undone. The prompt and the dry run list the steps recorded and the schemas watched. Text: `Baseline complete — changeset X recorded through step Y (ledger versions A–B; schemas: ...).` Exit 0; 2 a refusal. |
+| W6 | Exit codes | 0 done, nothing to do, a dry run or a declined confirmation (`Aborted — no changes were made.`); 1 a step failed (`StepFailed`); 2 usage, environment or any refusal (preflight, guard, drift, changeset, baseline). |
+| W7 | `chromie --version` | Prints `chromie <__version__>`, exit 0, no connection needed. |
+| W8 | `snapshot`, `track`, `untrack` | Not in v0.1: the runner calls the library (E6); revisited after Phase 8's Epochs decision. No `record-dump` command. New flags `--reapply`, `--accept`, `--acknowledge`, `--on-drift`, `--lock-timeout`, `--through` and `--dump` join the flag table. |
 
 ### Phase 8 — First consumer adoption and release
 

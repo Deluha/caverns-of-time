@@ -152,6 +152,10 @@ def build_parser() -> argparse.ArgumentParser:
     show = commands.add_parser("show", parents=[_common], help="show the archived SQL of a ledger row")
     show.add_argument("version", metavar="VERSION", type=_positive_int, help="the ledger version to show")
     show.set_defaults(handler=_show)
+    install = commands.add_parser(
+        "install", parents=[_common], help="create or update the ledger: apply Caverns' own changeset"
+    )
+    install.set_defaults(handler=_install)
     return parser
 
 
@@ -184,11 +188,34 @@ def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
+def _entry_json(entry: nozdormu.LedgerEntry) -> dict[str, object]:
+    """One ledger row as JSON: every field, `recorded_at` as ISO 8601."""
+    return {**asdict(entry), "recorded_at": entry.recorded_at.isoformat()}
+
+
+def _written_table(entries: Sequence[nozdormu.LedgerEntry]) -> None:
+    """Print the ledger rows a command just wrote."""
+    console.table(["VERSION", "LABEL", "OUTCOME"], [(e.version, e.label, e.outcome) for e in entries], right=[0])
+
+
+def _install(args: argparse.Namespace, connection: Connection) -> int:
+    """`chromie install`: create or update the ledger by applying Caverns' own changeset."""
+    written = nozdormu.install(connection)
+    if args.format == "json":
+        console.emit_json([_entry_json(e) for e in written])
+    elif written:
+        _written_table(written)
+        console.success(f"Install complete — {_plural(len(written), 'own step')} recorded.")
+    else:
+        console.info("Nothing to install — the ledger is up to date.")
+    return EXIT_OK
+
+
 def _log(args: argparse.Namespace, connection: Connection) -> int:
     """`chromie log`: the ledger rows, newest first."""
     entries = nozdormu.history(connection, changeset=args.changeset, limit=args.limit or None)
     if args.format == "json":
-        console.emit_json([{**asdict(entry), "recorded_at": entry.recorded_at.isoformat()} for entry in entries])
+        console.emit_json([_entry_json(entry) for entry in entries])
     elif not entries:
         scope = f"changeset {args.changeset} has no ledger rows" if args.changeset else "the ledger is empty"
         console.info(f"Nothing to show — {scope}.")
@@ -437,7 +464,7 @@ def _epochs(args: argparse.Namespace, connection: Connection) -> int:
 
 
 def _delete_epoch(args: argparse.Namespace, connection: Connection) -> int:
-    """`chromie delete-epoch`: delete epochs' rows after a confirmation; the one command that writes."""
+    """`chromie delete-epoch`: delete epochs' rows after a confirmation."""
     plan = epochs.delete(connection, args.epoch, dry_run=True)  # the library validates, newest first
     if args.dry_run:
         if args.format == "json":
