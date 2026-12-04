@@ -615,12 +615,72 @@ row has. `chromie show` is the command.
 (`pip install 'caverns-of-time[cli]'`), which brings its driver, psycopg 3; the library itself imports
 none. The connection string is required, from `--dsn`, else the `CAVERNS_DSN` environment variable: with neither
 the command exits 2. libpq fills what the string omits from the standard `PG*` variables, as every libpq
-client does, so name the host and database in the string. Every command takes
+client does, so name the host and database in the string. `chromie --version` prints `chromie <version>` and
+exits 0 without connecting. Every command takes
 `--format text|json` (default `text`). Results go to stdout, warnings and errors to stderr. Exit codes:
 0 success, 1 a finding the command exists to report, 2 a usage or environment error (bad arguments, no
 connection string, a refused connection, a Caverns error); any other error, a driver or OS one included, is
-also exit 2, never a finding. Every command only reads (`timewalk` writes the scratch database alone, `show` nothing) except `delete-epoch`, which deletes epochs' rows and asks
-first.
+also exit 2, never a finding. Every command only reads (`timewalk` writes the scratch database alone, `show` nothing) except `install`, which
+writes the ledger without asking, `apply`, which writes the ledger and runs a changeset's SQL after asking,
+`baseline`, which writes the ledger and runs nothing after asking, and `delete-epoch`, which deletes epochs' rows and asks first.
+
+`chromie install` creates or updates the ledger by applying Caverns' own changeset (`nozdormu.install`): it writes
+one ledger row per own step not yet applied, takes no argument beyond `--dsn` and `--format`, and asks nothing. It
+prints the rows written as a `VERSION LABEL OUTCOME` table and `✅ Install complete — N own steps recorded.`; when the ledger
+is already up to date it writes nothing and prints `ℹ️ Nothing to install — the ledger is up to date.`. `--format json`
+prints the list of ledger rows written, in the shape of `chromie log` (`[]` when nothing was written), and no status
+lines. Exit 0 on success, installing or not; 2 when Caverns refuses (a read-only session or a standby, for one) or the
+connection fails:
+
+```text
+VERSION  LABEL               OUTCOME
+      1  ledger              applied
+      2  fingerprint         applied
+      3  epochs              applied
+      4  privileges          applied
+      5  fingerprint_server  applied
+      6  acknowledgement     applied
+      7  drift               applied
+      8  archive             applied
+      9  schema_dump         applied
+✅ Install complete — 9 own steps recorded.
+```
+
+`chromie apply DIRECTORY` applies a changeset directory's pending steps (`nozdormu.apply`; the changeset is named after the
+directory unless `--changeset NAME` says otherwise). It never installs the ledger: without one it exits 2 naming
+`chromie install`. Flags: `--reapply LABEL`, `--accept LABEL` and `--acknowledge LABEL` (each repeatable, passed to
+`apply`'s `reapply`, `accept` and `acknowledge`), `--on-drift refuse|warn` (default `refuse`), `--lock-timeout SECONDS`
+(default 5; `0` keeps the session's own `lock_timeout`), `--dry-run` and `--yes`. In text mode it first prints the plan (in JSON only with `--dry-run`), the `status`
+table with an `ACTION` column: `skip` (applied), `run` (pending), `reapply` or `accept` (named by the flag), `refused` (a
+step the flags do not fit: an unnamed conflict, unknown or before-baseline step, or a named step of another status). With a
+`refused` step it skips the question and prints the library's refusal and hint (exit 2). When every step is applied it
+still validates the flags' labels (exit 2 for a typo), then prints
+`ℹ️ Nothing to apply — every step of changeset X is applied.` and exits 0. `--dry-run` prints the plan and
+`ℹ️ Dry run — nothing applied.`, writes nothing and is advisory: the guard and the drift check are not run, so the real run
+may still refuse. Otherwise it asks `Apply N steps of changeset X? [y/N]` (default no; unattended it needs `--yes`, else
+exit 2), then prints the rows written as a `VERSION LABEL OUTCOME` table and `✅ Apply complete — N steps recorded for
+changeset X.`. A declined question prints `Aborted — no changes were made.`, exit 0. Library warnings (acknowledged steps,
+accepted drift) go to stderr. A refusal prints the library message and the flag that resolves it
+(`--acknowledge LABEL` for Murozond, `--reapply` or `--accept` for a status refusal, `--on-drift warn` for drift) and exits
+2. A failed step prints `Step failed: LABEL (ledger version N)` and the database error (`SQLSTATE: message`) on the next
+line and exits 1; the failure is recorded as a `failed` row. `--format json` prints `{"changeset", "written": [...]}`,
+the rows in the shape of `chromie log` (`[]` when nothing was applied); with `--dry-run` it prints
+`{"changeset", "steps": [...]}`, the `status` objects each with an `action`.
+
+`chromie baseline DIRECTORY` records an existing database as the starting point of a changeset directory
+(`nozdormu.baseline`; the changeset is named after the directory unless `--changeset NAME` says otherwise): one
+`baseline` ledger row per step, nothing executed. Flags: `--through LABEL` (record the steps up to it; default every
+step), `--schema NAME` (repeatable; the schemas watched, default every schema but `pg_*`, `information_schema` and
+`caverns`), `--dump FILE` (a plain-format, schema-only `pg_dump` file, kept in the database for good; Timewalking
+restores it), `--dry-run` and `--yes`. Without a ledger it exits 2 naming `chromie install`. `--dry-run` lists the steps that
+would be recorded, the schemas watched and the dump file, then `ℹ️ Dry run — nothing recorded.`, and writes nothing. Otherwise
+it asks `Record N steps of changeset X through step Y as already applied (schemas: ...)? A baseline cannot be undone. [y/N]`
+(default no; unattended it needs `--yes`, else exit 2), then prints the rows written as a `VERSION LABEL OUTCOME` table and
+`✅ Baseline complete — changeset X recorded through step Y (ledger versions A–B; schemas: ...).` (`ledger version A` for a
+single row). A declined question prints `Aborted — no changes were made.`, exit 0. A refusal (the changeset already has
+ledger rows, a missing schema, an unusable dump, an unknown `--through` step) exits 2. `--format json` prints
+`{"changeset", "written": [...]}`, the rows in the shape of `chromie log`; with `--dry-run`
+`{"changeset", "steps": [labels], "schemas": [...] or null, "dump": path or null}`.
 
 `chromie log [--changeset NAME] [--limit N]` shows the ledger, newest first, as a table (`--limit` defaults to
 20, `0` shows every row; `--format json` is a list of objects with every ledger column, `recorded_at` as ISO 8601

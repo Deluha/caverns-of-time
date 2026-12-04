@@ -4,6 +4,24 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
 
 ## v0.1.0 — in development
 
+### Phase 7 — Chromie write commands
+
+Chromie writes: the ledger can be installed, a changeset applied and an existing database baselined from the command
+line. Exit codes: 0 done, nothing to do, a dry run or a declined confirmation; 1 a failed step; 2 usage, environment
+or any refusal.
+
+- `chromie install` applies Caverns' own changeset and prints the rows written (`Nothing to install` when up to date).
+- `chromie apply DIRECTORY` prints the plan (the `status` table with an ACTION column: `run`, `reapply`, `accept`,
+  `skip`, `refused`), asks before writing (`--yes` unattended) and applies through `nozdormu.apply`. Flags:
+  `--changeset`, `--reapply`, `--accept`, `--acknowledge` (repeatable), `--on-drift refuse|warn`, `--lock-timeout
+  SECONDS` (default 5; 0 keeps the session's own), `--dry-run` (the plan only, advisory: the guard and the drift
+  check run only on a real apply). A refusal names the flag that resolves it; a failed step prints its database
+  error. No implicit install.
+- `chromie baseline DIRECTORY` records an existing database as a changeset's starting point after a confirmation that
+  lists the steps and the schemas watched. Flags: `--changeset`, `--through`, `--schema` (repeatable), `--dump FILE`,
+  `--dry-run`, `--yes`.
+- `chromie --version` prints the version without connecting.
+
 ### Phase 6 — Timewalking
 
 A recorded past that can be rebuilt: every step's SQL and the baseline's schema dump are kept, and a scratch

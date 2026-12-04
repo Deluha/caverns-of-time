@@ -16,10 +16,19 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypeVar
 
-from caverns_of_time import console, epochs, infinite, murozond, nozdormu, timewalking
-from caverns_of_time.errors import CavernsError, TimewalkFailed
+from caverns_of_time import __version__, console, epochs, infinite, murozond, nozdormu, timewalking
+from caverns_of_time._connection import DEFAULT_LOCK_TIMEOUT, recorded_error
+from caverns_of_time.errors import (
+    CavernsError,
+    DriftRefused,
+    GuardRefused,
+    LedgerNotInstalled,
+    PreflightRefused,
+    StepFailed,
+    TimewalkFailed,
+)
 from caverns_of_time.nozdormu import Connection
 
 __all__ = ["main"]
@@ -31,6 +40,7 @@ EXIT_FINDING = 1
 EXIT_USAGE = 2
 DEFAULT_LIMIT = 20
 _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+_DEFAULT_SCHEMAS = "every schema but pg_*, information_schema and caverns"
 
 # Shared by every subcommand: each passes `parents=[_common]`.
 _common = argparse.ArgumentParser(add_help=False)
@@ -48,23 +58,32 @@ class UsageError(Exception):
     """A usage or environment problem; the CLI reports it and exits with code 2."""
 
 
-def _integer_from(minimum: int) -> Callable[[str], int]:
-    """An argparse type: an integer of *minimum* or more."""
+_Number = TypeVar("_Number", int, float)
 
-    def parse(text: str) -> int:
+
+def _number_from(kind: Callable[[str], _Number], noun: str, minimum: int) -> Callable[[str], _Number]:
+    """An argparse type: a number of *minimum* or more, converted by *kind* (`int` or `float`); *noun* names it."""
+
+    def parse(text: str) -> _Number:
         try:
-            value = int(text)
+            value = kind(text)
         except ValueError:
-            raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
-        if value < minimum:
+            raise argparse.ArgumentTypeError(f"{text!r} is not {noun}") from None
+        if not value >= minimum:  # also refuses NaN
             raise argparse.ArgumentTypeError(f"{text!r} is less than {minimum}")
         return value
 
     return parse
 
 
+def _integer_from(minimum: int) -> Callable[[str], int]:
+    """An argparse type: an integer of *minimum* or more."""
+    return _number_from(int, "an integer", minimum)
+
+
 _non_negative_int = _integer_from(0)
 _positive_int = _integer_from(1)
+_non_negative_seconds = _number_from(float, "a number", 0)
 
 
 def _table_name(text: str) -> tuple[str, str]:
@@ -79,6 +98,9 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the `chromie` parser; each subcommand sets `handler` with `set_defaults`."""
     parser = argparse.ArgumentParser(
         prog="chromie", description="the timeline of a PostgreSQL database: its ledger and drift"
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"chromie {__version__}", help="show the version and exit"
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     log = commands.add_parser("log", parents=[_common], help="show the ledger, newest first")
@@ -152,6 +174,61 @@ def build_parser() -> argparse.ArgumentParser:
     show = commands.add_parser("show", parents=[_common], help="show the archived SQL of a ledger row")
     show.add_argument("version", metavar="VERSION", type=_positive_int, help="the ledger version to show")
     show.set_defaults(handler=_show)
+    install = commands.add_parser(
+        "install", parents=[_common], help="create or update the ledger: apply Caverns' own changeset"
+    )
+    install.set_defaults(handler=_install)
+    apply = commands.add_parser(
+        "apply", parents=[_common], help="apply the pending steps of a changeset directory to the database"
+    )
+    apply.add_argument("directory", metavar="DIRECTORY", help="the directory of the changeset's .sql files")
+    apply.add_argument("--changeset", help="the changeset name (default: the directory's name)")
+    for flag, meaning in (
+        ("reapply", "run an edited or before-the-baseline step again and record it (repeatable)"),
+        ("accept", "record a step as accepted without running it (repeatable)"),
+        ("acknowledge", "run a step Murozond flags as not safe (repeatable)"),
+    ):
+        apply.add_argument(f"--{flag}", action="append", default=[], metavar="LABEL", help=meaning)
+    apply.add_argument(
+        "--on-drift",
+        choices=("refuse", "warn"),
+        default="refuse",
+        help="when the live schema differs from the last fingerprint: refuse the run, or warn and record the drift",
+    )
+    apply.add_argument(
+        "--lock-timeout",
+        type=_non_negative_seconds,
+        default=DEFAULT_LOCK_TIMEOUT,
+        metavar="SECONDS",
+        help=f"seconds to wait for a lock (0: the session's own; default: {DEFAULT_LOCK_TIMEOUT:g})",
+    )
+    apply.add_argument("--dry-run", action="store_true", help="show the plan, apply nothing")
+    apply.add_argument("--yes", action="store_true", help="skip the confirmation (required unattended)")
+    apply.set_defaults(handler=_apply)
+    baseline = commands.add_parser(
+        "baseline",
+        parents=[_common],
+        help="record an existing database as the starting point of a changeset directory, running nothing",
+    )
+    baseline.add_argument("directory", metavar="DIRECTORY", help="the directory of the changeset's .sql files")
+    baseline.add_argument("--changeset", help="the changeset name (default: the directory's name)")
+    baseline.add_argument("--through", metavar="LABEL", help="record the steps up to this one (default: every step)")
+    baseline.add_argument(
+        "--schema",
+        action="append",
+        dest="schemas",
+        metavar="NAME",
+        help=f"a schema to watch (repeatable; default: {_DEFAULT_SCHEMAS})",
+    )
+    baseline.add_argument(
+        "--dump",
+        type=Path,
+        metavar="FILE",
+        help="a plain-format, schema-only pg_dump file, kept for good (Timewalking restores it)",
+    )
+    baseline.add_argument("--dry-run", action="store_true", help="show the steps and schemas, record nothing")
+    baseline.add_argument("--yes", action="store_true", help="skip the confirmation (required unattended)")
+    baseline.set_defaults(handler=_baseline)
     return parser
 
 
@@ -184,11 +261,220 @@ def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
+def _entry_json(entry: nozdormu.LedgerEntry) -> dict[str, object]:
+    """One ledger row as JSON: every field, `recorded_at` as ISO 8601."""
+    return {**asdict(entry), "recorded_at": entry.recorded_at.isoformat()}
+
+
+def _written_table(entries: Sequence[nozdormu.LedgerEntry]) -> None:
+    """Print the ledger rows a command just wrote."""
+    console.table(["VERSION", "LABEL", "OUTCOME"], [(e.version, e.label, e.outcome) for e in entries], right=[0])
+
+
+def _install(args: argparse.Namespace, connection: Connection) -> int:
+    """`chromie install`: create or update the ledger by applying Caverns' own changeset."""
+    written = nozdormu.install(connection)
+    if args.format == "json":
+        console.emit_json([_entry_json(e) for e in written])
+    elif written:
+        _written_table(written)
+        console.success(f"Install complete — {_plural(len(written), 'own step')} recorded.")
+    else:
+        console.info("Nothing to install — the ledger is up to date.")
+    return EXIT_OK
+
+
+def _action(step: nozdormu.StepStatus, args: argparse.Namespace) -> str:
+    """What `apply` does with a step: `skip`, `accept`, `reapply`, `run`, or `refused` (the flags do not fit it).
+
+    Mirrors `nozdormu._acknowledged` and `_plan`, so the two stay in step.
+    """
+    status, label = step.status, step.step.label
+    statuses = nozdormu.Status
+    if label in args.accept and status in (statuses.CONFLICT, statuses.UNKNOWN, statuses.BEFORE_BASELINE):
+        return "accept"
+    if label in args.reapply and status in (statuses.CONFLICT, statuses.BEFORE_BASELINE):
+        return "reapply"
+    if label not in args.accept and label not in args.reapply:
+        if status is statuses.APPLIED:
+            return "skip"
+        if status is statuses.PENDING:
+            return "run"
+    return "refused"
+
+
+_REFUSAL_HINTS = (
+    (GuardRefused, "pass --acknowledge LABEL for each step to run it"),
+    (
+        PreflightRefused,
+        "pass --reapply LABEL to run a conflict or before_baseline step again,"
+        " or --accept LABEL to record a conflict, before_baseline or unknown step without running it",
+    ),
+    (DriftRefused, "pass --on-drift warn to apply anyway and record the drift"),
+)  # GuardRefused first: it subclasses PreflightRefused
+
+
+def _refusal_hint(error: CavernsError) -> str | None:
+    """The flag that resolves a refusal of `apply`, None for any other error."""
+    return next((hint for kind, hint in _REFUSAL_HINTS if isinstance(error, kind)), None)
+
+
+def _print_plan(
+    args: argparse.Namespace, name: str, statuses: Sequence[nozdormu.StepStatus], actions: Sequence[str]
+) -> None:
+    """Print the plan of `apply`: the `status` table with an ACTION column (JSON: each step with an `action`)."""
+    risks = [murozond.classify(s.step.sql) for s in statuses]
+    if args.format == "json":
+        steps = [{**step, "action": action} for step, action in zip(_steps_json(statuses, risks), actions, strict=True)]
+        console.emit_json({"changeset": name, "steps": steps})
+    else:
+        rows = [(*row, action) for row, action in zip(_step_rows(statuses, risks), actions, strict=True)]
+        console.table(["LABEL", "STATUS", "VERSION", "RISK", "ACTION"], rows)
+
+
+def _confirmed(args: argparse.Namespace, command: str, question: str) -> bool:
+    """Ask *question* before *command* writes; a usage error unattended without `--yes`."""
+    if args.yes:
+        return True
+    if not console.interactive():
+        raise UsageError(f"{command} needs --yes when not run interactively")
+    return console.confirm(question)
+
+
+def _ledger_missing() -> UsageError:
+    return UsageError("the ledger is not installed — run chromie install first.")
+
+
+def _step_failed(label: str, version: int, error: str) -> None:
+    """Report the step that failed and why."""
+    console.error(f"Step failed: {label} (ledger version {version})\n{error}")
+
+
+def _run_apply(args: argparse.Namespace, connection: Connection, changeset: nozdormu.Changeset) -> int:
+    """Call `nozdormu.apply` and report; refusals name their flag (2), a failed step is a finding (1)."""
+    try:
+        written = nozdormu.apply(
+            connection,
+            changeset,
+            reapply=args.reapply,
+            accept=args.accept,
+            acknowledge=args.acknowledge,
+            on_drift=args.on_drift,
+            lock_timeout=args.lock_timeout or None,
+        )
+    except StepFailed as exc:  # before main's CavernsError path: a failed step is a finding, not usage
+        cause = recorded_error(exc.__cause__) if isinstance(exc.__cause__, Exception) else "no database error kept"
+        _step_failed(exc.label, exc.version, cause)
+        return EXIT_FINDING
+    except CavernsError as exc:
+        hint = _refusal_hint(exc)
+        if hint is None:
+            raise
+        console.error(f"{exc}\n{hint}")
+        return EXIT_USAGE
+    if args.format == "json":
+        console.emit_json({"changeset": changeset.name, "written": [_entry_json(e) for e in written]})
+    elif not written:
+        console.info(f"Nothing to apply — every step of changeset {changeset.name} is applied.")
+    else:
+        _written_table(written)
+        console.success(f"Apply complete — {_plural(len(written), 'step')} recorded for changeset {changeset.name}.")
+    return EXIT_OK
+
+
+def _apply(args: argparse.Namespace, connection: Connection) -> int:
+    """`chromie apply`: apply a changeset directory's pending steps after showing the plan and confirming."""
+    changeset = _directory_changeset(args.directory, args.changeset)
+    try:
+        statuses = nozdormu.preflight(connection, changeset)
+    except LedgerNotInstalled:
+        raise _ledger_missing() from None
+    actions = [_action(s, args) for s in statuses]
+    if all(a == "skip" for a in actions):  # the library still validates the flags' labels and writes nothing
+        return _run_apply(args, connection, changeset)
+    if args.dry_run or args.format == "text":
+        _print_plan(args, changeset.name, statuses, actions)
+    if args.dry_run:
+        if args.format == "text":
+            console.info("Dry run — nothing applied.")
+        return EXIT_OK
+    if "refused" in actions:  # the library's refusal names the flag; no confirmation for a run that cannot go on
+        return _run_apply(args, connection, changeset)
+    count = sum(a != "skip" for a in actions)
+    if not _confirmed(args, "apply", f"Apply {_plural(count, 'step')} of changeset {changeset.name}?"):
+        console.info("Aborted — no changes were made.")
+        return EXIT_OK
+    return _run_apply(args, connection, changeset)
+
+
+def _baseline_labels(changeset: nozdormu.Changeset, through: str | None) -> list[str]:
+    """The labels `baseline` records: the first through *through* (default every step); a usage error if absent.
+
+    Mirrors `nozdormu._baseline_steps`, so the two stay in step.
+    """
+    labels = [step.label for step in changeset.steps]
+    if through is None:
+        return labels
+    if through not in labels:
+        raise UsageError(f"changeset {changeset.name!r} has no step {through!r} to baseline through")
+    return labels[: labels.index(through) + 1]
+
+
+def _baseline_dry_run(args: argparse.Namespace, name: str, labels: Sequence[str], schemas: str) -> int:
+    """Report what `baseline` would record, record nothing."""
+    if args.format == "json":
+        dump = None if args.dump is None else str(args.dump)
+        console.emit_json({"changeset": name, "steps": labels, "schemas": args.schemas, "dump": dump})
+        return EXIT_OK
+    console.info(f"Would record {_plural(len(labels), 'step')} of changeset {name}: {', '.join(labels)}")
+    console.info(f"Schemas watched: {schemas}")
+    if args.dump is not None:
+        console.info(f"Schema dump kept: {args.dump}")
+    console.info("Dry run — nothing recorded.")
+    return EXIT_OK
+
+
+def _baseline(args: argparse.Namespace, connection: Connection) -> int:
+    """`chromie baseline`: record a database as a changeset's starting point after listing the steps and confirming."""
+    changeset = _directory_changeset(args.directory, args.changeset)
+    labels = _baseline_labels(changeset, args.through)
+    try:
+        nozdormu.history(connection, changeset=changeset.name, limit=1)  # before the prompt: a ledger is needed
+    except LedgerNotInstalled:
+        raise _ledger_missing() from None
+    schemas = ", ".join(args.schemas) if args.schemas else _DEFAULT_SCHEMAS
+    if args.dry_run:
+        return _baseline_dry_run(args, changeset.name, labels, schemas)
+    question = (
+        f"Record {_plural(len(labels), 'step')} of changeset {changeset.name} through step {labels[-1]}"
+        f" as already applied (schemas: {schemas})? A baseline cannot be undone."
+    )
+    if not _confirmed(args, "baseline", question):
+        console.info("Aborted — no changes were made.")
+        return EXIT_OK
+    try:
+        entry = nozdormu.baseline(connection, changeset, through=args.through, schemas=args.schemas, dump=args.dump)
+    except LedgerNotInstalled:
+        raise _ledger_missing() from None
+    written = [e for e in nozdormu.history(connection, changeset=changeset.name)[::-1] if e.version <= entry.version]
+    if args.format == "json":
+        console.emit_json({"changeset": changeset.name, "written": [_entry_json(e) for e in written]})
+        return EXIT_OK
+    _written_table(written)
+    first, last = written[0].version, written[-1].version
+    versions = f"ledger version {first}" if first == last else f"ledger versions {first}–{last}"
+    console.success(
+        f"Baseline complete — changeset {changeset.name} recorded through step {labels[-1]}"
+        f" ({versions}; schemas: {schemas})."
+    )
+    return EXIT_OK
+
+
 def _log(args: argparse.Namespace, connection: Connection) -> int:
     """`chromie log`: the ledger rows, newest first."""
     entries = nozdormu.history(connection, changeset=args.changeset, limit=args.limit or None)
     if args.format == "json":
-        console.emit_json([{**asdict(entry), "recorded_at": entry.recorded_at.isoformat()} for entry in entries])
+        console.emit_json([_entry_json(entry) for entry in entries])
     elif not entries:
         scope = f"changeset {args.changeset} has no ledger rows" if args.changeset else "the ledger is empty"
         console.info(f"Nothing to show — {scope}.")
@@ -203,35 +489,44 @@ def _directory_changeset(directory: str, name: str | None) -> nozdormu.Changeset
     return nozdormu.Changeset.from_directory(name or Path(directory).resolve().name, directory)
 
 
+def _step_rows(
+    statuses: Sequence[nozdormu.StepStatus], risks: Sequence[murozond.Classification]
+) -> list[tuple[str, str, int | None, str]]:
+    """The (label, status, version, risk) row of each step, for `status` and the plan of `apply`."""
+    return [
+        (s.step.label, s.status.value, s.entry.version if s.entry else None, _risk_cell(risk))
+        for s, risk in zip(statuses, risks, strict=True)
+    ]
+
+
+def _steps_json(
+    statuses: Sequence[nozdormu.StepStatus], risks: Sequence[murozond.Classification]
+) -> list[dict[str, object]]:
+    """The JSON object of each step, for `status` and the plan of `apply`."""
+    return [
+        {
+            "label": s.step.label,
+            "status": s.status.value,
+            "version": s.entry.version if s.entry else None,
+            "risk": risk.risk.value,
+            "findings": [asdict(f) for f in risk.findings],
+        }
+        for s, risk in zip(statuses, risks, strict=True)
+    ]
+
+
 def _status(args: argparse.Namespace, connection: Connection) -> int:
     """`chromie status`: each step of a changeset directory against the ledger; 1 when a step is not applied."""
     changeset = _directory_changeset(args.directory, args.changeset)
     name = changeset.name
     statuses = nozdormu.preflight(connection, changeset)
-    versions = [s.entry.version if s.entry else None for s in statuses]
     open_steps = [s for s in statuses if s.status is not nozdormu.Status.APPLIED]
     code = EXIT_FINDING if open_steps else EXIT_OK
     risks = [murozond.classify(s.step.sql) for s in statuses]
     if args.format == "json":
-        steps = [
-            {
-                "label": s.step.label,
-                "status": s.status.value,
-                "version": version,
-                "risk": risk.risk.value,
-                "findings": [asdict(f) for f in risk.findings],
-            }
-            for s, version, risk in zip(statuses, versions, risks, strict=True)
-        ]
-        console.emit_json({"changeset": name, "steps": steps})
+        console.emit_json({"changeset": name, "steps": _steps_json(statuses, risks)})
         return code
-    console.table(
-        ["LABEL", "STATUS", "VERSION", "RISK"],
-        [
-            (s.step.label, s.status.value, version, _risk_cell(risk))
-            for s, version, risk in zip(statuses, versions, risks, strict=True)
-        ],
-    )
+    console.table(["LABEL", "STATUS", "VERSION", "RISK"], _step_rows(statuses, risks))
     if open_steps:
         listed = ", ".join(f"{s.step.label} ({s.status.value})" for s in open_steps)
         console.error(f"{len(open_steps)} of {len(statuses)} steps of changeset {name} not applied: {listed}.")
@@ -437,7 +732,7 @@ def _epochs(args: argparse.Namespace, connection: Connection) -> int:
 
 
 def _delete_epoch(args: argparse.Namespace, connection: Connection) -> int:
-    """`chromie delete-epoch`: delete epochs' rows after a confirmation; the one command that writes."""
+    """`chromie delete-epoch`: delete epochs' rows after a confirmation."""
     plan = epochs.delete(connection, args.epoch, dry_run=True)  # the library validates, newest first
     if args.dry_run:
         if args.format == "json":
@@ -448,16 +743,12 @@ def _delete_epoch(args: argparse.Namespace, connection: Connection) -> int:
             console.info(f"Would delete epoch {e.name} ({counted}, taken {_utc(e.taken_at)} UTC).")
         console.info("Dry run — nothing deleted.")
         return EXIT_OK
-    if not args.yes:
-        if not console.interactive():
-            raise UsageError("delete-epoch needs --yes when not run interactively")
-        listed = ", ".join(e.name for e in plan)
-        question = (
-            f"Delete {_plural(len(plan), 'epoch')} ({listed}) and their {_plural(sum(map(_row_count, plan)), 'row')}?"
-        )
-        if not console.confirm(question):
-            console.info("Aborted — no changes were made.")
-            return EXIT_OK
+    listed = ", ".join(e.name for e in plan)
+    rows = _plural(sum(map(_row_count, plan)), "row")
+    question = f"Delete {_plural(len(plan), 'epoch')} ({listed}) and their {rows}?"
+    if not _confirmed(args, "delete-epoch", question):
+        console.info("Aborted — no changes were made.")
+        return EXIT_OK
     deleted = epochs.delete(connection, [e.name for e in plan])
     if args.format == "json":
         console.emit_json([_epoch_json(e) for e in deleted])
@@ -503,7 +794,7 @@ def _timewalk(args: argparse.Namespace, connection: Connection) -> int:
     try:
         result = timewalking.timewalk(connection, scratch, args.version, changesets=changesets)
     except TimewalkFailed as exc:  # before main's CavernsError path: a replay failure is a finding, not usage
-        console.error(f"Step failed: {exc.label} (ledger version {exc.version})\n{exc.reason}")
+        _step_failed(exc.label, exc.version, exc.reason)
         console.warning("The scratch database is left as the failure left it.")
         return EXIT_FINDING
     finally:

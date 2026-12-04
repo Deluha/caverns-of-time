@@ -12,9 +12,10 @@ from typing import Any
 import pytest
 from psycopg.conninfo import make_conninfo
 
+import caverns_of_time
 from caverns_of_time import chromie, console, epochs, nozdormu
 from caverns_of_time.nozdormu import Changeset, Step
-from tests.conftest import LATER, record_row, timeline
+from tests.conftest import DUMP, LATER, record_row, timeline, write_dump
 
 # --- resolve_dsn -------------------------------------------------------------------------
 
@@ -43,6 +44,16 @@ def test_main_without_a_command_is_a_usage_error() -> None:
     with pytest.raises(SystemExit) as raised:
         chromie.main([])
     assert raised.value.code == chromie.EXIT_USAGE == 2
+
+
+def test_version_prints_the_version_and_exits_0_without_a_connection(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(chromie.ENV_DSN, raising=False)
+    with pytest.raises(SystemExit) as raised:
+        chromie.main(["--version"])
+    assert raised.value.code == 0
+    assert capsys.readouterr().out == f"chromie {caverns_of_time.__version__}\n"
 
 
 # --- console -----------------------------------------------------------------------------
@@ -226,6 +237,52 @@ def test_log_without_an_installed_ledger_is_a_usage_error(
     code, out, err = _run(capsys, "log", "--dsn", db_dsn)
     assert (code, out) == (chromie.EXIT_USAGE, "")
     assert "call install()" in err
+
+
+OWN_LABELS = [
+    "ledger", "fingerprint", "epochs", "privileges", "fingerprint_server",
+    "acknowledgement", "drift", "archive", "schema_dump",
+]  # fmt: skip
+
+
+def test_install_creates_the_ledger_then_says_it_is_up_to_date(
+    ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = _run(capsys, "install", "--dsn", db_dsn)
+    lines = out.splitlines()
+    assert (code, err) == (0, "")
+    assert lines[0].split() == ["VERSION", "LABEL", "OUTCOME"]
+    assert [line.split() for line in lines[1:-1]] == [
+        [str(n), label, "applied"] for n, label in enumerate(OWN_LABELS, start=1)
+    ]
+    assert lines[-1] == "✅ Install complete — 9 own steps recorded."
+    assert [e.label for e in nozdormu.history(ledger_conn, changeset="caverns", limit=None)] == OWN_LABELS[::-1]
+    assert _run(capsys, "install", "--dsn", db_dsn) == (0, "ℹ️ Nothing to install — the ledger is up to date.\n", "")
+
+
+def test_install_json_lists_the_rows_written_then_an_empty_list(
+    ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = _run(capsys, "install", "--dsn", db_dsn, "--format", "json")
+    rows = json.loads(out)
+    assert (code, err) == (0, "")
+    assert [row["label"] for row in rows] == OWN_LABELS
+    assert re.search(r"[+-]\d\d:\d\d$", rows[0]["recorded_at"])
+    code, out, _ = _run(capsys, "install", "--dsn", db_dsn, "--format", "json")
+    assert (code, json.loads(out)) == (0, [])
+
+
+def test_install_on_a_read_only_session_is_refused_with_exit_2(
+    ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    read_only = make_conninfo(db_dsn, options="-c default_transaction_read_only=on")
+    code, out, err = _run(capsys, "install", "--dsn", read_only)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "read-only" in err
+    with ledger_conn.cursor() as cursor:
+        cursor.execute("SELECT to_regclass('caverns.ledger')")
+        assert cursor.fetchone() == (None,)
+    ledger_conn.rollback()
 
 
 def _installed_and_applied(conn: Any, directory: Path) -> Changeset:
@@ -1724,3 +1781,402 @@ def test_show_refuses_a_version_that_is_not_a_positive_integer(version: str) -> 
     with pytest.raises(SystemExit) as raised:
         chromie.main(["show", version])
     assert raised.value.code == chromie.EXIT_USAGE
+
+
+# --- apply -------------------------------------------------------------------------------
+
+
+def _apply(
+    capsys: pytest.CaptureFixture[str], db_dsn: str, directory: Path, *argv: str, yes: bool = True
+) -> tuple[int, str, str]:
+    return _run(capsys, "apply", str(directory), "--dsn", db_dsn, *(["--yes"] if yes else []), *argv)
+
+
+def _ledger_count(conn: Any) -> int:
+    conn.rollback()
+    return len(nozdormu.history(conn, limit=None))
+
+
+def test_apply_runs_the_pending_steps_then_says_there_is_nothing_to_apply(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    code, out, err = _apply(capsys, db_dsn, directory)
+    lines = out.splitlines()
+    assert (code, err) == (0, "")
+    assert lines[0].split() == ["LABEL", "STATUS", "VERSION", "RISK", "ACTION"]
+    assert [line.split() for line in lines[1:3]] == [
+        ["1_schema", "pending", "-", "safe", "run"],
+        ["2_table", "pending", "-", "safe", "run"],
+    ]
+    assert lines[3].split() == ["VERSION", "LABEL", "OUTCOME"]
+    assert [line.split() for line in lines[4:6]] == [["10", "1_schema", "applied"], ["11", "2_table", "applied"]]
+    assert lines[-1] == "✅ Apply complete — 2 steps recorded for changeset app."
+    expected = (0, "ℹ️ Nothing to apply — every step of changeset app is applied.\n", "")
+    assert _apply(capsys, db_dsn, directory) == expected
+
+
+def test_apply_dry_run_shows_the_plan_and_writes_nothing(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    before = _ledger_count(ledger_conn)
+    code, out, err = _apply(capsys, db_dsn, directory, "--dry-run", yes=False)
+    lines = out.splitlines()
+    assert (code, err) == (0, "")
+    assert lines[0].split() == ["LABEL", "STATUS", "VERSION", "RISK", "ACTION"]
+    assert lines[1].split()[-1] == "run"
+    assert lines[-1] == "ℹ️ Dry run — nothing applied."
+    assert _ledger_count(ledger_conn) == before
+
+
+def test_apply_unattended_without_yes_is_a_usage_error(
+    ledger_conn: Any,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    before = _ledger_count(ledger_conn)
+    monkeypatch.setattr(console, "interactive", lambda: False)
+    code, _, err = _apply(capsys, db_dsn, directory, yes=False)
+    assert (code, err) == (chromie.EXIT_USAGE, "❌ apply needs --yes when not run interactively\n")
+    assert _ledger_count(ledger_conn) == before
+
+
+@pytest.mark.parametrize(("answer", "applies"), [("y\n", True), ("n\n", False), ("", False)])
+def test_apply_interactive_asks_and_declining_writes_nothing(
+    answer: str,
+    applies: bool,
+    ledger_conn: Any,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    before = _ledger_count(ledger_conn)
+    monkeypatch.setattr(console, "interactive", lambda: True)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(answer))
+    code, out, err = _apply(capsys, db_dsn, directory, yes=False)
+    assert (code, err) == (0, "Apply 2 steps of changeset app? [y/N] ")
+    assert ("Apply complete" in out) is applies
+    assert ("Aborted — no changes were made." in out) is not applies
+    assert _ledger_count(ledger_conn) == before + (2 if applies else 0)
+
+
+def test_apply_without_an_installed_ledger_names_chromie_install(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = _apply(capsys, db_dsn, _changeset_directory(tmp_path))
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "chromie install" in err
+
+
+def test_apply_guard_refusal_names_acknowledge_and_the_flag_lets_the_step_run(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    _installed_and_applied(ledger_conn, directory)
+    _write_steps(directory, {"3_drop.sql": "DROP TABLE nozdormu_test.t"})
+    code, _, err = _apply(capsys, db_dsn, directory)
+    assert code == chromie.EXIT_USAGE
+    assert "Murozond refuses" in err and "--acknowledge LABEL" in err
+    code, out, err = _apply(capsys, db_dsn, directory, "--acknowledge", "3_drop")
+    assert code == 0
+    assert "✅ Apply complete — 1 step recorded for changeset app." in out
+
+
+def test_apply_conflict_names_reapply_and_accept_and_accept_records_it(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    _installed_and_applied(ledger_conn, directory)
+    _write_steps(directory, {"2_table.sql": "CREATE TABLE nozdormu_test.t (id int, x int)"})
+    code, _, err = _apply(capsys, db_dsn, directory)
+    assert code == chromie.EXIT_USAGE
+    assert "2_table (conflict)" in err and "--reapply LABEL" in err and "--accept LABEL" in err
+    code, out, _ = _apply(capsys, db_dsn, directory, "--dry-run", "--accept", "2_table")
+    assert code == 0 and out.splitlines()[2].split()[-1] == "accept"
+    code, out, _ = _apply(capsys, db_dsn, directory, "--accept", "2_table")
+    assert code == 0 and out.splitlines()[-2].split()[1:] == ["2_table", "accepted"]
+    assert nozdormu.history(ledger_conn, limit=1)[0].outcome == "accepted"
+
+
+def test_apply_dry_run_marks_a_step_that_would_be_refused(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    _installed_and_applied(ledger_conn, directory)
+    _write_steps(directory, {"2_table.sql": "CREATE TABLE nozdormu_test.t (id int, x int)"})
+    code, out, _ = _apply(capsys, db_dsn, directory, "--dry-run")
+    assert code == 0 and out.splitlines()[2].split()[-1] == "refused"
+
+
+def test_apply_a_failing_step_exits_1_with_the_database_error(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    _write_steps(directory, {"2_table.sql": f"{STEP_FILES['2_table.sql']};\n{STEP_FILES['2_table.sql']}"})
+    code, out, err = _apply(capsys, db_dsn, directory)
+    assert code == chromie.EXIT_FINDING, err
+    assert '❌ Step failed: 2_table (ledger version 11)\n42P07: relation "t" already exists\n' in err
+    assert nozdormu.history(ledger_conn, limit=1)[0].outcome == "failed"
+
+
+def test_apply_accepts_a_zero_lock_timeout_and_refuses_a_negative_one(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    code, out, _ = _apply(capsys, db_dsn, directory, "--lock-timeout", "0")
+    assert code == 0 and "Apply complete" in out
+    with pytest.raises(SystemExit) as raised:
+        chromie.main(["apply", str(directory), "--lock-timeout", "-1"])
+    assert raised.value.code == chromie.EXIT_USAGE
+
+
+def test_apply_json_prints_the_rows_written_and_the_plan_of_a_dry_run(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    code, out, _ = _apply(capsys, db_dsn, directory, "--dry-run", "--format", "json")
+    plan = json.loads(out)
+    assert code == 0 and plan["changeset"] == "app"
+    assert [(s["label"], s["action"]) for s in plan["steps"]] == [("1_schema", "run"), ("2_table", "run")]
+    code, out, _ = _apply(capsys, db_dsn, directory, "--format", "json")
+    result = json.loads(out)
+    assert code == 0 and result["changeset"] == "app"
+    assert [row["label"] for row in result["written"]] == ["1_schema", "2_table"]
+    code, out, _ = _apply(capsys, db_dsn, directory, "--format", "json")
+    assert (code, json.loads(out)) == (0, {"changeset": "app", "written": []})
+
+
+def test_apply_drift_refusal_names_on_drift_warn_and_the_flag_proceeds(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    _installed_and_applied(ledger_conn, directory)
+    _out_of_band(ledger_conn, ADD_COLUMN)
+    _write_steps(directory, {"3_more.sql": "CREATE TABLE nozdormu_test.u (id int)"})
+    code, _, err = _apply(capsys, db_dsn, directory)
+    assert code == chromie.EXIT_USAGE
+    assert "differs from the fingerprint" in err and "--on-drift warn" in err
+    code, out, _ = _apply(capsys, db_dsn, directory, "--on-drift", "warn")
+    assert code == 0 and "✅ Apply complete — 1 step recorded for changeset app." in out
+
+
+def test_apply_a_flag_that_does_not_fit_a_step_is_refused_with_the_librarys_hint(
+    ledger_conn: Any,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    monkeypatch.setattr(console, "interactive", lambda: False)
+    code, out, _ = _apply(capsys, db_dsn, directory, "--dry-run", "--accept", "1_schema")
+    assert code == 0 and out.splitlines()[1].split()[-1] == "refused"
+    code, _, err = _apply(capsys, db_dsn, directory, "--accept", "1_schema", yes=False)
+    assert code == chromie.EXIT_USAGE and "--yes" not in err
+    _write_steps(directory, {"1_schema.check.sql": "SELECT true"})  # present without a ledger row: unknown
+    code, out, _ = _apply(capsys, db_dsn, directory, "--dry-run", "--reapply", "1_schema")
+    assert code == 0 and out.splitlines()[1].split()[-2:] == ["safe", "refused"]
+
+
+def test_apply_unattended_without_yes_on_a_conflict_names_the_flags_not_yes(
+    ledger_conn: Any,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    _installed_and_applied(ledger_conn, directory)
+    _write_steps(directory, {"2_table.sql": "CREATE TABLE nozdormu_test.t (id int, x int)"})
+    monkeypatch.setattr(console, "interactive", lambda: False)
+    code, _, err = _apply(capsys, db_dsn, directory, yes=False)
+    assert code == chromie.EXIT_USAGE and "--reapply LABEL" in err and "--yes" not in err
+
+
+def test_apply_with_every_step_applied_still_validates_the_labels(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    _installed_and_applied(ledger_conn, directory)
+    code, out, err = _apply(capsys, db_dsn, directory, "--acknowledge", "typo")
+    assert code == chromie.EXIT_USAGE and out == "" and "typo" in err
+
+
+def _baseline(
+    capsys: pytest.CaptureFixture[str], db_dsn: str, directory: Path, *argv: str, yes: bool = True
+) -> tuple[int, str, str]:
+    return _run(capsys, "baseline", str(directory), "--dsn", db_dsn, *(["--yes"] if yes else []), *argv)
+
+
+def test_baseline_records_every_step_and_status_then_shows_them_applied(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    first = _ledger_count(ledger_conn) + 1
+    code, out, err = _baseline(capsys, db_dsn, directory)
+    lines = out.splitlines()
+    assert (code, err) == (0, "")
+    assert [line.split() for line in lines[1:3]] == [
+        [str(first), "1_schema", "baseline"],
+        [str(first + 1), "2_table", "baseline"],
+    ]
+    assert lines[-1] == (
+        f"✅ Baseline complete — changeset app recorded through step 2_table (ledger versions {first}–{first + 1};"
+        " schemas: every schema but pg_*, information_schema and caverns)."
+    )
+    code, out, _ = _run(capsys, "status", str(directory), "--dsn", db_dsn)
+    assert code == 0 and out.count("  applied  ") == 2
+
+
+def test_baseline_through_records_a_prefix_and_later_steps_stay_pending(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    code, out, err = _baseline(capsys, db_dsn, directory, "--through", "1_schema")
+    assert (code, err) == (0, "")
+    assert "recorded through step 1_schema (ledger version " in out
+    code, out, _ = _run(capsys, "status", str(directory), "--dsn", db_dsn)
+    assert code == chromie.EXIT_FINDING
+    assert [line.split()[:2] for line in out.splitlines()[1:3]] == [["1_schema", "applied"], ["2_table", "pending"]]
+
+
+def test_baseline_ignores_a_check_that_errors_on_a_step_past_through(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    _write_steps(directory, {"2_table.check.sql": "SELECT true FROM nozdormu_test.missing"})
+    nozdormu.install(ledger_conn)
+    code, _, err = _baseline(capsys, db_dsn, directory, "--through", "1_schema")
+    assert (code, err) == (0, "")
+
+
+def test_baseline_through_an_unknown_step_is_a_usage_error(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    nozdormu.install(ledger_conn)
+    code, out, err = _baseline(capsys, db_dsn, _changeset_directory(tmp_path), "--through", "nope")
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert "no step 'nope'" in err
+
+
+def test_baseline_names_its_schemas_and_refuses_a_missing_one(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    code, out, err = _baseline(capsys, db_dsn, directory, "--schema", "no_such_schema")
+    assert (code, out) == (chromie.EXIT_USAGE, "") and "no_such_schema" in err
+    ledger_conn.rollback()
+    code, out, _ = _baseline(capsys, db_dsn, directory, "--schema", "public", "--schema", "caverns_not")
+    assert code == chromie.EXIT_USAGE
+    code, out, err = _baseline(capsys, db_dsn, directory, "--schema", "public")
+    assert (code, err) == (0, "") and out.splitlines()[-1].endswith("; schemas: public).")
+
+
+def test_baseline_dry_run_lists_steps_and_schemas_and_writes_nothing(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    before = _ledger_count(ledger_conn)
+    code, out, err = _baseline(capsys, db_dsn, directory, "--dry-run", "--schema", "public", yes=False)
+    assert (code, err) == (0, "")
+    assert out.splitlines() == [
+        "ℹ️ Would record 2 steps of changeset app: 1_schema, 2_table",
+        "ℹ️ Schemas watched: public",
+        "ℹ️ Dry run — nothing recorded.",
+    ]
+    assert _ledger_count(ledger_conn) == before
+
+
+def test_baseline_json_of_a_run_and_of_a_dry_run(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    code, out, _ = _baseline(capsys, db_dsn, directory, "--dry-run", "--format", "json")
+    assert (code, json.loads(out)) == (
+        0,
+        {"changeset": "app", "steps": ["1_schema", "2_table"], "schemas": None, "dump": None},
+    )
+    code, out, _ = _baseline(capsys, db_dsn, directory, "--format", "json")
+    payload = json.loads(out)
+    assert code == 0 and payload["changeset"] == "app"
+    assert [(e["label"], e["outcome"]) for e in payload["written"]] == [
+        ("1_schema", "baseline"),
+        ("2_table", "baseline"),
+    ]
+
+
+def test_a_second_baseline_is_refused(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    assert _baseline(capsys, db_dsn, directory)[0] == 0
+    code, out, err = _baseline(capsys, db_dsn, directory)
+    assert (code, out) == (chromie.EXIT_USAGE, "") and "already has ledger rows" in err
+
+
+def test_baseline_unattended_without_yes_is_a_usage_error_and_declining_aborts(
+    ledger_conn: Any,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    before = _ledger_count(ledger_conn)
+    monkeypatch.setattr(console, "interactive", lambda: False)
+    code, _, err = _baseline(capsys, db_dsn, directory, yes=False)
+    assert (code, err) == (chromie.EXIT_USAGE, "❌ baseline needs --yes when not run interactively\n")
+    monkeypatch.setattr(console, "interactive", lambda: True)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("n\n"))
+    code, out, err = _baseline(capsys, db_dsn, directory, "--through", "1_schema", yes=False)
+    assert (code, out) == (0, "ℹ️ Aborted — no changes were made.\n")
+    assert "Record 1 step of changeset app through step 1_schema as already applied" in err
+    assert err.rstrip().endswith("A baseline cannot be undone. [y/N]")
+    assert _ledger_count(ledger_conn) == before
+
+
+def test_baseline_without_an_installed_ledger_names_chromie_install(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = _baseline(capsys, db_dsn, _changeset_directory(tmp_path))
+    assert (code, out) == (chromie.EXIT_USAGE, "") and "chromie install" in err
+
+
+def test_baseline_keeps_a_valid_dump_and_refuses_one_with_data(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    bad = write_dump(tmp_path, DUMP + "INSERT INTO nozdormu_test.users VALUES (1, 'x');\n")
+    code, out, _ = _baseline(capsys, db_dsn, directory, "--dump", str(bad))
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    ledger_conn.rollback()
+    (tmp_path / "good").mkdir()
+    good = write_dump(tmp_path / "good", DUMP)
+    code, out, err = _baseline(capsys, db_dsn, directory, "--dump", str(good))
+    assert (code, err) == (0, "")
+    ledger_conn.rollback()
+    with ledger_conn.cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM caverns.schema_dump")
+        assert cursor.fetchone() == (1,)
