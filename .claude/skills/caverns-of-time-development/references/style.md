@@ -54,6 +54,13 @@ Comments explain **why**, not **what**.
 | `--dry-run` | report what would change, write nothing |
 | `--yes` | skip the confirmation (required unattended) |
 | `--format` | output format |
+| `--reapply` | a step label to run again and record (repeatable); `apply` only |
+| `--accept` | a step label to record as accepted without running it (repeatable); `apply` only |
+| `--acknowledge` | a step label Murozond flags, to run anyway (repeatable); `apply` only |
+| `--on-drift` | `refuse` or `warn` when the live schema differs from the last fingerprint; `apply` only |
+| `--lock-timeout` | seconds a step waits for a lock (0: the session's own); `apply` only |
+| `--through` | the last step label a baseline records; `baseline` only |
+| `--dump` | a plain-format, schema-only `pg_dump` FILE kept with the baseline; `baseline` only |
 
 - Help text is a lower-case fragment without a full stop.
 - A destructive subcommand asks for confirmation interactively (default no) and requires `--yes`
