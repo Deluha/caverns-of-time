@@ -48,7 +48,7 @@ Enforced: C3 (formatted string passed straight to `execute`), review for indirec
 
 `tests/` is the only test location. No planning, progress, notes or decision markdown: the permanent
 docs are the root `README.md`, `ROADMAP.md`, `RELEASE_NOTES.md`, `CONTRIBUTING.md`, `SECURITY.md`,
-`ADOPTING.md`, `CLAUDE.md`, one `README.md` per code directory and the files under `.claude/`. Scratch scripts and
+`ADOPTING.md`, `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/bug_report.md`, `CLAUDE.md`, one `README.md` per code directory and the files under `.claude/`. Scratch scripts and
 notes go to the session scratchpad and are never committed.
 
 Enforced: C4.
