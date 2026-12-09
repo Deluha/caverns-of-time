@@ -11,10 +11,23 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 
-__all__ = ["confirm", "emit_json", "error", "info", "interactive", "success", "table", "text", "warning"]
+__all__ = [
+    "JSON_SCHEMA_VERSION",
+    "confirm",
+    "emit_json",
+    "error",
+    "info",
+    "interactive",
+    "success",
+    "table",
+    "text",
+    "warning",
+]
 
+# The layout of every JSON document `chromie` prints: an added key keeps it, any other change bumps it.
+JSON_SCHEMA_VERSION = 1
 _GAP = "  "
 _NONE_CELL = "-"
 
@@ -77,6 +90,6 @@ def table(headers: Sequence[str] | None, rows: Sequence[Sequence[object]], *, ri
         print(_GAP.join(padded).rstrip())
 
 
-def emit_json(value: object) -> None:
-    """Print `value` as indented JSON on stdout; values JSON cannot encode are written as text."""
-    print(json.dumps(value, indent=2, default=str))
+def emit_json(document: Mapping[str, object]) -> None:
+    """Print `document` as indented JSON on stdout, `schema_version` first; values JSON cannot encode become text."""
+    print(json.dumps({"schema_version": JSON_SCHEMA_VERSION, **document}, indent=2, default=str))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from dataclasses import fields
 from datetime import UTC, datetime
@@ -543,3 +544,7 @@ def test_the_sqlstate_is_read_from_either_drivers_attribute() -> None:
 @pytest.mark.parametrize("error", [ValueError("x"), _CodedError(sqlstate=""), _CodedError(sqlstate=5)])
 def test_an_error_without_a_text_sqlstate_has_none(error: BaseException) -> None:
     assert _connection.sqlstate(error) is None
+
+
+def test_the_package_logger_has_a_null_handler() -> None:
+    assert any(isinstance(h, logging.NullHandler) for h in logging.getLogger("caverns_of_time").handlers)

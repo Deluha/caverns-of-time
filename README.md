@@ -58,6 +58,27 @@ skill under `.claude/skills/` routes each task to its one authoritative file. `C
 setup, the QA gates and the PR flow. The process is ported from an existing project and adapted to this
 library.
 
+## Stability
+
+The public surface is what `caverns_of_time/README.md` documents: each component's exports, the CLI's commands,
+flags, exit codes, text layout and JSON output, the ledger schema and checksum, and the epoch table layout.
+Known gaps: its "Known limitations".
+
+| Promise | Rule |
+|---|---|
+| 0.x patch release | Never breaks the public surface |
+| Breaking change | Only in a minor release, with an Upgrade section in `RELEASE_NOTES.md` |
+| Deprecation | Warns (`DeprecationWarning`, or a CLI warning on stderr) for at least one minor release first |
+| Ledger or checksum change | Ships as a new step of Caverns' own ledger; recorded history is never invalidated |
+| JSON documents | Carry `schema_version`; an added key is not a breaking change |
+
+## Supported versions
+
+| Component | Version |
+|---|---|
+| Python | 3.11 to 3.15, tested in CI |
+| PostgreSQL | 18 is the tested version; other versions are untested |
+
 ## Release & versioning
 
 The version is stated once, in `pyproject.toml`. `RELEASE_NOTES.md` records what shipped; `ROADMAP.md`

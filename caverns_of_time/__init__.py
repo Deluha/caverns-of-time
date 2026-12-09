@@ -8,9 +8,13 @@ destructive-change classifier), Timewalking (`caverns_of_time.timewalking`, the 
 scratch database) and the shared exceptions (`caverns_of_time.errors`).
 """
 
+import logging
 from importlib.metadata import PackageNotFoundError, version
 
 try:
     __version__ = version("caverns-of-time")
 except PackageNotFoundError:  # a bare checkout that was never installed
     __version__ = "0+unknown"
+
+# A library attaches no output of its own: silent until the application configures logging.
+logging.getLogger(__name__).addHandler(logging.NullHandler())

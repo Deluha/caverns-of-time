@@ -106,11 +106,12 @@ def test_text_writes_the_value_as_it_is_ending_in_one_newline(
 
 
 def test_emit_json_round_trips(capsys: pytest.CaptureFixture[str]) -> None:
-    value = {"a": [1, 2], "b": None}
-    console.emit_json(value)
+    document = {"a": [1, 2], "b": None}
+    console.emit_json(document)
     out = capsys.readouterr().out
     assert out.endswith("\n")
-    assert json.loads(out) == value
+    assert json.loads(out) == {"schema_version": 1, **document}
+    assert next(iter(json.loads(out))) == "schema_version"
 
 
 @pytest.mark.parametrize("answer", ["y\n", "YES\n", " Yes \n", "y"])
@@ -170,6 +171,20 @@ def _run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]
     code = chromie.main(list(argv))
     captured = capsys.readouterr()
     return code, captured.out, captured.err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [("log",), ("epochs",), ("status", "{dir}"), ("apply", "{dir}", "--dry-run", "--yes")],
+    ids=lambda argv: argv[0],
+)
+def test_every_json_document_is_an_object_with_the_schema_version(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    _, out, _ = _run(capsys, *(a.format(dir=directory) for a in argv), "--dsn", db_dsn, "--format", "json")
+    assert json.loads(out)["schema_version"] == 1
 
 
 def test_main_without_a_connection_string_is_a_usage_error(
@@ -264,12 +279,12 @@ def test_install_json_lists_the_rows_written_then_an_empty_list(
     ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     code, out, err = _run(capsys, "install", "--dsn", db_dsn, "--format", "json")
-    rows = json.loads(out)
+    rows = json.loads(out)["rows"]
     assert (code, err) == (0, "")
     assert [row["label"] for row in rows] == OWN_LABELS
     assert re.search(r"[+-]\d\d:\d\d$", rows[0]["recorded_at"])
     code, out, _ = _run(capsys, "install", "--dsn", db_dsn, "--format", "json")
-    assert (code, json.loads(out)) == (0, [])
+    assert (code, json.loads(out)) == (0, {"schema_version": 1, "rows": []})
 
 
 def test_install_on_a_read_only_session_is_refused_with_exit_2(
@@ -301,7 +316,7 @@ def test_log_of_a_ledger_without_rows_says_so(
     ledger_conn.commit()
     assert _run(capsys, "log", "--dsn", db_dsn) == (0, "ℹ️ Nothing to show — the ledger is empty.\n", "")
     code, out, _ = _run(capsys, "log", "--dsn", db_dsn, "--format", "json")
-    assert (code, json.loads(out)) == (0, [])
+    assert (code, json.loads(out)) == (0, {"schema_version": 1, "rows": []})
 
 
 def test_log_shows_the_ledger_newest_first(
@@ -347,7 +362,7 @@ def test_log_json_has_every_ledger_field(
 ) -> None:
     _installed_and_applied(ledger_conn, _changeset_directory(tmp_path))
     code, out, err = _run(capsys, "log", "--dsn", db_dsn, "--format", "json", "--limit", "2")
-    rows = json.loads(out)
+    rows = json.loads(out)["rows"]
     assert (code, err) == (0, "")
     assert [row["version"] for row in rows] == [11, 10]
     assert set(rows[0]) == {
@@ -405,6 +420,7 @@ def test_status_json_shape(ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys
     code, out, err = _run(capsys, "status", str(directory), "--dsn", db_dsn, "--format", "json")
     assert (code, err) == (chromie.EXIT_FINDING, "")
     assert json.loads(out) == {
+        "schema_version": 1,
         "changeset": "app",
         "steps": [
             {"label": "1_schema", "status": "applied", "version": 10, "risk": "safe", "findings": []},
@@ -659,6 +675,7 @@ def test_drift_json_of_a_clean_database(
     code, out, err = _run(capsys, "drift", "--dsn", db_dsn, "--format", "json", "--schema", "nozdormu_test")
     assert (code, err) == (0, "")
     assert json.loads(out) == {
+        "schema_version": 1,
         "fingerprint_version": 11,
         "schemas": ["nozdormu_test"],
         "differences": [],
@@ -678,6 +695,7 @@ def test_drift_json_of_a_drifted_database(
     )
     assert (code, err) == (chromie.EXIT_FINDING, "")
     assert json.loads(out) == {
+        "schema_version": 1,
         "fingerprint_version": 11,
         "schemas": ["nozdormu_test"],
         "differences": [
@@ -812,6 +830,7 @@ def test_as_of_json_shape(ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureF
     code, out, err = _run(capsys, "as-of", "run-42", "nozdormu_test.users", "--dsn", db_dsn, "--format", "json")
     assert (code, err) == (0, "")
     assert json.loads(out) == {
+        "schema_version": 1,
         "epoch": "run-42",
         "ledger_version": taken.ledger_version,
         "taken_at": taken.taken_at.isoformat(),
@@ -1041,6 +1060,7 @@ def test_diff_json_shape(ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFi
     code, out, err = _run(capsys, "diff", "run-1", "run-2", "--dsn", db_dsn, "--format", "json")
     assert (code, err) == (chromie.EXIT_FINDING, "")
     assert json.loads(out) == {
+        "schema_version": 1,
         "old": {"epoch": "run-1", "ledger_version": first.ledger_version},
         "new": {"epoch": "run-2", "ledger_version": second.ledger_version},
         "tables": [
@@ -1080,6 +1100,7 @@ def test_diff_json_of_identical_epochs_succeeds(
     code, out, err = _run(capsys, "diff", "run-1", "run-2", "--dsn", db_dsn, "--format", "json")
     assert (code, err) == (0, "")
     assert json.loads(out) == {
+        "schema_version": 1,
         "old": {"epoch": "run-1", "ledger_version": first.ledger_version},
         "new": {"epoch": "run-2", "ledger_version": second.ledger_version},
         "tables": [],
@@ -1174,7 +1195,7 @@ def test_epochs_json_shape(ledger_conn: Any, db_dsn: str, capsys: pytest.Capture
     (deleted,) = epochs.delete(ledger_conn, ["run-1"])
     code, out, err = _run(capsys, "epochs", "--dsn", db_dsn, "--format", "json")
     assert (code, err) == (0, "")
-    newest, oldest = json.loads(out)
+    newest, oldest = json.loads(out)["epochs"]
     assert newest == {
         "epoch": run2.epoch,
         "name": "run-2",
@@ -1206,9 +1227,9 @@ def test_epochs_json_shape(ledger_conn: Any, db_dsn: str, capsys: pytest.Capture
 def test_epochs_limit(ledger_conn: Any, db_dsn: str, capsys: pytest.CaptureFixture[str]) -> None:
     _three_epochs_of_users(ledger_conn)
     code, out, _ = _run(capsys, "epochs", "--dsn", db_dsn, "--limit", "2", "--format", "json")
-    assert (code, [e["name"] for e in json.loads(out)]) == (0, ["run-3", "run-2"])
+    assert (code, [e["name"] for e in json.loads(out)["epochs"]]) == (0, ["run-3", "run-2"])
     code, out, _ = _run(capsys, "epochs", "--dsn", db_dsn, "--limit", "0", "--format", "json")
-    assert [e["name"] for e in json.loads(out)] == ["run-3", "run-2", "run-1"]
+    assert [e["name"] for e in json.loads(out)["epochs"]] == ["run-3", "run-2", "run-1"]
 
 
 def test_epochs_with_none_says_so_and_json_is_an_empty_list(
@@ -1216,7 +1237,11 @@ def test_epochs_with_none_says_so_and_json_is_an_empty_list(
 ) -> None:
     nozdormu.install(ledger_conn)
     assert _run(capsys, "epochs", "--dsn", db_dsn) == (0, "ℹ️ Nothing to show — no epoch is recorded.\n", "")
-    assert _run(capsys, "epochs", "--dsn", db_dsn, "--format", "json") == (0, "[]\n", "")
+    assert _run(capsys, "epochs", "--dsn", db_dsn, "--format", "json") == (
+        0,
+        '{\n  "schema_version": 1,\n  "epochs": []\n}\n',
+        "",
+    )
 
 
 def test_epochs_without_an_installed_ledger_is_a_usage_error(
@@ -1243,7 +1268,7 @@ def test_delete_epoch_json_lists_the_deleted_epochs(
     _three_epochs_of_users(ledger_conn)
     code, out, err = _run(capsys, "delete-epoch", "run-2", "run-2", "--yes", "--dsn", db_dsn, "--format", "json")
     assert (code, err) == (0, "")
-    (deleted,) = json.loads(out)
+    (deleted,) = json.loads(out)["epochs"]
     assert deleted["name"] == "run-2"
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT.*[+-]\d\d:\d\d", deleted["deleted_at"])
     assert deleted["tables"][0]["row_count"] == 2
@@ -1262,7 +1287,7 @@ def test_delete_epoch_dry_run_deletes_nothing(
     assert last == "ℹ️ Dry run — nothing deleted."
     code, out, err = _run(capsys, "delete-epoch", "run-1", "--dry-run", "--yes", "--dsn", db_dsn, "--format", "json")
     assert (code, err) == (0, "")
-    (planned,) = json.loads(out)
+    (planned,) = json.loads(out)["epochs"]
     assert (planned["name"], planned["deleted_at"]) == ("run-1", None)
     assert _kept_rows(ledger_conn) == [("run-1", 2), ("run-2", 2), ("run-3", 2)]
     assert _query_count(ledger_conn) == 0
@@ -1453,6 +1478,7 @@ def test_timewalk_json_shape(
     code, out, err = _timewalk(capsys, versions[-1], db_dsn, scratch_dsn, "--format", "json")
     assert (code, err) == (chromie.EXIT_OK, "")
     assert json.loads(out) == {
+        "schema_version": 1,
         "version": versions[-1],
         "dump_version": base,
         "replayed": [
@@ -1709,8 +1735,9 @@ def test_show_json_shape(ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: 
     code, out, err = _show(capsys, versions[0], db_dsn, "--format", "json")
     assert (code, err) == (chromie.EXIT_OK, "")
     shown = json.loads(out)
-    assert list(shown) == ["version", "changeset", "label", "checksum", "outcome", "source", "sql"]
+    assert list(shown) == ["schema_version", "version", "changeset", "label", "checksum", "outcome", "source", "sql"]
     assert shown == {
+        "schema_version": 1,
         "version": versions[0],
         "changeset": "app_later",
         "label": "email",
@@ -1956,7 +1983,7 @@ def test_apply_json_prints_the_rows_written_and_the_plan_of_a_dry_run(
     assert code == 0 and result["changeset"] == "app"
     assert [row["label"] for row in result["written"]] == ["1_schema", "2_table"]
     code, out, _ = _apply(capsys, db_dsn, directory, "--format", "json")
-    assert (code, json.loads(out)) == (0, {"changeset": "app", "written": []})
+    assert (code, json.loads(out)) == (0, {"schema_version": 1, "changeset": "app", "written": []})
 
 
 def test_apply_drift_refusal_names_on_drift_warn_and_the_flag_proceeds(
@@ -2113,7 +2140,7 @@ def test_baseline_json_of_a_run_and_of_a_dry_run(
     code, out, _ = _baseline(capsys, db_dsn, directory, "--dry-run", "--format", "json")
     assert (code, json.loads(out)) == (
         0,
-        {"changeset": "app", "steps": ["1_schema", "2_table"], "schemas": None, "dump": None},
+        {"schema_version": 1, "changeset": "app", "steps": ["1_schema", "2_table"], "schemas": None, "dump": None},
     )
     code, out, _ = _baseline(capsys, db_dsn, directory, "--format", "json")
     payload = json.loads(out)
