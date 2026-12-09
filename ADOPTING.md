@@ -81,10 +81,10 @@ def to_changeset(name: str, steps: list[tuple[str, str, str | None]]) -> nozdorm
 
 def run(conn: nozdormu.Connection, steps: list[tuple[str, str, str | None]]) -> None:
     changeset = to_changeset("app", steps)
-    nozdormu.install(conn)                    # once, as the schema's owner
-    for status in nozdormu.preflight(conn, changeset):   # writes nothing
+    nozdormu.install(conn)  # once, as the schema's owner
+    for status in nozdormu.preflight(conn, changeset):  # writes nothing
         print(status.step.label, status.status.value)
-    nozdormu.apply(conn, changeset)           # refuses on drift, conflict and risky SQL unless told otherwise
+    nozdormu.apply(conn, changeset)  # refuses on drift, conflict and risky SQL unless told otherwise
 ```
 
 `apply(conn, changeset, *, reapply=(), accept=(), acknowledge=(), on_drift="refuse", lock_timeout=5.0)`: the
