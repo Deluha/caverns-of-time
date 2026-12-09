@@ -385,7 +385,7 @@ Sign-off decisions (owner, 2026-12-09: A1–A10 confirmed as proposed):
 
 | # | Item | Decision |
 |---|---|---|
-| A1 | The name (R30) | `caverns-of-time` is free on the package index; `chromie` and `nozdormu` are taken there as distributions (no clash for the import paths; another distribution's `chromie` command could clash with this CLI). The names come from a game franchise; the owner checks trademark exposure. Publishing to the package index means a rename before the first upload; the new name is the owner's to give before commit 4. |
+| A1 | The name (R30) | `caverns-of-time` is free on the package index; `chromie` and `nozdormu` are taken there as distributions (no clash for the import paths; another distribution's `chromie` command could clash with this CLI). The names come from a game franchise; the owner checks trademark exposure. Owner, 2026-12-09: keep `caverns-of-time` (distribution) and `chromie` (command); no rename. |
 | A2 | Where published | The package index through trusted publishing from a protected `pypi` environment, rehearsed on the test index; the tag equals the version (`v0.1.0`); the wheel and sdist also attached to a GitHub Release. The publishers and the environment are set up by the owner. |
 | A3 | How the first consumer installs | The package index, pinned: `<name>[cli]==0.1.0`. |
 | A4 | The live baseline | The consumer owner's own run, after the consumer pull request merges: `chromie install`, `chromie baseline DIRECTORY --dump FILE --dry-run`, then the real run in a quiet window. No session of this repository touches it. |
