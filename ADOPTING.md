@@ -121,8 +121,8 @@ chromie baseline migrations --dump baseline.sql             # asks to confirm; -
 
 `apply` also takes `--reapply LABEL`, `--accept LABEL`, `--acknowledge LABEL` (repeatable), `--on-drift refuse|warn`
 and `--lock-timeout SECONDS`. Exit codes: 0 done, nothing to do, a dry run or a declined confirmation; 1 a
-finding (`apply` a step failed, `status` a step still open, `drift` a difference); 2 usage, environment or a
-refusal (`apply` refuses on drift by default).
+finding (`apply` a step failed, `status` a step still open, `drift` a difference or a disagreement); 2 usage,
+environment or a refusal (`apply` refuses on drift by default).
 
 ## Epochs (later)
 
