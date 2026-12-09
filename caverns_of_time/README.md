@@ -1036,6 +1036,9 @@ also with `--format json`):
 ## Known limitations
 
 - Caverns writes only to a primary: a standby (in recovery) and a read-only session are refused.
+- A transaction-mode pooler is unsupported: the advisory lock needs a session, so connect directly or through a
+  session-mode pooler.
+- PostgreSQL 18 is the only version tested.
 - A step that runs outside a transaction (`-- caverns:no-transaction`) cannot be rolled back, and a crash between its
   statement and its ledger row leaves the effect without a row: give it a check, so that preflight reads it as
   `unknown`.

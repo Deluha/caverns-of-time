@@ -59,4 +59,4 @@ is merged. Kick-off prompt: "Implement Phase N of `ROADMAP.md` following its Run
 - Property-based tests for the checksum and the classifier.
 
 Not planned: expand-and-contract orchestration, declarative schema diff, OpenTelemetry hooks, shell
-completion, mutation testing, a separate SBOM (R31).
+completion, mutation testing, a separate SBOM.

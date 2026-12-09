@@ -33,7 +33,7 @@ One line each; the contracts are in the pointers (`qa-and-ci.md` and `checkers.m
 | `ci-dependency-review` | Fails a PR that adds a dependency with a moderate or worse known vulnerability |
 | `release` | On a `v*` tag: build, test index, package index, GitHub Release (`qa-and-ci.md#workflows`) |
 | `ci-docs-sync` | Fails a code change in a documented area without its doc, against the PR base (`checkers.md#checker-docs-sync`) |
-| `ci-tests` | `pytest` (Python 3.11–3.15, coverage floor) against a PostgreSQL 18 service container, gating mypy, actionlint and a wheel/sdist build check; ends in `CI gate` (`qa-and-ci.md#workflows`, which also lists the three checks to require on `main`) |
+| `ci-tests` | `pytest` (Python 3.11–3.15, coverage floor) against a PostgreSQL 18 service container, gating mypy, actionlint and a wheel/sdist build check; ends in `CI gate` (`qa-and-ci.md#workflows`, which also lists the four checks to require on `main`, the owner's setting in branch protection) |
 | `dev_tools/check_conventions.py` | The mechanical code conventions, rules C1–C9 (`checkers.md#checker-project-conventions`) |
 | `dev_tools/check_guidance_integrity.py` | Guidance pointers, anchors, size budget, routing, rule files and command skills (`checkers.md#checker-guidance-integrity`) |
 | `dev_tools/check_docs_sync.py` | The docs-sync guard of the commit-msg hook and `ci-docs-sync` (`checkers.md#checker-docs-sync`) |

@@ -95,9 +95,10 @@ request, never on `main`. Header comments in each file are the detailed contract
 | `ci-dependency-review.yml` | PR | `dependency-review-action`, failing on a moderate or worse vulnerability in a changed dependency; read-only, no PR comment |
 | `release.yml` | push of a `v*` tag | `build` (tag must equal `v` + the `pyproject.toml` version; wheel and sdist) → `testpypi` → `pypi` (trusted publishing through the `testpypi` and `pypi` environments, `id-token: write` only there; no secret) → `github-release` (`contents: write`; attaches `dist/*`). The environments and their protection rules are set by the owner in the repository settings |
 
-**Required checks.** Branch protection on `main` requires three checks, one per workflow: `CI gate`,
-`Run pre-commit hooks` and `Docs in sync with code`. `CI gate` covers only the jobs of `ci-tests.yml`; a
-red pre-commit or docs-sync run blocks a merge only when its own check is required too.
+**Required checks.** Branch protection on `main` requires four checks, one per workflow: `CI gate`,
+`Run pre-commit hooks`, `Docs in sync with code` and `Review the dependency changes` (set by the owner in the
+repository settings). `CI gate` covers only the jobs of `ci-tests.yml`; a red pre-commit, docs-sync or
+dependency-review run blocks a merge only when its own check is required too.
 
 No workflow holds a secret (`release.yml` publishes through OIDC trusted publishing), and none connects to anything but its own service container, the package indexes and the GitHub API.
 
