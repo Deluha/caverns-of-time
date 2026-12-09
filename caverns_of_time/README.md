@@ -29,7 +29,7 @@ Timewalking, the rebuild of the schema at a past ledger version in a scratch dat
 
 ## How it works
 
-Each component arrives as one module in its roadmap phase (`ROADMAP.md`); Nozdormu is the first.
+Each component is one module behind its own facade; Nozdormu is the first.
 The flow is install, then preflight, then apply; baseline adopts a database that already has the effects.
 
 **Nozdormu, the model.** A `Step` is a label, SQL and an optional check; a `Changeset` is a name and an

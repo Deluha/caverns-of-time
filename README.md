@@ -4,13 +4,12 @@ A recorded timeline for PostgreSQL. Caverns of Time is a generic Python library 
 database a past you can query: which schema changes were applied and when, what opted-in tables looked
 like at an earlier run, and whether anything changed outside the timeline.
 
-**Status: in development, nothing released.** Phase 0 (the development process), Phase 1 (Nozdormu),
-Phase 2 (Chromie and Infinite), Phase 3 (Epochs), Phase 4 (Hardening) and Phase 5 (Murozond) are built; the CLI is installed with the
-`cli` extra (`pip install 'caverns-of-time[cli]'`). `ROADMAP.md` holds the plan and its status.
+**Status: v0.1.0 released** (`RELEASE_NOTES.md`). The CLI is installed with the
+`cli` extra (`pip install 'caverns-of-time[cli]'`). `ROADMAP.md` holds the scope rules and the phase process.
 
 ## Components
 
-Named after the keepers of time in Warcraft lore. Each arrives in its roadmap phase.
+Named after the keepers of time in Warcraft lore.
 
 | Component | Role | Phase |
 |---|---|---|

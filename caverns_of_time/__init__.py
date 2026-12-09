@@ -1,11 +1,10 @@
 """Caverns of Time: a recorded timeline for PostgreSQL.
 
-The components (Nozdormu, Chromie, Epochs, Infinite, Murozond, Timewalking) arrive
-phase by phase; see ROADMAP.md. Present so far: Nozdormu (`caverns_of_time.nozdormu`, the
-migration ledger), Chromie, Infinite (`caverns_of_time.infinite`, the schema fingerprint), Epochs
-(`caverns_of_time.epochs`, the snapshots of tracked tables), Murozond (`caverns_of_time.murozond`, the
-destructive-change classifier), Timewalking (`caverns_of_time.timewalking`, the rebuild of a past schema in a
-scratch database) and the shared exceptions (`caverns_of_time.errors`).
+The components are Nozdormu (`caverns_of_time.nozdormu`, the migration ledger), Chromie, Infinite
+(`caverns_of_time.infinite`, the schema fingerprint), Epochs (`caverns_of_time.epochs`, the snapshots of tracked
+tables), Murozond (`caverns_of_time.murozond`, the destructive-change classifier), Timewalking
+(`caverns_of_time.timewalking`, the rebuild of a past schema in a scratch database) and the shared exceptions
+(`caverns_of_time.errors`).
 """
 
 import logging
