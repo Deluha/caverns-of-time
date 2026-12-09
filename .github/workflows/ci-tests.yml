@@ -9,10 +9,12 @@ name: ci-tests
 # artifact). Two more gating jobs ride along: mypy (strict; config in
 # pyproject.toml) and actionlint over .github/workflows. The pytest job runs on
 # Python 3.11-3.15 (coverage is recorded and gated, via pyproject.toml, on 3.11
-# only); the build job builds the wheel and sdist, checks their contents and runs
-# `chromie --version` from a clean install. The final `gate` job (check name
-# "CI gate") depends on all the jobs and stands for this workflow in branch
-# protection, next to the checks of ci-pre-commit and ci-docs-sync.
+# only); the build job builds the wheel and sdist and runs
+# dev_tools/check_distribution.py (their contents, then `chromie --version` from a
+# clean install). The final `gate` job (check name "CI gate") depends on all the
+# jobs and stands for this workflow in branch protection, next to the checks of
+# ci-pre-commit, ci-docs-sync and ci-dependency-review ("Review the dependency
+# changes").
 on:
   pull_request:
   push:
@@ -129,30 +131,10 @@ jobs:
         run: |
           python -m pip install build
           python -m build
-      - name: Check the contents of the wheel and the sdist
-        run: |
-          python - <<'PY'
-          import glob
-          import tarfile
-          import zipfile
-
-          (wheel,) = glob.glob("dist/*.whl")
-          (sdist,) = glob.glob("dist/*.tar.gz")
-          names = zipfile.ZipFile(wheel).namelist()
-          assert "caverns_of_time/py.typed" in names, "py.typed missing from the wheel"
-          stray = [n for n in names if n.startswith(("tests/", "dev_tools/"))]
-          assert not stray, f"wheel holds {stray[:5]}"
-          members = [m.split("/", 1)[1] for m in tarfile.open(sdist).getnames() if "/" in m]
-          for need in ("LICENSE", "README.md", "pyproject.toml"):
-              assert need in members, f"{need} missing from the sdist"
-          PY
-      # From outside the checkout, so the installed wheel is what runs.
-      - name: Install the wheel in a fresh venv and run chromie
-        run: |
-          python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install "$(ls "$PWD"/dist/*.whl)[cli]"
-          cd "$RUNNER_TEMP"
-          "$RUNNER_TEMP/venv/bin/chromie" --version
+      # Contents of both archives, then the wheel installed in a fresh venv and
+      # `chromie --version` run from outside the checkout.
+      - name: Check the distribution
+        run: python dev_tools/check_distribution.py
       - name: Keep the distribution
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -2,8 +2,9 @@
 
 ## Purpose & scope
 
-Development tooling: the one verify command, the three checkers and the test-database command. Standard
-library only, so each script runs on a bare Python. Not part of the distribution.
+Development tooling: the one verify command, the three checkers, the distribution check and the
+test-database command. Standard library only, so each script runs on a bare Python. Not part of the
+distribution.
 
 ## Files & entry points
 
@@ -13,6 +14,7 @@ library only, so each script runs on a bare Python. Not part of the distribution
 | `check_conventions.py` | `python dev_tools/check_conventions.py` | Convention rules C1–C9; C1 scans every text file for hashed consumer names |
 | `check_guidance_integrity.py` | `python dev_tools/check_guidance_integrity.py` | Guidance pointers, anchors, `CLAUDE.md` budget, skill routing, rule files, command skills |
 | `check_docs_sync.py` | `python dev_tools/check_docs_sync.py --base <ref>` or `--staged <commit-msg-file>` | Fails a code change in a documented area without its doc |
+| `check_distribution.py` | `python dev_tools/check_distribution.py [DIST_DIR]` | Not a checker of the repository: checks a built `dist/` (one wheel and one sdist with the right contents) and runs `chromie --version` from the wheel in a fresh venv; used by `ci-tests` and `release`; Linux only |
 | `database.py` | `python dev_tools/database.py start \| stop \| status \| dsn` | The local PostgreSQL 18 test instance (a Docker container on 127.0.0.1) |
 
 ## How it works
@@ -34,6 +36,7 @@ library only, so each script runs on a bare Python. Not part of the distribution
 | `check_conventions.py` | 0 clean · 1 violations · 2 git failure |
 | `check_guidance_integrity.py` | 0 clean · 1 violations |
 | `check_docs_sync.py` | 0 in sync or exempt · 1 a documented area changed without its doc · 2 git failure |
+| `check_distribution.py` | 0 contents ok and the wheel runs · 1 a problem (reported on stderr) |
 | `database.py` | 0 done · 1 the instance could not start or is not running |
 
 `check_docs_sync.git` and `GitError` are shared by `verify.py` and `check_conventions.py`.
