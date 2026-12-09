@@ -90,8 +90,8 @@ changed outside the timeline. The first consumer is not the design target.
 | 4 — Hardening | Merged | [#7](https://github.com/Deluha/caverns-of-time/pull/7) |
 | 5 — Murozond | Merged | [#8](https://github.com/Deluha/caverns-of-time/pull/8) |
 | 6 — Timewalking | Merged | [#9](https://github.com/Deluha/caverns-of-time/pull/9) |
-| 7 — Chromie write commands | In review | [#11](https://github.com/Deluha/caverns-of-time/pull/11) |
-| 8 — First consumer adoption and release | Not started | |
+| 7 — Chromie write commands | Merged | [#11](https://github.com/Deluha/caverns-of-time/pull/11) |
+| 8 — First consumer adoption and release | In progress | |
 
 ### Running a phase
 
@@ -380,6 +380,21 @@ rules.
 Sign-off: how the first consumer installs the package (git dependency or a package index); who takes the
 baseline on the live database and when; whether the first consumer uses Epochs at all; which Python versions
 are supported; where the release is published; the project name (R30); the stability policy's terms.
+
+Sign-off decisions (owner, 2026-12-09: A1–A10 confirmed as proposed):
+
+| # | Item | Decision |
+|---|---|---|
+| A1 | The name (R30) | `caverns-of-time` is free on the package index; `chromie` and `nozdormu` are taken there as distributions (no clash for the import paths; another distribution's `chromie` command could clash with this CLI). The names come from a game franchise; the owner checks trademark exposure. Publishing to the package index means a rename before the first upload; the new name is the owner's to give before commit 4. |
+| A2 | Where published | The package index through trusted publishing from a protected `pypi` environment, rehearsed on the test index; the tag equals the version (`v0.1.0`); the wheel and sdist also attached to a GitHub Release. The publishers and the environment are set up by the owner. |
+| A3 | How the first consumer installs | The package index, pinned: `<name>[cli]==0.1.0`. |
+| A4 | The live baseline | The consumer owner's own run, after the consumer pull request merges: `chromie install`, `chromie baseline DIRECTORY --dump FILE --dry-run`, then the real run in a quiet window. No session of this repository touches it. |
+| A5 | Epochs | Not at adoption; the guide covers Epochs as a later opt-in. W8 closes: no `snapshot`, `track` or `untrack` command in v0.1. |
+| A6 | Python versions | `>=3.11`; the test job runs on 3.11–3.15, lint and docs on 3.11. PostgreSQL 18 is the tested version, stated in the docs. |
+| A7 | Stability policy | Public surface: each component's documented exports, the CLI's commands, flags, exit codes, text layout and JSON output, the ledger schema and checksum, the epoch table layout. On 0.x: a patch release never breaks; a breaking change only in a minor release, with an Upgrade section in the release notes; a deprecation warns (`DeprecationWarning`, or a CLI warning on stderr) for at least one minor release before removal. A ledger or checksum change ships as a new own step and never invalidates recorded history. |
+| A8 | JSON `schema_version` | Every JSON document is an object carrying `"schema_version": 1`; the bare arrays become `{"schema_version": 1, "rows": [...]}` (`log`, `install`) and `{"schema_version": 1, "epochs": [...]}` (`epochs`, `delete-epoch`). An added key is not breaking; any other layout change bumps the version. |
+| A9 | Adoption guide | A new permanent doc, ADOPTING.md at the root, linked from `README.md`. A code of conduct (Contributor Covenant 2.1) and an issue template join (R29). |
+| A10 | Release gates | A coverage floor at the measured coverage rounded down to 5%; `ruff format --check` after one formatting-only commit; the whitespace, end-of-file and large-file pre-commit hooks; a 7-day Dependabot cooldown; dependency review on pull requests; a CI job that builds the wheel and sdist, checks their contents and runs `chromie --version` from a clean install; a `NullHandler` on the library logger. |
 
 ### Later (not in v0.1)
 
