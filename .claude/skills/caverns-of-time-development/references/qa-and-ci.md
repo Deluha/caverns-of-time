@@ -103,7 +103,7 @@ No workflow holds a secret, and none connects to anything but its own service co
 - READMEs carry local detail only — never the hard rules or CI mechanics.
 - Root `README.md` = human overview; `RELEASE_NOTES.md` = the single changelog; `ROADMAP.md` = the planned
   next release (scope, phases, status, the phase process); its section leaves when the release is tagged;
-  `tests/README.md` = test inventory.
+  `tests/README.md` = test inventory; `ADOPTING.md` = the adoption guide for a consuming project.
 - A README describes what is built. Planned behaviour belongs in `ROADMAP.md` until its phase ships.
 
 ## Dependency policy

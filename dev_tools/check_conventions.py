@@ -40,6 +40,7 @@ EXECUTE_METHODS = {"execute", "executemany"}
 # C4: markdown allowed outside `.claude/` and beyond one README.md per directory.
 PERMANENT_DOCS = {
     "CLAUDE.md", "README.md", "ROADMAP.md", "RELEASE_NOTES.md", "CONTRIBUTING.md", "SECURITY.md",
+    "ADOPTING.md",
     ".github/pull_request_template.md",
 }  # fmt: skip
 TEST_FILE_RE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$")

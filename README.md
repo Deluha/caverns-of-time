@@ -39,6 +39,8 @@ python dev_tools/verify.py
 
 A Codespace or Dev Container sets all of this up itself (`.devcontainer/devcontainer.json`).
 
+Adopting the tool in a project with an existing database: `ADOPTING.md`.
+
 ## Repository layout
 
 | Path | Holds |

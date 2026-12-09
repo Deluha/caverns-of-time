@@ -130,10 +130,11 @@ def headings_of(text: str) -> list[str]:
 
 def project_docs(repo_root: Path = REPO_ROOT) -> list[Path]:
     """Permanent project docs outside the guidance stack: root README,
-    RELEASE_NOTES, ROADMAP, CONTRIBUTING, SECURITY, every one-to-three-level `*/README.md`
+    RELEASE_NOTES, ROADMAP, CONTRIBUTING, SECURITY, ADOPTING, every one-to-three-level `*/README.md`
     and the `.claude/agents/*.md` files."""
     docs = [
-        repo_root / name for name in ("README.md", "RELEASE_NOTES.md", "ROADMAP.md", "CONTRIBUTING.md", "SECURITY.md")
+        repo_root / name
+        for name in ("README.md", "RELEASE_NOTES.md", "ROADMAP.md", "CONTRIBUTING.md", "SECURITY.md", "ADOPTING.md")
     ]
     docs.append(repo_root / "tests" / "README.md")
     for pattern in ("*/README.md", "*/*/README.md", "*/*/*/README.md", ".claude/agents/*.md"):
