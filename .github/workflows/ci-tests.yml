@@ -7,9 +7,12 @@ name: ci-tests
 # string must equal the ones in dev_tools/database.py; tests/test_database.py
 # fails otherwise. The pytest job also records coverage (coverage.xml, a 14-day
 # artifact). Two more gating jobs ride along: mypy (strict; config in
-# pyproject.toml) and actionlint over .github/workflows. The final `gate` job
-# (check name "CI gate") depends on all three and stands for this workflow in
-# branch protection, next to the checks of ci-pre-commit and ci-docs-sync.
+# pyproject.toml) and actionlint over .github/workflows. The pytest job runs on
+# Python 3.11-3.15 (coverage is recorded and gated, via pyproject.toml, on 3.11
+# only); the build job builds the wheel and sdist, checks their contents and runs
+# `chromie --version` from a clean install. The final `gate` job (check name
+# "CI gate") depends on all the jobs and stands for this workflow in branch
+# protection, next to the checks of ci-pre-commit and ci-docs-sync.
 on:
   pull_request:
   push:
@@ -24,9 +27,13 @@ concurrency:
 
 jobs:
   pytest:
-    name: Run tests (PostgreSQL 18)
+    name: Run tests (PostgreSQL 18, Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     services:
       postgres:
         image: postgres:18
@@ -48,15 +55,20 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install the project with the dev extra
         run: pip install -e ".[dev]"
+      # Coverage (and its floor, [tool.coverage.report] in pyproject.toml) on one leg.
       - name: Run pytest with coverage
+        if: matrix.python-version == '3.11'
         run: python -m pytest -q -rs --cov=caverns_of_time --cov=dev_tools --cov-report=xml --cov-report=term-missing:skip-covered
+      - name: Run pytest
+        if: matrix.python-version != '3.11'
+        run: python -m pytest -q -rs
       - name: Keep the coverage report
-        if: always()
+        if: always() && matrix.python-version == '3.11'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ github.run_id }}
@@ -102,11 +114,57 @@ jobs:
           SHELLCHECK_OPTS: --severity=warning
         run: actionlint .github/workflows/*.yml
 
+  build:
+    name: Build and check the distribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Build the wheel and the sdist
+        run: |
+          python -m pip install build
+          python -m build
+      - name: Check the contents of the wheel and the sdist
+        run: |
+          python - <<'PY'
+          import glob
+          import tarfile
+          import zipfile
+
+          (wheel,) = glob.glob("dist/*.whl")
+          (sdist,) = glob.glob("dist/*.tar.gz")
+          names = zipfile.ZipFile(wheel).namelist()
+          assert "caverns_of_time/py.typed" in names, "py.typed missing from the wheel"
+          stray = [n for n in names if n.startswith(("tests/", "dev_tools/"))]
+          assert not stray, f"wheel holds {stray[:5]}"
+          members = [m.split("/", 1)[1] for m in tarfile.open(sdist).getnames() if "/" in m]
+          for need in ("LICENSE", "README.md", "pyproject.toml"):
+              assert need in members, f"{need} missing from the sdist"
+          PY
+      # From outside the checkout, so the installed wheel is what runs.
+      - name: Install the wheel in a fresh venv and run chromie
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install "$(ls "$PWD"/dist/*.whl)[cli]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/venv/bin/chromie" --version
+      - name: Keep the distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ github.run_id }}
+          path: dist/
+          retention-days: 14
+
   # One check to require for this workflow: it covers the gating jobs above, so
   # adding or renaming one of them never touches the repository's required-check list.
   gate:
     name: CI gate
-    needs: [pytest, mypy, actionlint]
+    needs: [pytest, mypy, actionlint, build]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -117,9 +175,10 @@ jobs:
           RESULT_PYTEST: ${{ needs.pytest.result }}
           RESULT_MYPY: ${{ needs.mypy.result }}
           RESULT_ACTIONLINT: ${{ needs.actionlint.result }}
+          RESULT_BUILD: ${{ needs.build.result }}
         run: |
           status=0
-          for pair in "pytest=$RESULT_PYTEST" "mypy=$RESULT_MYPY" "actionlint=$RESULT_ACTIONLINT"; do
+          for pair in "pytest=$RESULT_PYTEST" "mypy=$RESULT_MYPY" "actionlint=$RESULT_ACTIONLINT" "build=$RESULT_BUILD"; do
             echo "${pair%%=*}: ${pair#*=}"
             case "${pair#*=}" in
               success) ;;
