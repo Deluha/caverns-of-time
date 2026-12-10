@@ -29,7 +29,7 @@ Timewalking, the rebuild of the schema at a past ledger version in a scratch dat
 
 ## How it works
 
-Each component arrives as one module in its roadmap phase (`ROADMAP.md`); Nozdormu is the first.
+Each component is one module behind its own facade; Nozdormu is the first.
 The flow is install, then preflight, then apply; baseline adopts a database that already has the effects.
 
 **Nozdormu, the model.** A `Step` is a label, SQL and an optional check; a `Changeset` is a name and an
@@ -617,7 +617,9 @@ none. The connection string is required, from `--dsn`, else the `CAVERNS_DSN` en
 the command exits 2. libpq fills what the string omits from the standard `PG*` variables, as every libpq
 client does, so name the host and database in the string. `chromie --version` prints `chromie <version>` and
 exits 0 without connecting. Every command takes
-`--format text|json` (default `text`). Results go to stdout, warnings and errors to stderr. Exit codes:
+`--format text|json` (default `text`). Every JSON document is an object whose first key is `"schema_version"`
+(`1`); where a command's result is a list, it sits under `"rows"` (`install`, `log`) or `"epochs"` (`epochs`,
+`delete-epoch`). An added key is not breaking; any other layout change bumps `schema_version`. Results go to stdout, warnings and errors to stderr. Exit codes:
 0 success, 1 a finding the command exists to report, 2 a usage or environment error (bad arguments, no
 connection string, a refused connection, a Caverns error); any other error, a driver or OS one included, is
 also exit 2, never a finding. Every command only reads (`timewalk` writes the scratch database alone, `show` nothing) except `install`, which
@@ -628,7 +630,7 @@ writes the ledger without asking, `apply`, which writes the ledger and runs a ch
 one ledger row per own step not yet applied, takes no argument beyond `--dsn` and `--format`, and asks nothing. It
 prints the rows written as a `VERSION LABEL OUTCOME` table and `✅ Install complete — N own steps recorded.`; when the ledger
 is already up to date it writes nothing and prints `ℹ️ Nothing to install — the ledger is up to date.`. `--format json`
-prints the list of ledger rows written, in the shape of `chromie log` (`[]` when nothing was written), and no status
+prints `{"rows": [...]}` of the ledger rows written, each in the shape of `chromie log` (an empty list when nothing was written), and no status
 lines. Exit 0 on success, installing or not; 2 when Caverns refuses (a read-only session or a standby, for one) or the
 connection fails:
 
@@ -683,8 +685,8 @@ ledger rows, a missing schema, an unusable dump, an unknown `--through` step) ex
 `{"changeset", "steps": [labels], "schemas": [...] or null, "dump": path or null}`.
 
 `chromie log [--changeset NAME] [--limit N]` shows the ledger, newest first, as a table (`--limit` defaults to
-20, `0` shows every row; `--format json` is a list of objects with every ledger column, `recorded_at` as ISO 8601
-with its offset, `[]` when there are none). An empty result is an information line, exit 0:
+20, `0` shows every row; `--format json` has `"rows"`, a list of objects with every ledger column, `recorded_at` as ISO 8601
+with its offset, empty when there are none). An empty result is an information line, exit 0:
 
 ```text
 VERSION  CHANGESET  LABEL     OUTCOME  RECORDED_AT (UTC)    BY
@@ -760,7 +762,7 @@ With nothing found: `✅ No differences between epochs run-41 and run-42.`
 `chromie epochs [--limit N]` lists the epochs, newest first, deleted ones included (`epochs.catalog`): the epoch
 number, name, ledger version, when it was taken in UTC and by whom, the number of tables and rows it holds (a deleted
 epoch keeps these counts, its rows are gone) and when it was deleted (`-` when it was not). `--limit` defaults to 20
-and `0` shows every epoch. `--format json` prints a list, `[]` when there are none, of `{"epoch", "name",
+and `0` shows every epoch. `--format json` prints `"epochs"`, a list (empty when there are none), of `{"epoch", "name",
 "ledger_version", "taken_at" (ISO 8601 with its offset), "taken_by", "caverns_version", "deleted_at" (ISO 8601 or
 null), "tables": [{"schema", "table", "key", "columns": [{"name", "type"}], "row_count"}]}`. No epoch is an
 information line. Exit 0; 2 for a ledger that is not installed:
@@ -779,7 +781,7 @@ error is the library's. Without `--yes` it asks on stderr, `Delete 2 epochs (run
 only `y` or `yes` goes on: any other answer, the end of input or Ctrl-C prints `ℹ️ Aborted — no changes were made.` and exits 0; when stdin is
 not a terminal it refuses without `--yes` (exit 2), so an unattended run must pass `--yes`. `--dry-run` deletes
 nothing and asks nothing: it prints one line per epoch, newest first, and `ℹ️ Dry run — nothing deleted.`. A deletion prints one
-`✅ Deleted epoch NAME (N rows in M tables).` line per epoch, newest first. `--format json` prints the list of epochs
+`✅ Deleted epoch NAME (N rows in M tables).` line per epoch, newest first. `--format json` prints `"epochs"`, the list of epochs
 in the shape of `chromie epochs` (those that would be deleted with `--dry-run`, with `deleted_at` null; those deleted
 otherwise, with `deleted_at` set) and no status lines. Exit 0; 2 for an unknown or an already deleted epoch, no
 confirmation possible, a ledger that is not installed:
@@ -862,6 +864,8 @@ also with `--format json`):
 
 - `caverns_of_time.__version__`: the version from `pyproject.toml`; `0+unknown` in a checkout that was
   never installed.
+- Logging: library code logs through `logging` under the `caverns_of_time` logger, to which the package attaches a
+  `logging.NullHandler`, so nothing is printed unless the application configures logging.
 - `Step(label, sql, check=None)`: the label is a non-empty single line without surrounding whitespace;
   the SQL is not blank. A check is SQL returning exactly one row with one boolean column, true when the
   step's effect is already present. `Step.from_file(path, *, label=None, check=None)` reads UTF-8 text.
@@ -1032,6 +1036,9 @@ also with `--format json`):
 ## Known limitations
 
 - Caverns writes only to a primary: a standby (in recovery) and a read-only session are refused.
+- A transaction-mode pooler is unsupported: the advisory lock needs a session, so connect directly or through a
+  session-mode pooler.
+- PostgreSQL 18 is the only version tested.
 - A step that runs outside a transaction (`-- caverns:no-transaction`) cannot be rolled back, and a crash between its
   statement and its ledger row leaves the effect without a row: give it a check, so that preflight reads it as
   `unknown`.

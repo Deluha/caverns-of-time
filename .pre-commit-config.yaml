@@ -25,6 +25,15 @@ repos:
       - id: gitleaks
         args: [--config=.gitleaks.toml]
 
+  # Whitespace, end-of-file and large-file hygiene for every tracked file.
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-added-large-files
+        args: [--maxkb=500]
+
   - repo: local
     hooks:
       # The mechanically-checkable conventions (rules C1-C9: skill
@@ -45,6 +54,15 @@ repos:
       - id: ruff
         name: ruff (lint)
         entry: ruff check --force-exclude
+        language: python
+        additional_dependencies: ["ruff>=0.6,<1.0"]
+        files: \.py$
+
+      # Ruff format check (same pinned-range venv as the lint hook); it only
+      # reports, `ruff format` applies the change.
+      - id: ruff-format
+        name: ruff (format check)
+        entry: ruff format --check --force-exclude
         language: python
         additional_dependencies: ["ruff>=0.6,<1.0"]
         files: \.py$

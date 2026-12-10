@@ -5,8 +5,8 @@ Rule: R9 (`references/conventions.md#r9`).
 
 ## Preconditions
 
-- The component is in the current phase of `ROADMAP.md` and its sign-off items are confirmed and recorded
-  there. A component from a later phase is not started early.
+- The component is in the current phase of the release section of `ROADMAP.md` and its sign-off items are
+  confirmed and recorded there. A component from a later phase is not started early.
 - ⚑ Its public surface (names, signatures, exceptions, CLI commands and exit codes) is ask-first.
 
 ## Steps

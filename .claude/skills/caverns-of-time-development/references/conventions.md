@@ -36,7 +36,7 @@ statement is composed safely:
 
 - An identifier is quoted by PostgreSQL, never by Caverns' Python: the name is bound as a parameter and quoted
   with `format('%I.%I', …)` or `quote_ident(…)`, and the statement PostgreSQL composes is executed as returned.
-  The library imports no driver, so there is no driver-side quoting to use (decision N4 in `ROADMAP.md`).
+  The library imports no driver, so there is no driver-side quoting to use (a v0.1 sign-off decision).
 - A value is bound as a parameter.
 - A statement is never built with an f-string, `%`, `+` or `.format()`.
 - A consumer's own migration SQL (a step's payload) is executed as given, unmodified, with no
@@ -48,7 +48,7 @@ Enforced: C3 (formatted string passed straight to `execute`), review for indirec
 
 `tests/` is the only test location. No planning, progress, notes or decision markdown: the permanent
 docs are the root `README.md`, `ROADMAP.md`, `RELEASE_NOTES.md`, `CONTRIBUTING.md`, `SECURITY.md`,
-`CLAUDE.md`, one `README.md` per code directory and the files under `.claude/`. Scratch scripts and
+`ADOPTING.md`, `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/bug_report.md`, `CLAUDE.md`, one `README.md` per code directory and the files under `.claude/`. Scratch scripts and
 notes go to the session scratchpad and are never committed.
 
 Enforced: C4.

@@ -40,7 +40,8 @@ EXECUTE_METHODS = {"execute", "executemany"}
 # C4: markdown allowed outside `.claude/` and beyond one README.md per directory.
 PERMANENT_DOCS = {
     "CLAUDE.md", "README.md", "ROADMAP.md", "RELEASE_NOTES.md", "CONTRIBUTING.md", "SECURITY.md",
-    ".github/pull_request_template.md",
+    "ADOPTING.md", "CODE_OF_CONDUCT.md",
+    ".github/pull_request_template.md", ".github/ISSUE_TEMPLATE/bug_report.md",
 }  # fmt: skip
 TEST_FILE_RE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$")
 # C6: the only test-side files that may open a database connection or name a DSN.

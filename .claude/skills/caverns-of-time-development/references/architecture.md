@@ -26,7 +26,7 @@ The component names are the codenames; code, docs and messages use them consiste
 | Murozond | Nozdormu's corrupted future | Destructive-change guard on a changeset before apply | 5 |
 | Timewalking | Replaying the past | Rebuild the schema at a past ledger version in a scratch database | 6 |
 
-A component exists in the package only from its phase on (`ROADMAP.md`); until then nothing imports it
+A component exists in the package only once its roadmap phase has built it; until then nothing imports it
 and no doc describes behaviour that is not built.
 
 ## Consumer boundary

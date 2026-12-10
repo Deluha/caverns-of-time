@@ -106,12 +106,7 @@ def test_no_checker_runs_the_test_suite():
 
 def test_settings_json_names_existing_hook_files():
     settings = json.loads((_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
-    commands = [
-        hook["command"]
-        for groups in settings["hooks"].values()
-        for group in groups
-        for hook in group["hooks"]
-    ]
+    commands = [hook["command"] for groups in settings["hooks"].values() for group in groups for hook in group["hooks"]]
     names = {name for command in commands for name in re.findall(r"\.claude/hooks/([\w.\-]+)", command)}
     assert len(names) >= 3
     for name in names:

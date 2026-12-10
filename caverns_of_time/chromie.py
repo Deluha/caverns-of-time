@@ -275,7 +275,7 @@ def _install(args: argparse.Namespace, connection: Connection) -> int:
     """`chromie install`: create or update the ledger by applying Caverns' own changeset."""
     written = nozdormu.install(connection)
     if args.format == "json":
-        console.emit_json([_entry_json(e) for e in written])
+        console.emit_json({"rows": [_entry_json(e) for e in written]})
     elif written:
         _written_table(written)
         console.success(f"Install complete — {_plural(len(written), 'own step')} recorded.")
@@ -474,7 +474,7 @@ def _log(args: argparse.Namespace, connection: Connection) -> int:
     """`chromie log`: the ledger rows, newest first."""
     entries = nozdormu.history(connection, changeset=args.changeset, limit=args.limit or None)
     if args.format == "json":
-        console.emit_json([_entry_json(entry) for entry in entries])
+        console.emit_json({"rows": [_entry_json(entry) for entry in entries]})
     elif not entries:
         scope = f"changeset {args.changeset} has no ledger rows" if args.changeset else "the ledger is empty"
         console.info(f"Nothing to show — {scope}.")
@@ -709,7 +709,7 @@ def _epochs(args: argparse.Namespace, connection: Connection) -> int:
     """`chromie epochs`: the epochs, newest first, deleted ones included."""
     found = epochs.catalog(connection, limit=args.limit or None)
     if args.format == "json":
-        console.emit_json([_epoch_json(e) for e in found])
+        console.emit_json({"epochs": [_epoch_json(e) for e in found]})
     elif not found:
         console.info("Nothing to show — no epoch is recorded.")
     else:
@@ -736,7 +736,7 @@ def _delete_epoch(args: argparse.Namespace, connection: Connection) -> int:
     plan = epochs.delete(connection, args.epoch, dry_run=True)  # the library validates, newest first
     if args.dry_run:
         if args.format == "json":
-            console.emit_json([_epoch_json(e) for e in plan])
+            console.emit_json({"epochs": [_epoch_json(e) for e in plan]})
             return EXIT_OK
         for e in plan:
             counted = f"{_plural(_row_count(e), 'row')} in {_plural(len(e.tables), 'table')}"
@@ -751,7 +751,7 @@ def _delete_epoch(args: argparse.Namespace, connection: Connection) -> int:
         return EXIT_OK
     deleted = epochs.delete(connection, [e.name for e in plan])
     if args.format == "json":
-        console.emit_json([_epoch_json(e) for e in deleted])
+        console.emit_json({"epochs": [_epoch_json(e) for e in deleted]})
     else:
         for e in deleted:
             console.success(

@@ -4,13 +4,12 @@ A recorded timeline for PostgreSQL. Caverns of Time is a generic Python library 
 database a past you can query: which schema changes were applied and when, what opted-in tables looked
 like at an earlier run, and whether anything changed outside the timeline.
 
-**Status: in development, nothing released.** Phase 0 (the development process), Phase 1 (Nozdormu),
-Phase 2 (Chromie and Infinite), Phase 3 (Epochs), Phase 4 (Hardening) and Phase 5 (Murozond) are built; the CLI is installed with the
-`cli` extra (`pip install 'caverns-of-time[cli]'`). `ROADMAP.md` holds the plan and its status.
+**Status: v0.1.0 released** (`RELEASE_NOTES.md`). The CLI is installed with the
+`cli` extra (`pip install 'caverns-of-time[cli]'`). `ROADMAP.md` holds the scope rules and the phase process.
 
 ## Components
 
-Named after the keepers of time in Warcraft lore. Each arrives in its roadmap phase.
+Named after the keepers of time in Warcraft lore.
 
 | Component | Role | Phase |
 |---|---|---|
@@ -39,6 +38,8 @@ python dev_tools/verify.py
 
 A Codespace or Dev Container sets all of this up itself (`.devcontainer/devcontainer.json`).
 
+Adopting the tool in a project with an existing database: `ADOPTING.md`.
+
 ## Repository layout
 
 | Path | Holds |
@@ -55,6 +56,27 @@ A Codespace or Dev Container sets all of this up itself (`.devcontainer/devconta
 skill under `.claude/skills/` routes each task to its one authoritative file. `CONTRIBUTING.md` covers
 setup, the QA gates and the PR flow. The process is ported from an existing project and adapted to this
 library.
+
+## Stability
+
+The public surface is what `caverns_of_time/README.md` documents: each component's exports, the CLI's commands,
+flags, exit codes, text layout and JSON output, the ledger schema and checksum, and the epoch table layout.
+Known gaps: its "Known limitations".
+
+| Promise | Rule |
+|---|---|
+| 0.x patch release | Never breaks the public surface |
+| Breaking change | Only in a minor release, with an Upgrade section in `RELEASE_NOTES.md` |
+| Deprecation | Warns (`DeprecationWarning`, or a CLI warning on stderr) for at least one minor release first |
+| Ledger or checksum change | Ships as a new step of Caverns' own ledger; recorded history is never invalidated |
+| JSON documents | Carry `schema_version`; an added key is not a breaking change |
+
+## Supported versions
+
+| Component | Version |
+|---|---|
+| Python | 3.11 to 3.15, tested in CI |
+| PostgreSQL | 18 is the tested version; other versions are untested |
 
 ## Release & versioning
 

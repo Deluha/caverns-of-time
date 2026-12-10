@@ -2,7 +2,32 @@
 
 What shipped, newest first. What is planned: `ROADMAP.md`.
 
-## v0.1.0 — in development
+## v0.1.0 — 2026-12-09
+
+A generic Python library and CLI that gives a PostgreSQL database a recorded past: a migration ledger, a CLI, epochs,
+drift detection, a destructive-change guard and scratch rebuilds (timewalking). Tested on PostgreSQL 18; Python
+3.11–3.15.
+
+### Phase 8 — First consumer adoption and release
+
+The first release: an adoption guide, a stable JSON output, a stated stability policy, and the packaging, CI and
+release workflow to publish it.
+
+- `ADOPTING.md` guides a consuming project: install, the adapter in the consumer's repository, baselining an existing
+  database, privileges, schema-qualified steps, a session-mode pooler and the DSN kept in the environment. An
+  end-to-end adoption test follows the guide.
+- JSON output is always an object carrying `"schema_version": 1`: `log` and `install` emit `{"rows": [...]}`,
+  `epochs` and `delete-epoch` emit `{"epochs": [...]}`. **Upgrade:** a consumer reading the JSON of those four
+  commands reads the new key.
+- The README states the stability and deprecation policy (public surface, breaking changes only in a minor release
+  with an Upgrade note, a deprecation warns for one minor release first) and the supported versions.
+- Packaging: MIT licence metadata, classifiers, project URLs and the `py.typed` marker; the `caverns_of_time` logger
+  has a `NullHandler`.
+- CI runs on Python 3.11–3.15, checks the built distribution, holds a 95% coverage floor and runs `ruff format
+  --check`, file-hygiene hooks and a dependency review; Dependabot waits 7 days before proposing a new release.
+- The release workflow publishes on a `v*` tag that equals `v` plus the version, through trusted publishing to
+  TestPyPI, then PyPI, and attaches the distribution to a GitHub Release.
+- A code of conduct and an issue template.
 
 ### Phase 7 — Chromie write commands
 

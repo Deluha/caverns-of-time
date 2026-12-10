@@ -17,7 +17,10 @@ pinned range-and-tree scan.
 |---|---|---|---|
 | `gitleaks` | pre-commit | Secret scan of the staged changes with `.gitleaks.toml` (`references/checkers.md#checker-secret-scan`) | any commit |
 | `project-conventions` | pre-commit | Checker rules C1–C9 (`dev_tools/check_conventions.py`), whole-repo scan | every commit |
+| `trailing-whitespace`, `end-of-file-fixer` | pre-commit | No trailing whitespace; one final newline (`pre-commit/pre-commit-hooks`; they fix the file) | any file |
+| `check-added-large-files` | pre-commit | No added file over 500 KB | any commit |
 | `ruff` | pre-commit | `E`, `F`, `B`, `I`, `UP` (config in `pyproject.toml`); isolated venv | any `.py` |
+| `ruff-format` | pre-commit | `ruff format --check`: the code is formatted (apply with `ruff format`); isolated venv | any `.py` |
 | `guidance-integrity` | pre-commit | Doc pointers + anchors resolve, `CLAUDE.md` budget, skill routing, single-home tokens (`dev_tools/check_guidance_integrity.py`) | any `.py` / `.md` |
 | `docs-sync` | **commit-msg** | Code change in a documented area also touches its doc (`dev_tools/check_docs_sync.py --staged`) | every commit |
 | `pytest-fast` | pre-push | `pytest -q -x -m "not db"` with `CAVERNS_REQUIRE_DB` unset: the tests that need no database | every push |
@@ -80,7 +83,7 @@ One PostgreSQL 18 instance, local to the machine running the tests, holding no d
 
 ## workflows
 
-Three GitHub Actions workflows in `.github/workflows/`. Third-party actions are pinned by commit SHA;
+Five GitHub Actions workflows in `.github/workflows/`. Third-party actions are pinned by commit SHA;
 every checkout sets `persist-credentials: false`; a run is cancelled by a newer push only on a pull
 request, never on `main`. Header comments in each file are the detailed contract.
 
@@ -88,22 +91,25 @@ request, never on `main`. Header comments in each file are the detailed contract
 |---|---|---|
 | `ci-pre-commit.yml` | PR, push to `main` | `pre-commit run --all-files` (dev extra installed; skips the commit-msg `docs-sync` and pre-push `pytest-fast` hooks and the staged-only `gitleaks` hook); then the pinned, sha256-verified gitleaks scan of the PR's commits and the tree (`references/checkers.md#checker-secret-scan`) |
 | `ci-docs-sync.yml` | PR | `check_docs_sync.py --base origin/<PR base> --actor <PR author>` (full history for the per-commit `[skip-docs]` attribution; the actor drives the Dependabot exemption) |
-| `ci-tests.yml` | PR, push to `main` | `pytest -q` with coverage against a PostgreSQL 18 service container with the database required; gating `mypy`; gating `actionlint` (version pinned in `pyproject.toml`); `CI gate` (`needs` all three, `if: always()`, passes only when every need succeeded) stands for the whole workflow in branch protection |
+| `ci-tests.yml` | PR, push to `main` | `pytest -q` against a PostgreSQL 18 service container with the database required, on Python 3.11–3.15 (coverage and its `fail_under` floor from `pyproject.toml` on 3.11 only); gating `mypy` (3.11); gating `actionlint` (version pinned in `pyproject.toml`); `build`: wheel and sdist built, then `dev_tools/check_distribution.py` (contents: `py.typed` in the wheel, no `tests/` or `dev_tools/`; `LICENSE`, `README.md`, `pyproject.toml` in the sdist; then installed with `[cli]` in a fresh venv and `chromie --version` run from outside the checkout), `dist/` kept as an artifact; `CI gate` (`needs` all four, `if: always()`, passes only when every need succeeded) stands for the whole workflow in branch protection |
+| `ci-dependency-review.yml` | PR | `dependency-review-action`, failing on a moderate or worse vulnerability in a changed dependency; read-only, no PR comment |
+| `release.yml` | push of a `v*` tag | `build` (tag must equal `v` + the `pyproject.toml` version; wheel and sdist; `dev_tools/check_distribution.py`) → `testpypi` (`skip-existing`, so a re-run after its upload succeeded passes; not on `pypi`) → `pypi` (trusted publishing through the `testpypi` and `pypi` environments, `id-token: write` only there; no secret) → `github-release` (`contents: write`; attaches `dist/*`). The environments and their protection rules are set by the owner in the repository settings |
 
-**Required checks.** Branch protection on `main` requires three checks, one per workflow: `CI gate`,
-`Run pre-commit hooks` and `Docs in sync with code`. `CI gate` covers only the jobs of `ci-tests.yml`; a
-red pre-commit or docs-sync run blocks a merge only when its own check is required too.
+**Required checks.** Branch protection on `main` requires four checks, one per workflow: `CI gate`,
+`Run pre-commit hooks`, `Docs in sync with code` and `Review the dependency changes` (set by the owner in the
+repository settings). `CI gate` covers only the jobs of `ci-tests.yml`; a red pre-commit, docs-sync or
+dependency-review run blocks a merge only when its own check is required too.
 
-No workflow holds a secret, and none connects to anything but its own service container.
+No workflow holds a secret (`release.yml` publishes through OIDC trusted publishing), and none connects to anything but its own service container, the package indexes and the GitHub API.
 
 ## README policy
 
 - Every code directory keeps a `README.md` with the uniform shape: **Purpose & scope · Files & entry
   points · How it works · Interfaces & contracts · Extending · See also**.
 - READMEs carry local detail only — never the hard rules or CI mechanics.
-- Root `README.md` = human overview; `RELEASE_NOTES.md` = the single changelog; `ROADMAP.md` = the planned
-  next release (scope, phases, status, the phase process); its section leaves when the release is tagged;
-  `tests/README.md` = test inventory.
+- Root `README.md` = human overview; `RELEASE_NOTES.md` = the single changelog; `ROADMAP.md` = the scope rules, the
+  phase process and the planned next release (its section leaves when the release is tagged);
+  `tests/README.md` = test inventory; `ADOPTING.md` = the adoption guide for a consuming project.
 - A README describes what is built. Planned behaviour belongs in `ROADMAP.md` until its phase ships.
 
 ## Dependency policy

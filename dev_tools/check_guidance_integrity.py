@@ -130,11 +130,13 @@ def headings_of(text: str) -> list[str]:
 
 def project_docs(repo_root: Path = REPO_ROOT) -> list[Path]:
     """Permanent project docs outside the guidance stack: root README,
-    RELEASE_NOTES, ROADMAP, CONTRIBUTING, SECURITY, every one-to-three-level `*/README.md`
+    RELEASE_NOTES, ROADMAP, CONTRIBUTING, SECURITY, ADOPTING, CODE_OF_CONDUCT, every one-to-three-level `*/README.md`
     and the `.claude/agents/*.md` files."""
-    docs = [
-        repo_root / name for name in ("README.md", "RELEASE_NOTES.md", "ROADMAP.md", "CONTRIBUTING.md", "SECURITY.md")
-    ]
+    names = (
+        "README.md", "RELEASE_NOTES.md", "ROADMAP.md", "CONTRIBUTING.md", "SECURITY.md", "ADOPTING.md",
+        "CODE_OF_CONDUCT.md",
+    )  # fmt: skip
+    docs = [repo_root / name for name in names]
     docs.append(repo_root / "tests" / "README.md")
     for pattern in ("*/README.md", "*/*/README.md", "*/*/*/README.md", ".claude/agents/*.md"):
         docs += sorted(p for p in repo_root.glob(pattern) if not _walk_skipped(p, repo_root))
