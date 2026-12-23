@@ -75,6 +75,8 @@ _CONSTRAINT_STARTS = frozenset({"CONSTRAINT", "CHECK", "FOREIGN", "PRIMARY", "UN
 _CREATE_MODIFIERS = frozenset({"GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED", "UNIQUE", "FOREIGN"})
 _ON_WORDS = frozenset({"TRUE", "ON"})  # the only values read as turning a boolean option on (the rest: off)
 _ON_STRINGS = frozenset({"'true'", "'on'", "'1'"})
+# In a WITH query `update` after one of these, a comma or a dot is a name, not a main verb (`select`: after a dot).
+_BEFORE_A_NAME = frozenset({"WITH", "RECURSIVE", "BY", "CYCLE", "SET", "USING", "TO", "DEFAULT"})
 _SET_HAZARDS = frozenset({"TABLESPACE", "LOGGED", "UNLOGGED"})
 # `ADD COLUMN` definitions that build an index or rewrite the table: the phrase and its reason.
 _COLUMN_HAZARDS = (
@@ -207,18 +209,51 @@ def _vacuum(tokens: Sequence[Token], _created: set[Name]) -> list[Verdict]:
 
 
 def _create(tokens: Sequence[Token], created: set[Name]) -> list[Verdict]:
-    """CREATE: an index without CONCURRENTLY on an older table is a hazard; a table is remembered as created."""
+    """CREATE: an index without CONCURRENTLY on an older table is a hazard and `TABLE ... AS` with a CTE that
+    deletes is destructive; a table is remembered as created."""
     i = 3 if _at(tokens, 1, "OR", "REPLACE") else 1
     while i < len(tokens) and tokens[i].keyword in _CREATE_MODIFIERS:
         i += 1
     kind = tokens[i].keyword if i < len(tokens) else ""
     if kind == "INDEX":
         return _create_index(tokens[i + 1 :], created)
-    if kind == "TABLE" and not _at(tokens, i + 1, "IF", "NOT", "EXISTS"):  # IF NOT EXISTS may find an old table
+    if kind != "TABLE":
+        return []
+    if not _at(tokens, i + 1, "IF", "NOT", "EXISTS"):  # IF NOT EXISTS may find an old table
         name, _ = _name(tokens, i + 1)
         if name:
             created.add(name)
-    return []
+    return [(Risk.DESTRUCTIVE, "CREATE TABLE AS with DELETE")] if _has_delete_in_cte(tokens) else []
+
+
+def _has_delete_in_cte(tokens: Sequence[Token]) -> bool:
+    """Whether a CTE's statement is a DELETE or a MERGE with a DELETE action. PostgreSQL allows a data-modifying
+    statement only there, in a group opened after AS or MATERIALIZED. `delete` can also be a name, so only a
+    `DELETE FROM` ahead of the group's main verb counts, or a `THEN DELETE` after its `MERGE INTO` (a column named
+    `delete` after a CASE's THEN in that MERGE counts too: a false alarm on the safe side)."""
+    waiting: set[int] = set()  # depths of such groups whose main verb has not appeared yet
+    merging: set[int] = set()  # depths of such groups whose main verb is MERGE
+    for i, token in enumerate(tokens):
+        if _is_punct(token, "("):
+            merging.discard(token.depth + 1)
+            if i and tokens[i - 1].keyword in ("AS", "MATERIALIZED"):
+                waiting.add(token.depth + 1)
+            else:
+                waiting.discard(token.depth + 1)
+        elif token.depth in waiting:
+            if _at(tokens, i, "DELETE", "FROM"):
+                return True
+            if _at(tokens, i, "MERGE", "INTO"):
+                waiting.discard(token.depth)
+                merging.add(token.depth)
+                continue
+            dotted = tokens[i - 1].is_dot
+            named = dotted or _is_punct(tokens[i - 1], ",") or tokens[i - 1].keyword in _BEFORE_A_NAME
+            if (token.keyword == "SELECT" and not dotted) or (token.keyword == "UPDATE" and not named):
+                waiting.discard(token.depth)
+        elif token.depth in merging and _at(tokens, i, "THEN", "DELETE"):
+            return True
+    return False
 
 
 def _create_index(tokens: Sequence[Token], created: set[Name]) -> list[Verdict]:
@@ -248,9 +283,7 @@ def _alter_table(tokens: Sequence[Token], created: set[Name]) -> list[Verdict]:
     if _at(tokens, i, "ALL", "IN"):
         return [(Risk.LOCK_HAZARD, "SET TABLESPACE")]
     i += 2 if _at(tokens, i, "IF", "EXISTS") else 0
-    i += 1 if _at(tokens, i, "ONLY") else 0
-    name, i = _name(tokens, i)
-    i += 1 if i < len(tokens) and tokens[i].text == "*" else 0
+    name, i = _altered_name(tokens, i)
     actions = _split_commas(tokens[i:])
     if name in created:
         actions = [action for action in actions if _at(action, 0, "ATTACH", "PARTITION")]
@@ -261,6 +294,17 @@ def _alter_table(tokens: Sequence[Token], created: set[Name]) -> list[Verdict]:
             created.discard(_name(action, 1)[0])
     verdicts = (_table_action(action) for action in actions)
     return [verdict for verdict in verdicts if verdict]
+
+
+def _altered_name(tokens: Sequence[Token], start: int) -> tuple[Name, int]:
+    """The table ALTER TABLE names at *start* (`name [*]`, `ONLY name` or `ONLY (name)`), and the index after it."""
+    only = _at(tokens, start, "ONLY")
+    i = start + only
+    wrapped = only and i < len(tokens) and _is_punct(tokens[i], "(")
+    name, i = _name(tokens, i + wrapped)
+    i += wrapped  # the closing `)`
+    i += 1 if i < len(tokens) and tokens[i].text == "*" else 0
+    return name, i
 
 
 def _table_action(action: Sequence[Token]) -> Verdict | None:

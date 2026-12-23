@@ -387,7 +387,8 @@ and semicolons) is `unknown` ("no statement"). It runs nothing, takes no connect
 parse tree: a lexer skips comments (`--` to the next newline or carriage return, nested `/* */`) and reads `'...'`,
 `E'...'`, dollar-quoted strings and quoted identifiers (`U&"..."` is one, kept as written, so never a plain name),
 splits statements on the `;` outside parentheses and outside a `BEGIN ATOMIC ... END` body, read
-only in a statement that starts `CREATE [OR REPLACE] FUNCTION` or `PROCEDURE`, and splits `ALTER TABLE` actions on the
+only in a statement that starts `CREATE [OR REPLACE] FUNCTION` or `PROCEDURE` and closed at the `END` that follows a `;`
+(or `ATOMIC` itself), so a `case` or `end` label does not count, and splits `ALTER TABLE` actions on the
 commas outside parentheses. Whitespace is PostgreSQL's six characters (space, tab, newline, carriage return, form feed,
 vertical tab); every non-ASCII character is an identifier character, and keywords and unquoted names fold ASCII letters
 only (`ä` is not `Ä`, a keyword spelled with `ı` or `ſ` is no keyword); strings split by a newline (`'a'` newline
@@ -396,8 +397,8 @@ comment, and a psql `\` command, make their statement `unknown`. Function and pr
 
 | Risk | Statements |
 |---|---|
-| `destructive` | every `DROP` (`IF EXISTS`, `DROP INDEX` and `DROP OWNED` included); `ALTER TABLE ... DROP [COLUMN]` and `DROP CONSTRAINT` (a column's `DROP DEFAULT`, `DROP NOT NULL`, `DROP EXPRESSION` and `DROP IDENTITY` are not); an `ALTER` of another object with a `DROP` action; `TRUNCATE`; `DELETE`; a `MERGE` with a `DELETE`; a `COPY` of a `DELETE` or `MERGE` query (`COPY (DELETE ... RETURNING ...) TO ...`) |
-| `lock_hazard` | `CREATE [UNIQUE] INDEX` without `CONCURRENTLY`; `ADD CONSTRAINT` and `ADD NOT NULL` (PostgreSQL 18) without `NOT VALID` (`PRIMARY KEY` or `UNIQUE ... USING INDEX` is safe); `ALTER COLUMN ... TYPE` and `SET DATA TYPE`; `SET NOT NULL`; `REINDEX` (also with `CONCURRENTLY` turned off in its option list: only no value, `true`, `on`, `1` or those as a string leave it on) and `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` (a `.concurrently` name is not the keyword); `VACUUM FULL`; `CLUSTER`; `LOCK`; `SET TABLESPACE`; `SET LOGGED` and `SET UNLOGGED`; `ATTACH PARTITION`; `DETACH PARTITION` without `CONCURRENTLY`; `ADD COLUMN` with an inline `PRIMARY KEY`, `UNIQUE` or `GENERATED ... STORED` |
+| `destructive` | every `DROP` (`IF EXISTS`, `DROP INDEX` and `DROP OWNED` included); `ALTER TABLE ... DROP [COLUMN]` and `DROP CONSTRAINT` (a column's `DROP DEFAULT`, `DROP NOT NULL`, `DROP EXPRESSION` and `DROP IDENTITY` are not); an `ALTER` of another object with a `DROP` action; `TRUNCATE`; `DELETE`; a `MERGE` with a `DELETE`; a `COPY` of a `DELETE` or `MERGE` query (`COPY (DELETE ... RETURNING ...) TO ...`); a `CREATE TABLE ... AS` whose `WITH` holds a `DELETE` query or a `MERGE` with a `DELETE` action |
+| `lock_hazard` | `CREATE [UNIQUE] INDEX` without `CONCURRENTLY`; `ADD CONSTRAINT` and `ADD NOT NULL` (PostgreSQL 18) without `NOT VALID` (`PRIMARY KEY` or `UNIQUE ... USING INDEX` is rated `safe`; for nullable columns see Known limitations); `ALTER COLUMN ... TYPE` and `SET DATA TYPE`; `SET NOT NULL`; `REINDEX` (also with `CONCURRENTLY` turned off in its option list: only no value, `true`, `on`, `1` or those as a string leave it on) and `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` (a `.concurrently` name is not the keyword); `VACUUM FULL`; `CLUSTER`; `LOCK`; `SET TABLESPACE`; `SET LOGGED` and `SET UNLOGGED`; `ATTACH PARTITION`; `DETACH PARTITION` without `CONCURRENTLY`; `ADD COLUMN` with an inline `PRIMARY KEY`, `UNIQUE` or `GENERATED ... STORED` |
 | `unknown` | `DO`, `CALL`, `EXECUTE`, `SELECT`, `WITH`, `MERGE` without a `DELETE`, other `VACUUM`, `COPY ... PROGRAM` (runs a shell command on the server), transaction control, a statement that does not start with a word or starts with any other keyword, and a statement the lexer cannot read to its end |
 | `safe` | `INSERT`, `UPDATE`, `COPY` otherwise, `GRANT`, `REVOKE`, `COMMENT`, `SET`, `RESET`, `ANALYZE`; every other `CREATE`, including `CREATE [OR REPLACE] FUNCTION` and `PROCEDURE`; every other `ALTER`, such as a rename, an owner change, `VALIDATE CONSTRAINT`, `SET (...)` and `SET ACCESS METHOD` |
 
@@ -1048,9 +1049,23 @@ also with `--format json`):
 - Murozond reads keywords, not a parse tree, and guards against mistakes, not SQL written to hide a statement from it:
   a construct it does not model is read by its leading keywords, and a `DO` block, a function body and dynamic SQL
   are never read. Other statements that change name resolution (for example a `GRANT` on a schema earlier in the
-  `search_path`) do not end the created-table exemption. Table rewrites and scans it does not flag: a volatile `DEFAULT` on `ADD COLUMN`, `ADD COLUMN ...
-  GENERATED ... AS IDENTITY` and `serial` (a volatile fill), `ADD COLUMN ... REFERENCES` with a default (a foreign-key
-  check scan), `ALTER COLUMN ... SET EXPRESSION AS` (PostgreSQL 17+) and `SET ACCESS METHOD`.
+  `search_path`) do not end the created-table exemption. A `MERGE` in the `WITH` of a `CREATE TABLE ... AS` that
+  deletes nothing but reads a column named `delete` right after a `CASE`'s `THEN` is rated `destructive`.
+- Table rewrites and scans Murozond does not flag (each is rated `safe`):
+  - a volatile `DEFAULT` on `ADD COLUMN`;
+  - `ADD COLUMN ... GENERATED ... AS IDENTITY` and `serial` (a volatile fill);
+  - `ADD COLUMN ... REFERENCES` with a default (a foreign-key check scan);
+  - `ALTER COLUMN ... SET EXPRESSION AS` (PostgreSQL 17+);
+  - `SET ACCESS METHOD`;
+  - `ADD COLUMN ... CHECK (...)`: scans the table without rewriting it, under `ACCESS EXCLUSIVE`;
+  - `ADD COLUMN` whose type is a domain with a constraint (`CHECK` or `NOT NULL`): rewrites the table, with or
+    without a default, under `ACCESS EXCLUSIVE`;
+  - `CREATE TABLE ... PARTITION OF` a table that has a default partition: scans the default partition under
+    `ACCESS EXCLUSIVE`;
+  - `ADD PRIMARY KEY USING INDEX` on nullable columns: sets them `NOT NULL`, so it scans the table under
+    `ACCESS EXCLUSIVE` (no scan when they are already `NOT NULL`);
+  - `ALTER TYPE ... ALTER ATTRIBUTE ... TYPE ... CASCADE`: rewrites every typed table of that type, under
+    `ACCESS EXCLUSIVE`.
 - The drift check runs in its own transaction before the first step: drift made between it and the first step is not
   seen, and the run's fingerprint absorbs it unrecorded.
 - Murozond reads strings as with `standard_conforming_strings = on` (PostgreSQL's default); `apply` does not check the

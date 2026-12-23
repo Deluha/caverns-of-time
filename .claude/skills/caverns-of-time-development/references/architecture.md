@@ -45,7 +45,7 @@ and no doc describes behaviour that is not built.
   once, in `pyproject.toml`, and read at import.
 - `dev_tools/` and `tests/` are not packaged.
 - The `chromie` console script (`caverns_of_time.chromie:main`) is always installed; its driver comes with the optional `cli` extra (psycopg 3), and the library imports no driver.
-- Runtime dependencies are ask-first; the `dev` extra carries the tooling and the test suite's drivers (psycopg 3 and psycopg2).
+- Runtime dependencies are ask-first; the `dev` extra carries the tooling, hypothesis and the test suite's drivers (psycopg 3 and psycopg2).
 
 ## Tech stack
 

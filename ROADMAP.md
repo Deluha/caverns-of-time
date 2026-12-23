@@ -54,7 +54,7 @@ the checksum, the fingerprint format or the epoch layout. Scope approved by the 
 
 | Phase | Status | Pull request |
 |---|---|---|
-| 9 — Guard and SQL reading | Planned | |
+| 9 — Guard and SQL reading | In review | [#14](https://github.com/Deluha/caverns-of-time/pull/14) |
 | 10 — Ledger and concurrency | Planned | |
 | 11 — Epochs and drift reads | Planned | |
 | 12 — CLI, Timewalking and release | Planned | |
@@ -64,7 +64,7 @@ the checksum, the fingerprint format or the epoch layout. Scope approved by the 
 | # | Phase | Item | Decision |
 |---|---|---|---|
 | P1 | All | Patch rule | v0.1.1 may refuse something v0.1.0 accepted only where the old result contradicts the documentation or could never work. |
-| P2 | 9 | Destructive list | The two forms in Phase 9 commit 2 are added. The documentation calls `DELETE` and `DROP COLUMN` destructive but lists every other `CREATE` as `safe`; that row is corrected. |
+| P2 | 9 | Destructive list | The forms in Phase 9 commit 2 are added (the `MERGE` form added by the owner on 2026-12-23). The documentation calls `DELETE` and `DROP COLUMN` destructive but lists every other `CREATE` as `safe`; that row is corrected. |
 | P3 | 9 | Property tests | `hypothesis` joins the `dev` extra; no runtime dependency. |
 | P4 | 10 | Lock for a run | `apply` holds one session lock for the whole run, polled in short transactions. No run identifier is needed; a second runner may time out during a long run. Transaction-mode poolers are already unsupported. |
 | P5 | 10 | `ROLLBACK` in a step | Refused; `ROLLBACK TO SAVEPOINT` stays allowed. `BEGIN` and `COMMIT` are documented in v0.1.1; refusing them is proposed for v0.2. |
@@ -81,7 +81,7 @@ First, because Phase 10 uses the same SQL splitter.
 | Commit | Content |
 |---|---|
 | 1 | The splitter reads `AS case` inside a `BEGIN ATOMIC` body correctly, so a following `DROP TABLE` is seen. |
-| 2 | `CREATE TABLE ... AS WITH d AS (DELETE ...) SELECT ...` and `ALTER TABLE ONLY (name) DROP COLUMN` are rated `destructive`. |
+| 2 | `CREATE TABLE ... AS WITH d AS (DELETE ...) SELECT ...` and `ALTER TABLE ONLY (name) DROP COLUMN` are rated `destructive`; so is a `MERGE` with a `DELETE` action in such a `WITH` (added by the owner, 2026-12-23). |
 | 3 | Property-based tests for the splitter, the classifier and the checksum. |
 | 4 | Docs: the known scans and rewrites rated `safe`; release notes. |
 

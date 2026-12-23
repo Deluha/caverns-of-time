@@ -86,6 +86,9 @@ def test_the_risk_is_the_worst_finding() -> None:
         ("ALTER DOMAIN d DROP CONSTRAINT c", "ALTER DOMAIN DROP"),
         ("ALTER PUBLICATION p DROP TABLE t", "ALTER PUBLICATION DROP"),
         ("ALTER EXTENSION e DROP TABLE t", "ALTER EXTENSION DROP"),
+        ("ALTER TABLE ONLY (t) DROP COLUMN a", "ALTER TABLE DROP COLUMN"),
+        ("ALTER TABLE IF EXISTS ONLY (s.a) DROP CONSTRAINT c", "ALTER TABLE DROP CONSTRAINT"),
+        ("ALTER FOREIGN TABLE ONLY (a) DROP COLUMN x", "ALTER TABLE DROP COLUMN"),
     ],
 )
 def test_destructive_statements(sql: str, reason: str) -> None:
@@ -112,6 +115,122 @@ def test_statements_that_are_not_destructive(sql: str) -> None:
     assert D not in {risk for risk, _, _ in found(sql)}
 
 
+_GONE = "(DELETE FROM b RETURNING *)"
+# A DELETE behind a nested WITH whose SEARCH or CYCLE clause names a column; the clause goes between the two.
+_NESTED = "CREATE TABLE n AS WITH d AS (WITH RECURSIVE r({0}) AS (SELECT 1 UNION ALL SELECT {0}+1 FROM r WHERE {0}<3)"
+_THEN_GONE = "DELETE FROM b RETURNING *) SELECT * FROM d"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"CREATE TABLE n AS WITH d AS {_GONE} SELECT * FROM d",
+        f"CREATE TABLE IF NOT EXISTS n AS WITH d AS {_GONE} SELECT * FROM d",
+        f"CREATE TEMP TABLE n AS WITH d AS {_GONE} SELECT * FROM d",
+        f"CREATE UNLOGGED TABLE n AS WITH d AS {_GONE} SELECT * FROM d",
+        f"CREATE TABLE n (x, y) AS WITH d AS {_GONE} SELECT * FROM d",
+        f"CREATE TABLE n AS (WITH d AS {_GONE} SELECT * FROM d)",
+        f"CREATE TABLE n AS ((WITH d AS {_GONE} SELECT * FROM d))",
+        f"CREATE TABLE n AS WITH d AS MATERIALIZED {_GONE} SELECT * FROM d",
+        f"CREATE TABLE n AS WITH d AS NOT MATERIALIZED {_GONE} SELECT * FROM d",
+        f"CREATE TABLE n AS WITH c AS (SELECT 1), d AS {_GONE} SELECT * FROM d",
+        f"CREATE TABLE n AS WITH delete AS {_GONE} SELECT * FROM delete",
+        "CREATE TABLE n AS WITH d AS (WITH e AS (SELECT 1) DELETE FROM b RETURNING *) SELECT * FROM d",
+        "CREATE TABLE n AS WITH d AS (WITH update AS (SELECT 1) DELETE FROM b RETURNING *) SELECT * FROM d",
+        "CREATE TABLE n AS WITH d AS (WITH update (q) AS (SELECT 1) DELETE FROM b RETURNING *) SELECT * FROM d",
+        "create table n as with d as (delete from b returning *) select * from d",
+        f"{_NESTED.format('update')} SEARCH DEPTH FIRST BY update SET o {_THEN_GONE}",
+        f"{_NESTED.format('update')} CYCLE update SET o USING p {_THEN_GONE}",
+        f"{_NESTED.format('k')} SEARCH DEPTH FIRST BY k SET update {_THEN_GONE}",
+        f"{_NESTED.format('k')} CYCLE k SET c TO update 'x' DEFAULT update 'y' USING p {_THEN_GONE}",
+        f"{_NESTED.format('k')} CYCLE k SET c TO ns.update 'x' DEFAULT ns.update 'y' USING p {_THEN_GONE}",
+        f"{_NESTED.format('k')} CYCLE k SET c TO ns.select 'x' DEFAULT ns.select 'y' USING p {_THEN_GONE}",
+        f"{_NESTED.format('k')} CYCLE k SET c USING update {_THEN_GONE}",
+        "CREATE TABLE n AS WITH d AS (WITH RECURSIVE update AS (SELECT 1) DELETE FROM b RETURNING *) SELECT * FROM d",
+        "CREATE TABLE n AS WITH d AS (WITH a AS (SELECT 1), update AS (SELECT 1) DELETE FROM b RETURNING *) "
+        "SELECT * FROM d",
+    ],
+)
+def test_create_table_as_with_a_delete_query(sql: str) -> None:
+    assert found(sql) == [(D, 1, "CREATE TABLE AS with DELETE")]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE TABLE n AS SELECT 1 AS delete",
+        "CREATE TABLE n AS SELECT 1 delete",
+        "CREATE TABLE n AS SELECT (1) delete FROM t",
+        "CREATE TABLE n AS (SELECT (1) delete FROM t)",
+        "CREATE TABLE n AS WITH delete AS (SELECT 1 AS q) SELECT delete.q FROM delete",
+        "CREATE TABLE n AS WITH d AS (SELECT 1 delete FROM t) SELECT * FROM d",
+        "CREATE TABLE n AS WITH d AS (WITH e AS (SELECT 1) SELECT (1) delete FROM t) SELECT * FROM d",
+        "CREATE TABLE n AS SELECT substring(delete FROM 2) FROM t",
+        "CREATE TABLE n AS WITH d AS (SELECT substring(delete FROM 2) FROM t) SELECT * FROM d",
+        "CREATE TABLE n AS WITH d AS (SELECT trim(delete FROM x) FROM t) SELECT * FROM d",
+        "CREATE TABLE n AS WITH d AS (UPDATE t SET x = delete FROM u RETURNING *) SELECT * FROM d",
+        "CREATE TABLE n (delete int, k int REFERENCES p ON DELETE CASCADE)",
+        "CREATE TABLE n (delete int, g int GENERATED ALWAYS AS (substring(delete FROM 2)) STORED)",
+        'CREATE TABLE n AS WITH d AS (SELECT "delete" FROM t) SELECT * FROM d',
+        "CREATE TABLE n AS WITH d AS (SELECT r.delete FROM r) SELECT * FROM d",
+        "CREATE TABLE n AS WITH d AS (VALUES (1)) SELECT substring(delete FROM 2) FROM t",
+        "CREATE TABLE n AS SELECT count(*) OVER w FROM t WINDOW w AS (PARTITION BY delete)",
+        "CREATE TABLE n AS SELECT * FROM json_to_record('{}') AS (a int, delete text)",
+    ],
+)
+def test_create_table_with_delete_as_a_name_is_safe(sql: str) -> None:
+    assert found(sql) == []
+
+
+_MERGE = "MERGE INTO t USING s ON t.a = s.a"
+_MERGE_GONE = f"({_MERGE} WHEN MATCHED THEN DELETE RETURNING t.a)"
+_MERGE_KEPT = f"({_MERGE} WHEN MATCHED THEN UPDATE SET a = 1 RETURNING t.a)"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"CREATE TABLE n AS WITH m AS {_MERGE_GONE} SELECT * FROM m",
+        f"create table n as with m as {_MERGE_GONE.lower()} select * from m",
+        f"CREATE TABLE n AS WITH m AS MATERIALIZED {_MERGE_GONE} SELECT * FROM m",
+        f"CREATE TABLE n AS WITH c AS (SELECT 1), m AS {_MERGE_GONE} SELECT * FROM m",
+        "CREATE TABLE n AS WITH m AS (MERGE INTO ONLY t USING s ON t.a = s.a WHEN MATCHED THEN DELETE "
+        "RETURNING t.a) SELECT * FROM m",
+        f"CREATE TABLE n AS WITH m AS ({_MERGE} WHEN MATCHED AND t.a > 1 THEN DELETE RETURNING t.a) SELECT * FROM m",
+        f"CREATE TABLE n AS WITH m AS ({_MERGE} WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING t.a) SELECT * FROM m",
+        f"CREATE TABLE n AS WITH m AS ({_MERGE} WHEN MATCHED AND t.a > 1 THEN UPDATE SET a = 1 "
+        "WHEN MATCHED THEN DELETE RETURNING t.a) SELECT * FROM m",
+        "CREATE TABLE n AS WITH m AS (MERGE INTO t USING (SELECT a FROM s) u ON t.a = u.a WHEN MATCHED THEN DELETE "
+        "RETURNING t.a) SELECT * FROM m",
+        "CREATE TABLE n AS WITH m AS (WITH e AS (SELECT 1) MERGE INTO t USING s ON t.a = s.a "
+        "WHEN MATCHED THEN DELETE RETURNING t.a) SELECT * FROM m",
+    ],
+)
+def test_create_table_as_with_a_merge_that_deletes(sql: str) -> None:
+    assert found(sql) == [(D, 1, "CREATE TABLE AS with DELETE")]
+
+
+_CASE_DELETE = "(SELECT CASE WHEN true THEN delete END AS q FROM u)"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"CREATE TABLE n AS WITH m AS {_MERGE_KEPT} SELECT * FROM m",
+        f"CREATE TABLE n AS WITH m AS ({_MERGE} WHEN NOT MATCHED THEN INSERT VALUES (s.a) RETURNING t.a) "
+        "SELECT * FROM m",
+        f"CREATE TABLE n AS WITH m AS ({_MERGE} WHEN MATCHED THEN DO NOTHING RETURNING t.a) SELECT * FROM m",
+        "CREATE TABLE n AS WITH merge AS (SELECT CASE WHEN true THEN 1 END AS merge FROM t) SELECT * FROM merge",
+        f'CREATE TABLE n AS WITH m AS ({_MERGE} WHEN MATCHED THEN UPDATE SET "delete" = 1 '
+        'RETURNING CASE WHEN true THEN t."delete" END) SELECT * FROM m',
+        f"CREATE TABLE n AS WITH m AS {_MERGE_KEPT}, d AS {_CASE_DELETE} SELECT * FROM d",
+        f"CREATE TABLE n AS WITH m AS {_MERGE_KEPT} SELECT * FROM m, {_CASE_DELETE} v",
+    ],
+)
+def test_create_table_as_with_a_merge_that_deletes_nothing_is_safe(sql: str) -> None:
+    assert found(sql) == []
+
+
 def test_merge_without_delete_is_unknown() -> None:
     assert found("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN UPDATE SET a = 1") == [(U, 1, "MERGE")]
 
@@ -133,6 +252,7 @@ def test_merge_without_delete_is_unknown() -> None:
         ("ALTER TABLE t ADD CONSTRAINT c UNIQUE (a) USING INDEX TABLESPACE ts", "ADD CONSTRAINT without NOT VALID"),
         ("ALTER TABLE t ADD CONSTRAINT c CHECK (NOT valid)", "ADD CONSTRAINT without NOT VALID"),
         ("ALTER TABLE t ALTER COLUMN a TYPE bigint", "ALTER COLUMN TYPE"),
+        ("ALTER TABLE ONLY (a) ALTER COLUMN x TYPE bigint", "ALTER COLUMN TYPE"),
         ("ALTER TABLE t ALTER a SET DATA TYPE text USING a::text", "ALTER COLUMN TYPE"),
         ('ALTER TABLE t ALTER COLUMN "type" TYPE text', "ALTER COLUMN TYPE"),
         ("ALTER TABLE t ALTER COLUMN a SET NOT NULL", "SET NOT NULL"),
@@ -211,6 +331,9 @@ def test_lock_hazards(sql: str, reason: str) -> None:
         "ALTER TABLE t ADD NOT NULL a NOT VALID",
         "ALTER TABLE t ADD COLUMN c int NOT NULL DEFAULT 0",
         "REFRESH MATERIALIZED VIEW CONCURRENTLY v",
+        "ALTER TABLE ONLY (t) ADD COLUMN a int",
+        "ALTER TABLE ONLY (",
+        "ALTER TABLE ONLY (a",
     ],
 )
 def test_the_safe_counterparts(sql: str) -> None:
@@ -222,6 +345,8 @@ def test_a_table_created_earlier_in_the_sql_is_new() -> None:
     assert found(sql) == []
     assert found("CREATE TABLE t (a int); CREATE INDEX i ON ONLY t (a); ALTER TABLE ONLY t ADD CHECK (a > 0)") == []
     assert found('CREATE TEMP TABLE "T" (a int); ALTER TABLE "T" ALTER a SET NOT NULL') == []
+    assert found("CREATE TABLE t (a int); ALTER TABLE ONLY (t) DROP COLUMN a") == []
+    assert found("CREATE TABLE s.a (x int); ALTER TABLE IF EXISTS ONLY (s.a) DROP COLUMN x") == []
     assert found("CREATE FOREIGN TABLE f (a int) SERVER s; ALTER FOREIGN TABLE f DROP COLUMN a") == []
 
 
@@ -534,6 +659,30 @@ def test_a_case_or_end_after_a_dot_is_a_name_inside_a_begin_atomic_body() -> Non
     )
     assert found(sql) == [(D, 2, "DROP TABLE")]
     assert len(_sql.split(sql)) == 3
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "1 AS case",
+        "1 case",
+        "1 AS end",
+        "1 end",
+        "CASE WHEN true THEN (SELECT 1 end) END end",
+        '";" end FROM (SELECT 1 AS ";") s',
+        "atomic end FROM (SELECT 1 AS atomic) s",
+    ],
+)
+def test_a_case_or_end_label_does_not_move_the_end_of_a_begin_atomic_body(column: str) -> None:
+    sql = f"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT {column}; END; DROP TABLE t"
+    assert found(sql) == [(D, 2, "DROP TABLE")]
+    assert len(_sql.split(sql)) == 2
+
+
+def test_an_empty_begin_atomic_body_closes_at_its_end() -> None:
+    sql = "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC END; DROP TABLE t"
+    assert found(sql) == [(D, 2, "DROP TABLE")]
+    assert len(_sql.split(sql)) == 2
 
 
 def test_a_plain_begin_does_not_open_a_body() -> None:
