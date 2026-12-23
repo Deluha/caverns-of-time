@@ -2,6 +2,24 @@
 
 What shipped, newest first. What is planned: `ROADMAP.md`.
 
+## v0.1.1 — in development
+
+### Phase 9 — Guard and SQL reading
+
+Murozond now flags statements it missed or rated `safe`, although the documentation calls them risky.
+
+- A column label `case` in a `BEGIN ATOMIC` body no longer hides the statements after it (a following `DROP TABLE` was
+  not seen), and a label `end` no longer ends the body early.
+- `CREATE TABLE ... AS WITH ... (DELETE ...)` and `ALTER TABLE ONLY (name) DROP COLUMN` are rated `destructive`. The
+  parenthesised `ONLY (name)` form is now read for every `ALTER TABLE` action, so its lock hazards are reported as
+  documented.
+- **Upgrade:** a step to be run (pending or reapplied) with one of these forms that v0.1.0 accepted is now refused
+  until its label is named in `apply`'s `acknowledge` argument or with `chromie apply --acknowledge LABEL`. Steps
+  already applied are unaffected.
+- Property-based tests of the splitter, the classifier and the checksum. Hypothesis joins the `dev` extra only; no
+  runtime dependency is added.
+- The known limitations list further scans and rewrites that are rated `safe`.
+
 ## v0.1.0 — 2026-12-09
 
 A generic Python library and CLI that gives a PostgreSQL database a recorded past: a migration ledger, a CLI, epochs,
