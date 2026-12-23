@@ -94,7 +94,8 @@ First, because Phase 10 uses the same SQL splitter.
 | 3 | An error at commit or after `SET ROLE` leaves a `failed` row. A lost connection raises the documented error. |
 | 4 | Refused before running: a `ROLLBACK` of the step's transaction, `COPY ... FROM STDIN`, and a check with several statements. |
 | 5 | Two concurrent first installs record each own step once. `install` refuses a ledger table without its triggers. A step file with a byte-order mark runs. |
-| 6 | Docs: `COMMIT` in a step, checks that read a table from an earlier pending step; release notes. |
+| 6 | Guard: a comma inside `[ ]` no longer splits an `ALTER TABLE` action, so `ADD COLUMN ... DEFAULT ARRAY[x, y] UNIQUE` is rated `lock_hazard`, as documented (added by the owner, 2026-12-23). |
+| 7 | Docs: `COMMIT` in a step, checks that read a table from an earlier pending step; the four scans rated `safe` that the v0.2 guard candidate names, as known limitations (added by the owner, 2026-12-23); release notes. |
 
 ### Phase 11 — Epochs and drift reads
 
@@ -118,7 +119,10 @@ First, because Phase 10 uses the same SQL splitter.
 - Fingerprint: a new format covering partitions, `NO INHERIT`, security-related view options and dotted names,
   with an upgrade path.
 - Timewalking: no false differences for `varchar` columns with a `CHECK ... IN` list.
-- Guard: flag the remaining scans and rewrites; refuse all transaction control.
+- Guard: flag the remaining scans and rewrites; refuse all transaction control. The scans include (added by the
+  owner, 2026-12-23): a `NOT VALID` constraint validated in the same step; `ADD COLUMN` with a virtual generated
+  column and `NOT NULL`; `ALTER CONSTRAINT ... ENFORCED` on a foreign key; and a foreign key added to a table
+  created and filled in the same step, which reads the referenced table.
 - Epochs: exact decimals; streaming `diff` and `as_of`.
 - CLI: JSON output when a prompt is declined.
 - Twin (added by the owner, 2026-12-23): show today's data as if one import or step had never run. The live
