@@ -121,6 +121,11 @@ First, because Phase 10 uses the same SQL splitter.
 - Guard: flag the remaining scans and rewrites; refuse all transaction control.
 - Epochs: exact decimals; streaming `diff` and `as_of`.
 - CLI: JSON output when a prompt is declined.
+- Twin (added by the owner, 2026-12-23): show today's data as if one import or step had never run. The live
+  database is only read; a scratch database gets a starting epoch's schema and rows, then every later applied
+  step except the unwanted one. A control run that leaves nothing out shows what the recorded history cannot
+  explain. Open: how a load must be recorded, how a step is linked to its input (may touch the ledger schema or
+  the epoch layout), what happens when the control run does not match today's data, and the name.
 
 ## Later
 
