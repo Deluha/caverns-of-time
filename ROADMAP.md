@@ -4,7 +4,7 @@ The planned scope of the next release. `RELEASE_NOTES.md` records what shipped; 
 what is planned. A release's section leaves this file when the release is tagged. Owner decisions are dated.
 
 v0.1.0 shipped on 2026-12-09 (`RELEASE_NOTES.md`); its decisions are in the git history of this file. The
-next release's section is added when its scope is approved.
+next release is v0.1.1, below.
 
 ## Scope rules (owner decisions, 2026-11-22)
 
@@ -45,6 +45,83 @@ is merged. Kick-off prompt: "Implement Phase N of `ROADMAP.md` following its Run
 6. **Stay in scope.** The scope rules bind every phase. A phase that finds an agreed item infeasible, or
    needs something not listed here, stops and asks the owner; it never narrows or widens scope itself.
 
+## v0.1.1 — Corrections
+
+Makes v0.1.0 do what its documentation says. No new commands or parameters, and no change to the ledger schema,
+the checksum, the fingerprint format or the epoch layout. Scope approved by the owner, 2026-12-23.
+
+### Status
+
+| Phase | Status | Pull request |
+|---|---|---|
+| 9 — Guard and SQL reading | Planned | |
+| 10 — Ledger and concurrency | Planned | |
+| 11 — Epochs and drift reads | Planned | |
+| 12 — CLI, Timewalking and release | Planned | |
+
+### Sign-off decisions (owner, 2026-12-23: P1–P10 confirmed; P5, P6 and P8 amended the same day)
+
+| # | Phase | Item | Decision |
+|---|---|---|---|
+| P1 | All | Patch rule | v0.1.1 may refuse something v0.1.0 accepted only where the old result contradicts the documentation or could never work. |
+| P2 | 9 | Destructive list | The two forms in Phase 9 commit 2 are added. The documentation calls `DELETE` and `DROP COLUMN` destructive but lists every other `CREATE` as `safe`; that row is corrected. |
+| P3 | 9 | Property tests | `hypothesis` joins the `dev` extra; no runtime dependency. |
+| P4 | 10 | Lock for a run | `apply` holds one session lock for the whole run, polled in short transactions. No run identifier is needed; a second runner may time out during a long run. Transaction-mode poolers are already unsupported. |
+| P5 | 10 | `ROLLBACK` in a step | Refused; `ROLLBACK TO SAVEPOINT` stays allowed. `BEGIN` and `COMMIT` are documented in v0.1.1; refusing them is proposed for v0.2. |
+| P6 | 10, 12 | Byte-order mark | Ignored wherever the SQL is read or run: the guard, the `no-transaction` marker, the dump check and the execution. The checksum and the stored text keep it: removing it on load would turn a baselined file into a `conflict`. |
+| P7 | 11 | Snapshot locks | Every registered table is locked in `ACCESS SHARE` for the whole copy, so a schema change on any of them waits longer. |
+| P8 | 11 | Size limit | `max_bytes` counts inheritance children, which can refuse a snapshot that passed before: an explicit exception to P1. Raising `max_bytes` is the way out. |
+| P9 | 12 | Rebuild settings | Session settings are reset after each ledger row that has a fingerprint, which marks the end of a run; within a run they carry over, as in a live run. A run that stored no fingerprint (for example, after a lost connection) is documented as a limitation. |
+| P10 | 12 | Dry run | `baseline --dry-run` with a missing dump exits 2, as the real run does. |
+
+### Phase 9 — Guard and SQL reading
+
+First, because Phase 10 uses the same SQL splitter.
+
+| Commit | Content |
+|---|---|
+| 1 | The splitter reads `AS case` inside a `BEGIN ATOMIC` body correctly, so a following `DROP TABLE` is seen. |
+| 2 | `CREATE TABLE ... AS WITH d AS (DELETE ...) SELECT ...` and `ALTER TABLE ONLY (name) DROP COLUMN` are rated `destructive`. |
+| 3 | Property-based tests for the splitter, the classifier and the checksum. |
+| 4 | Docs: the known scans and rewrites rated `safe`; release notes. |
+
+### Phase 10 — Ledger and concurrency
+
+| Commit | Content |
+|---|---|
+| 1 | Waiting for Caverns' lock no longer deadlocks with `CREATE INDEX CONCURRENTLY`. |
+| 2 | A second runner no longer reads a run in progress as drift, or reports a false `unknown`. Two-runner tests. |
+| 3 | An error at commit or after `SET ROLE` leaves a `failed` row. A lost connection raises the documented error. |
+| 4 | Refused before running: a `ROLLBACK` of the step's transaction, `COPY ... FROM STDIN`, and a check with several statements. |
+| 5 | Two concurrent first installs record each own step once. `install` refuses a ledger table without its triggers. A step file with a byte-order mark runs. |
+| 6 | Docs: `COMMIT` in a step, checks that read a table from an earlier pending step; release notes. |
+
+### Phase 11 — Epochs and drift reads
+
+| Commit | Content |
+|---|---|
+| 1 | A snapshot locks every registered table before its first read, so a concurrent `TRUNCATE`, rename or column drop cannot corrupt it. Change-during-snapshot tests. |
+| 2 | `as_of`, `diff` and the fingerprint each read from one consistent view. |
+| 3 | `max_bytes` counts inheritance children. A `\u0000` in JSON is refused by table and column name. |
+| 4 | Docs: number precision, `diff` blind spots and memory use, what drift does not cover; release notes. |
+
+### Phase 12 — CLI, Timewalking and release
+
+| Commit | Content |
+|---|---|
+| 1 | A malformed `--dsn` or `--scratch-dsn` never prints the password. A non-UTF-8 terminal or a closed pipe no longer turns success into exit 2. `baseline --dry-run` refuses a missing dump. |
+| 2 | A rebuild resets session settings between runs, keeps a `\restrict` line inside a function body, reads a dump with a byte-order mark, and refuses a dump that holds its own `COMMIT` (not yet reproduced: starts with a failing test). |
+| 3 | v0.1.1 release: version, release notes, stale lines in `README.md` and `SECURITY.md`, the `public` schema limitation; this section removed. |
+
+## v0.2 — Candidates (scope not approved)
+
+- Fingerprint: a new format covering partitions, `NO INHERIT`, security-related view options and dotted names,
+  with an upgrade path.
+- Timewalking: no false differences for `varchar` columns with a `CHECK ... IN` list.
+- Guard: flag the remaining scans and rewrites; refuse all transaction control.
+- Epochs: exact decimals; streaming `diff` and `as_of`.
+- CLI: JSON output when a prompt is declined.
+
 ## Later
 
 - Row-level history by trigger for slowly changing tables.
@@ -56,7 +133,6 @@ is merged. Kick-off prompt: "Implement Phase N of `ROADMAP.md` following its Run
   `drift --accept`.
 - Ledger tamper evidence: a hash chain over the rows and a `chromie verify`.
 - A run identifier tying one apply's ledger rows, fingerprint and drift record together.
-- Property-based tests for the checksum and the classifier.
 
 Not planned: expand-and-contract orchestration, declarative schema diff, OpenTelemetry hooks, shell
 completion, mutation testing, a separate SBOM.
