@@ -207,18 +207,45 @@ def _vacuum(tokens: Sequence[Token], _created: set[Name]) -> list[Verdict]:
 
 
 def _create(tokens: Sequence[Token], created: set[Name]) -> list[Verdict]:
-    """CREATE: an index without CONCURRENTLY on an older table is a hazard; a table is remembered as created."""
+    """CREATE: an index without CONCURRENTLY on an older table is a hazard and `TABLE ... AS` with a DELETE query
+    is destructive; a table is remembered as created."""
     i = 3 if _at(tokens, 1, "OR", "REPLACE") else 1
     while i < len(tokens) and tokens[i].keyword in _CREATE_MODIFIERS:
         i += 1
     kind = tokens[i].keyword if i < len(tokens) else ""
     if kind == "INDEX":
         return _create_index(tokens[i + 1 :], created)
-    if kind == "TABLE" and not _at(tokens, i + 1, "IF", "NOT", "EXISTS"):  # IF NOT EXISTS may find an old table
+    if kind != "TABLE":
+        return []
+    if not _at(tokens, i + 1, "IF", "NOT", "EXISTS"):  # IF NOT EXISTS may find an old table
         name, _ = _name(tokens, i + 1)
         if name:
             created.add(name)
-    return []
+    return [(Risk.DESTRUCTIVE, "CREATE TABLE AS with DELETE")] if _has_delete_in_cte(tokens) else []
+
+
+def _has_delete_in_cte(tokens: Sequence[Token]) -> bool:
+    """Whether a CTE's statement is a DELETE. PostgreSQL allows a data-modifying statement only there, in a group
+    opened after AS or MATERIALIZED. `delete` can also be a name, so only a `DELETE FROM` ahead of the group's main
+    verb counts."""
+    waiting: set[int] = set()  # depths of such groups whose main verb has not appeared yet
+    for i, token in enumerate(tokens):
+        if _is_punct(token, "("):
+            if i and tokens[i - 1].keyword in ("AS", "MATERIALIZED"):
+                waiting.add(token.depth + 1)
+            else:
+                waiting.discard(token.depth + 1)
+        elif token.depth in waiting:
+            if _at(tokens, i, "DELETE", "FROM"):
+                return True
+            if token.keyword == "SELECT" or (token.keyword == "UPDATE" and not _names_cte(tokens, i + 1)):
+                waiting.discard(token.depth)
+    return False
+
+
+def _names_cte(tokens: Sequence[Token], after: int) -> bool:
+    """Whether the token at *after* shows that the word before it names a CTE: `AS`, or its column list."""
+    return _at(tokens, after, "AS") or (after < len(tokens) and _is_punct(tokens[after], "("))
 
 
 def _create_index(tokens: Sequence[Token], created: set[Name]) -> list[Verdict]:
@@ -248,9 +275,7 @@ def _alter_table(tokens: Sequence[Token], created: set[Name]) -> list[Verdict]:
     if _at(tokens, i, "ALL", "IN"):
         return [(Risk.LOCK_HAZARD, "SET TABLESPACE")]
     i += 2 if _at(tokens, i, "IF", "EXISTS") else 0
-    i += 1 if _at(tokens, i, "ONLY") else 0
-    name, i = _name(tokens, i)
-    i += 1 if i < len(tokens) and tokens[i].text == "*" else 0
+    name, i = _altered_name(tokens, i)
     actions = _split_commas(tokens[i:])
     if name in created:
         actions = [action for action in actions if _at(action, 0, "ATTACH", "PARTITION")]
@@ -261,6 +286,17 @@ def _alter_table(tokens: Sequence[Token], created: set[Name]) -> list[Verdict]:
             created.discard(_name(action, 1)[0])
     verdicts = (_table_action(action) for action in actions)
     return [verdict for verdict in verdicts if verdict]
+
+
+def _altered_name(tokens: Sequence[Token], start: int) -> tuple[Name, int]:
+    """The table ALTER TABLE names at *start* (`name [*]`, `ONLY name` or `ONLY (name)`), and the index after it."""
+    only = _at(tokens, start, "ONLY")
+    i = start + only
+    wrapped = only and i < len(tokens) and _is_punct(tokens[i], "(")
+    name, i = _name(tokens, i + wrapped)
+    i += wrapped  # the closing `)`
+    i += 1 if i < len(tokens) and tokens[i].text == "*" else 0
+    return name, i
 
 
 def _table_action(action: Sequence[Token]) -> Verdict | None:
