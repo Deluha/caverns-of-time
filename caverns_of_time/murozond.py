@@ -75,8 +75,8 @@ _CONSTRAINT_STARTS = frozenset({"CONSTRAINT", "CHECK", "FOREIGN", "PRIMARY", "UN
 _CREATE_MODIFIERS = frozenset({"GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED", "UNIQUE", "FOREIGN"})
 _ON_WORDS = frozenset({"TRUE", "ON"})  # the only values read as turning a boolean option on (the rest: off)
 _ON_STRINGS = frozenset({"'true'", "'on'", "'1'"})
-# In a WITH query `update` after one of these, or after a comma, is a name, not a main verb.
-_BEFORE_A_NAME = frozenset({"WITH", "RECURSIVE", "BY", "CYCLE", "SET", "USING"})
+# In a WITH query `update` after one of these, a comma or a dot is a name, not a main verb (`select`: after a dot).
+_BEFORE_A_NAME = frozenset({"WITH", "RECURSIVE", "BY", "CYCLE", "SET", "USING", "TO", "DEFAULT"})
 _SET_HAZARDS = frozenset({"TABLESPACE", "LOGGED", "UNLOGGED"})
 # `ADD COLUMN` definitions that build an index or rewrite the table: the phrase and its reason.
 _COLUMN_HAZARDS = (
@@ -240,8 +240,9 @@ def _has_delete_in_cte(tokens: Sequence[Token]) -> bool:
         elif token.depth in waiting:
             if _at(tokens, i, "DELETE", "FROM"):
                 return True
-            named = _is_punct(tokens[i - 1], ",") or tokens[i - 1].keyword in _BEFORE_A_NAME
-            if token.keyword == "SELECT" or (token.keyword == "UPDATE" and not named):
+            dotted = tokens[i - 1].is_dot
+            named = dotted or _is_punct(tokens[i - 1], ",") or tokens[i - 1].keyword in _BEFORE_A_NAME
+            if (token.keyword == "SELECT" and not dotted) or (token.keyword == "UPDATE" and not named):
                 waiting.discard(token.depth)
     return False
 

@@ -142,6 +142,13 @@ _THEN_GONE = "DELETE FROM b RETURNING *) SELECT * FROM d"
         f"{_NESTED.format('update')} SEARCH DEPTH FIRST BY update SET o {_THEN_GONE}",
         f"{_NESTED.format('update')} CYCLE update SET o USING p {_THEN_GONE}",
         f"{_NESTED.format('k')} SEARCH DEPTH FIRST BY k SET update {_THEN_GONE}",
+        f"{_NESTED.format('k')} CYCLE k SET c TO update 'x' DEFAULT update 'y' USING p {_THEN_GONE}",
+        f"{_NESTED.format('k')} CYCLE k SET c TO ns.update 'x' DEFAULT ns.update 'y' USING p {_THEN_GONE}",
+        f"{_NESTED.format('k')} CYCLE k SET c TO ns.select 'x' DEFAULT ns.select 'y' USING p {_THEN_GONE}",
+        f"{_NESTED.format('k')} CYCLE k SET c USING update {_THEN_GONE}",
+        "CREATE TABLE n AS WITH d AS (WITH RECURSIVE update AS (SELECT 1) DELETE FROM b RETURNING *) SELECT * FROM d",
+        "CREATE TABLE n AS WITH d AS (WITH a AS (SELECT 1), update AS (SELECT 1) DELETE FROM b RETURNING *) "
+        "SELECT * FROM d",
     ],
 )
 def test_create_table_as_with_a_delete_query(sql: str) -> None:
