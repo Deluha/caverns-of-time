@@ -59,7 +59,7 @@ the checksum, the fingerprint format or the epoch layout. Scope approved by the 
 | 11 — Epochs and drift reads | Planned | |
 | 12 — CLI, Timewalking and release | Planned | |
 
-### Sign-off decisions (owner, 2026-12-23: P1–P10 confirmed as proposed)
+### Sign-off decisions (owner, 2026-12-23: P1–P10 confirmed; P5, P6 and P8 amended the same day)
 
 | # | Phase | Item | Decision |
 |---|---|---|---|
@@ -67,10 +67,10 @@ the checksum, the fingerprint format or the epoch layout. Scope approved by the 
 | P2 | 9 | Destructive list | The two forms in Phase 9 commit 2 are added. The documentation calls `DELETE` and `DROP COLUMN` destructive but lists every other `CREATE` as `safe`; that row is corrected. |
 | P3 | 9 | Property tests | `hypothesis` joins the `dev` extra; no runtime dependency. |
 | P4 | 10 | Lock for a run | `apply` holds one session lock for the whole run, polled in short transactions. No run identifier is needed; a second runner may time out during a long run. Transaction-mode poolers are already unsupported. |
-| P5 | 10 | `ROLLBACK` in a step | Refused; `ROLLBACK TO SAVEPOINT` stays allowed. `BEGIN` and `COMMIT` are documented in v0.1.1 and refused in v0.2. |
-| P6 | 10, 12 | Byte-order mark | Removed only when the SQL runs. The checksum is unchanged: removing it on load would turn a baselined file into a `conflict`. |
+| P5 | 10 | `ROLLBACK` in a step | Refused; `ROLLBACK TO SAVEPOINT` stays allowed. `BEGIN` and `COMMIT` are documented in v0.1.1; refusing them is proposed for v0.2. |
+| P6 | 10, 12 | Byte-order mark | Ignored wherever the SQL is read or run: the guard, the `no-transaction` marker, the dump check and the execution. The checksum and the stored text keep it: removing it on load would turn a baselined file into a `conflict`. |
 | P7 | 11 | Snapshot locks | Every registered table is locked in `ACCESS SHARE` for the whole copy, so a schema change on any of them waits longer. |
-| P8 | 11 | Size limit | `max_bytes` counts inheritance children, which can refuse a snapshot that passed before; raising `max_bytes` is the way out. |
+| P8 | 11 | Size limit | `max_bytes` counts inheritance children, which can refuse a snapshot that passed before: an explicit exception to P1. Raising `max_bytes` is the way out. |
 | P9 | 12 | Rebuild settings | Session settings are reset after each ledger row that has a fingerprint, which marks the end of a run; within a run they carry over, as in a live run. A run that stored no fingerprint (for example, after a lost connection) is documented as a limitation. |
 | P10 | 12 | Dry run | `baseline --dry-run` with a missing dump exits 2, as the real run does. |
 
