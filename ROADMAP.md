@@ -54,7 +54,7 @@ the checksum, the fingerprint format or the epoch layout. Scope approved by the 
 
 | Phase | Status | Pull request |
 |---|---|---|
-| 9 — Guard and SQL reading | Planned | |
+| 9 — Guard and SQL reading | In review | [#14](https://github.com/Deluha/caverns-of-time/pull/14) |
 | 10 — Ledger and concurrency | Planned | |
 | 11 — Epochs and drift reads | Planned | |
 | 12 — CLI, Timewalking and release | Planned | |
