@@ -15,7 +15,9 @@ Murozond now flags statements it missed or rated `safe`, although the documentat
   documented.
 - **Upgrade:** a step to be run (pending or reapplied) with one of these forms that v0.1.0 accepted is now refused
   until its label is named in `apply`'s `acknowledge` argument or with `chromie apply --acknowledge LABEL`. Steps
-  already applied are unaffected.
+  already applied are unaffected. In the opposite direction, a pending step v0.1.0 flagged only through these
+  misreadings (an `end` label in a `BEGIN ATOMIC` body, or `ALTER TABLE ONLY (name)` on a table created in the same
+  step) can now be `safe`; `acknowledge` refuses a safe step, so drop its label from `acknowledge`.
 - Property-based tests of the splitter, the classifier and the checksum. Hypothesis joins the `dev` extra only; no
   runtime dependency is added.
 - The known limitations list further scans and rewrites that are rated `safe`.

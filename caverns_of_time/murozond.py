@@ -75,6 +75,8 @@ _CONSTRAINT_STARTS = frozenset({"CONSTRAINT", "CHECK", "FOREIGN", "PRIMARY", "UN
 _CREATE_MODIFIERS = frozenset({"GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED", "UNIQUE", "FOREIGN"})
 _ON_WORDS = frozenset({"TRUE", "ON"})  # the only values read as turning a boolean option on (the rest: off)
 _ON_STRINGS = frozenset({"'true'", "'on'", "'1'"})
+# In a WITH query `update` after one of these, or after a comma, is a name, not a main verb.
+_BEFORE_A_NAME = frozenset({"WITH", "RECURSIVE", "BY", "CYCLE", "SET", "USING"})
 _SET_HAZARDS = frozenset({"TABLESPACE", "LOGGED", "UNLOGGED"})
 # `ADD COLUMN` definitions that build an index or rewrite the table: the phrase and its reason.
 _COLUMN_HAZARDS = (
@@ -238,14 +240,10 @@ def _has_delete_in_cte(tokens: Sequence[Token]) -> bool:
         elif token.depth in waiting:
             if _at(tokens, i, "DELETE", "FROM"):
                 return True
-            if token.keyword == "SELECT" or (token.keyword == "UPDATE" and not _names_cte(tokens, i + 1)):
+            named = _is_punct(tokens[i - 1], ",") or tokens[i - 1].keyword in _BEFORE_A_NAME
+            if token.keyword == "SELECT" or (token.keyword == "UPDATE" and not named):
                 waiting.discard(token.depth)
     return False
-
-
-def _names_cte(tokens: Sequence[Token], after: int) -> bool:
-    """Whether the token at *after* shows that the word before it names a CTE: `AS`, or its column list."""
-    return _at(tokens, after, "AS") or (after < len(tokens) and _is_punct(tokens[after], "("))
 
 
 def _create_index(tokens: Sequence[Token], created: set[Name]) -> list[Verdict]:

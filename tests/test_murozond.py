@@ -116,6 +116,9 @@ def test_statements_that_are_not_destructive(sql: str) -> None:
 
 
 _GONE = "(DELETE FROM b RETURNING *)"
+# A DELETE behind a nested WITH whose SEARCH or CYCLE clause names a column; the clause goes between the two.
+_NESTED = "CREATE TABLE n AS WITH d AS (WITH RECURSIVE r({0}) AS (SELECT 1 UNION ALL SELECT {0}+1 FROM r WHERE {0}<3)"
+_THEN_GONE = "DELETE FROM b RETURNING *) SELECT * FROM d"
 
 
 @pytest.mark.parametrize(
@@ -136,6 +139,9 @@ _GONE = "(DELETE FROM b RETURNING *)"
         "CREATE TABLE n AS WITH d AS (WITH update AS (SELECT 1) DELETE FROM b RETURNING *) SELECT * FROM d",
         "CREATE TABLE n AS WITH d AS (WITH update (q) AS (SELECT 1) DELETE FROM b RETURNING *) SELECT * FROM d",
         "create table n as with d as (delete from b returning *) select * from d",
+        f"{_NESTED.format('update')} SEARCH DEPTH FIRST BY update SET o {_THEN_GONE}",
+        f"{_NESTED.format('update')} CYCLE update SET o USING p {_THEN_GONE}",
+        f"{_NESTED.format('k')} SEARCH DEPTH FIRST BY k SET update {_THEN_GONE}",
     ],
 )
 def test_create_table_as_with_a_delete_query(sql: str) -> None:
@@ -160,6 +166,9 @@ def test_create_table_as_with_a_delete_query(sql: str) -> None:
         "CREATE TABLE n (delete int, g int GENERATED ALWAYS AS (substring(delete FROM 2)) STORED)",
         'CREATE TABLE n AS WITH d AS (SELECT "delete" FROM t) SELECT * FROM d',
         "CREATE TABLE n AS WITH d AS (SELECT r.delete FROM r) SELECT * FROM d",
+        "CREATE TABLE n AS WITH d AS (VALUES (1)) SELECT substring(delete FROM 2) FROM t",
+        "CREATE TABLE n AS SELECT count(*) OVER w FROM t WINDOW w AS (PARTITION BY delete)",
+        "CREATE TABLE n AS SELECT * FROM json_to_record('{}') AS (a int, delete text)",
     ],
 )
 def test_create_table_with_delete_as_a_name_is_safe(sql: str) -> None:

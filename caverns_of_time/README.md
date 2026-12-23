@@ -1058,8 +1058,8 @@ also with `--format json`):
   - `ALTER COLUMN ... SET EXPRESSION AS` (PostgreSQL 17+);
   - `SET ACCESS METHOD`;
   - `ADD COLUMN ... CHECK (...)`: scans the table without rewriting it, under `ACCESS EXCLUSIVE`;
-  - `ADD COLUMN` whose type is a domain with a `CHECK`: rewrites the table, with or without a default, under
-    `ACCESS EXCLUSIVE`;
+  - `ADD COLUMN` whose type is a domain with a constraint (`CHECK` or `NOT NULL`): rewrites the table, with or
+    without a default, under `ACCESS EXCLUSIVE`;
   - `CREATE TABLE ... PARTITION OF` a table that has a default partition: scans the default partition under
     `ACCESS EXCLUSIVE`;
   - `ADD PRIMARY KEY USING INDEX` on nullable columns: sets them `NOT NULL`, so it scans the table under
