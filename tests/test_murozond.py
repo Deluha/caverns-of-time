@@ -182,6 +182,55 @@ def test_create_table_with_delete_as_a_name_is_safe(sql: str) -> None:
     assert found(sql) == []
 
 
+_MERGE = "MERGE INTO t USING s ON t.a = s.a"
+_MERGE_GONE = f"({_MERGE} WHEN MATCHED THEN DELETE RETURNING t.a)"
+_MERGE_KEPT = f"({_MERGE} WHEN MATCHED THEN UPDATE SET a = 1 RETURNING t.a)"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"CREATE TABLE n AS WITH m AS {_MERGE_GONE} SELECT * FROM m",
+        f"create table n as with m as {_MERGE_GONE.lower()} select * from m",
+        f"CREATE TABLE n AS WITH m AS MATERIALIZED {_MERGE_GONE} SELECT * FROM m",
+        f"CREATE TABLE n AS WITH c AS (SELECT 1), m AS {_MERGE_GONE} SELECT * FROM m",
+        "CREATE TABLE n AS WITH m AS (MERGE INTO ONLY t USING s ON t.a = s.a WHEN MATCHED THEN DELETE "
+        "RETURNING t.a) SELECT * FROM m",
+        f"CREATE TABLE n AS WITH m AS ({_MERGE} WHEN MATCHED AND t.a > 1 THEN DELETE RETURNING t.a) SELECT * FROM m",
+        f"CREATE TABLE n AS WITH m AS ({_MERGE} WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING t.a) SELECT * FROM m",
+        f"CREATE TABLE n AS WITH m AS ({_MERGE} WHEN MATCHED AND t.a > 1 THEN UPDATE SET a = 1 "
+        "WHEN MATCHED THEN DELETE RETURNING t.a) SELECT * FROM m",
+        "CREATE TABLE n AS WITH m AS (MERGE INTO t USING (SELECT a FROM s) u ON t.a = u.a WHEN MATCHED THEN DELETE "
+        "RETURNING t.a) SELECT * FROM m",
+        "CREATE TABLE n AS WITH m AS (WITH e AS (SELECT 1) MERGE INTO t USING s ON t.a = s.a "
+        "WHEN MATCHED THEN DELETE RETURNING t.a) SELECT * FROM m",
+    ],
+)
+def test_create_table_as_with_a_merge_that_deletes(sql: str) -> None:
+    assert found(sql) == [(D, 1, "CREATE TABLE AS with DELETE")]
+
+
+_CASE_DELETE = "(SELECT CASE WHEN true THEN delete END AS q FROM u)"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"CREATE TABLE n AS WITH m AS {_MERGE_KEPT} SELECT * FROM m",
+        f"CREATE TABLE n AS WITH m AS ({_MERGE} WHEN NOT MATCHED THEN INSERT VALUES (s.a) RETURNING t.a) "
+        "SELECT * FROM m",
+        f"CREATE TABLE n AS WITH m AS ({_MERGE} WHEN MATCHED THEN DO NOTHING RETURNING t.a) SELECT * FROM m",
+        "CREATE TABLE n AS WITH merge AS (SELECT CASE WHEN true THEN 1 END AS merge FROM t) SELECT * FROM merge",
+        f'CREATE TABLE n AS WITH m AS ({_MERGE} WHEN MATCHED THEN UPDATE SET "delete" = 1 '
+        'RETURNING CASE WHEN true THEN t."delete" END) SELECT * FROM m',
+        f"CREATE TABLE n AS WITH m AS {_MERGE_KEPT}, d AS {_CASE_DELETE} SELECT * FROM d",
+        f"CREATE TABLE n AS WITH m AS {_MERGE_KEPT} SELECT * FROM m, {_CASE_DELETE} v",
+    ],
+)
+def test_create_table_as_with_a_merge_that_deletes_nothing_is_safe(sql: str) -> None:
+    assert found(sql) == []
+
+
 def test_merge_without_delete_is_unknown() -> None:
     assert found("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN UPDATE SET a = 1") == [(U, 1, "MERGE")]
 

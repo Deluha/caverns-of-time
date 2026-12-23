@@ -252,6 +252,8 @@ ALWAYS: dict[str, Findings] = {
     "CREATE TABLE kept AS WITH d AS ( DELETE FROM victim RETURNING * ) SELECT * FROM d": (
         (D, "CREATE TABLE AS with DELETE"),
     ),
+    "CREATE TABLE kept AS WITH m AS ( MERGE INTO victim USING s ON true WHEN MATCHED THEN DELETE RETURNING s.a ) "
+    "SELECT * FROM m": ((D, "CREATE TABLE AS with DELETE"),),
 }
 POOL = HARMLESS | ALTERATIONS | ALWAYS
 SEVERITY = (Risk.SAFE, U, L, D)

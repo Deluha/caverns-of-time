@@ -10,9 +10,9 @@ Murozond now flags statements it missed or rated `safe`, although the documentat
 
 - A column label `case` in a `BEGIN ATOMIC` body no longer hides the statements after it (a following `DROP TABLE` was
   not seen), and a label `end` no longer ends the body early.
-- `CREATE TABLE ... AS WITH ... (DELETE ...)` and `ALTER TABLE ONLY (name) DROP COLUMN` are rated `destructive`. The
-  parenthesised `ONLY (name)` form is now read for every `ALTER TABLE` action, so its lock hazards are reported as
-  documented.
+- `CREATE TABLE ... AS WITH ... (DELETE ...)`, the same with a `MERGE` that has a `DELETE` action, and
+  `ALTER TABLE ONLY (name) DROP COLUMN` are rated `destructive`. The parenthesised `ONLY (name)` form is now read for
+  every `ALTER TABLE` action, so its lock hazards are reported as documented.
 - **Upgrade:** a step to be run (pending or reapplied) with one of these forms that v0.1.0 accepted is now refused
   until its label is named in `apply`'s `acknowledge` argument or with `chromie apply --acknowledge LABEL`. Steps
   already applied are unaffected. In the opposite direction, a pending step v0.1.0 flagged only through these
