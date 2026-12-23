@@ -93,12 +93,12 @@ def split(sql: str) -> list[Statement]:
     tokens: list[Token] = []
     broken: str | None = None
     parens = 0  # open parentheses
-    atomic = 0  # nesting of CASE and END inside a BEGIN ATOMIC body; 0 outside one
+    atomic = False  # inside a BEGIN ATOMIC body
     for kind, text in _lex(sql):
         if kind is Kind.BROKEN:
             broken = broken or text
             continue
-        if kind is Kind.PUNCT and text == ";" and parens == 0 and atomic == 0:
+        if kind is Kind.PUNCT and text == ";" and parens == 0 and not atomic:
             if tokens or broken:
                 statements.append(Statement(tuple(tokens), broken))
             tokens, broken = [], None
@@ -109,8 +109,10 @@ def split(sql: str) -> list[Statement]:
         if kind is Kind.PUNCT and text == "(":
             parens += 1
         if atomic:
-            if not (tokens and tokens[-1].is_dot):  # `r.case` is a name, not a keyword
-                atomic += (token.keyword == "CASE") - (token.keyword == "END")
+            # No statement starts with END: the closing one follows a `;` or, in an empty body, `BEGIN ATOMIC`
+            last, pair = tokens[-1], [t.keyword for t in tokens[-2:]]
+            closes = (last.kind, last.text) == (Kind.PUNCT, ";") or pair == ["BEGIN", "ATOMIC"]
+            atomic = not (closes and token.keyword == "END" and parens == 0)
         elif token.keyword == "ATOMIC" and parens == 0 and tokens and tokens[-1].keyword == "BEGIN":
             atomic = _defines_routine(tokens)
         tokens.append(token)
@@ -119,15 +121,15 @@ def split(sql: str) -> list[Statement]:
     return statements
 
 
-def _defines_routine(tokens: list[Token]) -> int:
-    """1 when the statement so far starts `CREATE [OR REPLACE] FUNCTION` or `PROCEDURE` and its `BEGIN` is at depth 0.
+def _defines_routine(tokens: list[Token]) -> bool:
+    """Whether the statement so far starts `CREATE [OR REPLACE] FUNCTION` or `PROCEDURE` and its `BEGIN` is at depth 0.
 
     Only that has a `BEGIN ATOMIC` body, and it is decided by position: a word that merely reads like one, such as a
     view named `function`, opens nothing.
     """
     start = 3 if [t.keyword for t in tokens[1:3]] == ["OR", "REPLACE"] else 1
     kind = tokens[start].keyword if start < len(tokens) else ""
-    return int(tokens[0].keyword == "CREATE" and kind in ("FUNCTION", "PROCEDURE") and tokens[-1].depth == 0)
+    return tokens[0].keyword == "CREATE" and kind in ("FUNCTION", "PROCEDURE") and tokens[-1].depth == 0
 
 
 def _lex(sql: str) -> Iterator[tuple[Kind, str]]:

@@ -387,7 +387,8 @@ and semicolons) is `unknown` ("no statement"). It runs nothing, takes no connect
 parse tree: a lexer skips comments (`--` to the next newline or carriage return, nested `/* */`) and reads `'...'`,
 `E'...'`, dollar-quoted strings and quoted identifiers (`U&"..."` is one, kept as written, so never a plain name),
 splits statements on the `;` outside parentheses and outside a `BEGIN ATOMIC ... END` body, read
-only in a statement that starts `CREATE [OR REPLACE] FUNCTION` or `PROCEDURE`, and splits `ALTER TABLE` actions on the
+only in a statement that starts `CREATE [OR REPLACE] FUNCTION` or `PROCEDURE` and closed at the `END` that follows a `;`
+(or `ATOMIC` itself), so a `case` or `end` label does not count, and splits `ALTER TABLE` actions on the
 commas outside parentheses. Whitespace is PostgreSQL's six characters (space, tab, newline, carriage return, form feed,
 vertical tab); every non-ASCII character is an identifier character, and keywords and unquoted names fold ASCII letters
 only (`ä` is not `Ä`, a keyword spelled with `ı` or `ſ` is no keyword); strings split by a newline (`'a'` newline

@@ -536,6 +536,30 @@ def test_a_case_or_end_after_a_dot_is_a_name_inside_a_begin_atomic_body() -> Non
     assert len(_sql.split(sql)) == 3
 
 
+@pytest.mark.parametrize(
+    "column",
+    [
+        "1 AS case",
+        "1 case",
+        "1 AS end",
+        "1 end",
+        "CASE WHEN true THEN (SELECT 1 end) END end",
+        '";" end FROM (SELECT 1 AS ";") s',
+        "atomic end FROM (SELECT 1 AS atomic) s",
+    ],
+)
+def test_a_case_or_end_label_does_not_move_the_end_of_a_begin_atomic_body(column: str) -> None:
+    sql = f"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT {column}; END; DROP TABLE t"
+    assert found(sql) == [(D, 2, "DROP TABLE")]
+    assert len(_sql.split(sql)) == 2
+
+
+def test_an_empty_begin_atomic_body_closes_at_its_end() -> None:
+    sql = "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC END; DROP TABLE t"
+    assert found(sql) == [(D, 2, "DROP TABLE")]
+    assert len(_sql.split(sql)) == 2
+
+
 def test_a_plain_begin_does_not_open_a_body() -> None:
     assert found("BEGIN; DROP TABLE t; COMMIT") == [
         (U, 1, "transaction control"),
