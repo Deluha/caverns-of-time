@@ -54,7 +54,7 @@ the checksum, the fingerprint format or the epoch layout. Scope approved by the 
 
 | Phase | Status | Pull request |
 |---|---|---|
-| 9 — Guard and SQL reading | In review | [#14](https://github.com/Deluha/caverns-of-time/pull/14) |
+| 9 — Guard and SQL reading | Merged | [#14](https://github.com/Deluha/caverns-of-time/pull/14) |
 | 10 — Ledger and concurrency | Planned | |
 | 11 — Epochs and drift reads | Planned | |
 | 12 — CLI, Timewalking and release | Planned | |
@@ -118,6 +118,12 @@ First, because Phase 10 uses the same SQL splitter.
 
 - Fingerprint: a new format covering partitions, `NO INHERIT`, security-related view options and dotted names,
   with an upgrade path.
+- Fingerprint, in the same new format (proposed 2026-12-26): grants. Privileges on schemas, tables, columns,
+  sequences and functions, and default privileges. A service with one database per customer compares
+  fingerprints across databases that must be identical; today two of them can differ in who may read or change a
+  table and still match. Role names may differ between such databases, so the caller can map each role to a
+  neutral name, which grants and the roles of a policy then use. Only role names are read, never a password.
+  Open: whether object owners are covered, and how the mapping is given.
 - Timewalking: no false differences for `varchar` columns with a `CHECK ... IN` list.
 - Guard: flag the remaining scans and rewrites; refuse all transaction control. The scans include (added by the
   owner, 2026-12-23): a `NOT VALID` constraint validated in the same step; `ADD COLUMN` with a virtual generated
@@ -138,7 +144,7 @@ First, because Phase 10 uses the same SQL splitter.
 - Rollback (down) steps.
 - Epochs: snapshot of a subset of tables, a key filter on `as-of`, export and restore of an epoch,
   keep-last-N retention, batched snapshots.
-- Fingerprint coverage of grants, sequences, other types, extensions, storage options and publications;
+- Fingerprint coverage of sequences, other types, extensions, storage options and publications;
   `drift --accept`.
 - Ledger tamper evidence: a hash chain over the rows and a `chromie verify`.
 - A run identifier tying one apply's ledger rows, fingerprint and drift record together.
