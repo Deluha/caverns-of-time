@@ -45,6 +45,7 @@ transaction). The marker is the first line after any leading ASCII whitespace, e
 trailing whitespace on the line is ignored), for a Python list and a file alike; `Step.transactional` is `False`
 for it. Such a step must hold exactly one statement (`ChangesetError` otherwise, counted by Caverns' SQL lexer;
 comments are not statements). The marker is part of the SQL, so the checksum covers it and the ledger is unchanged.
+Some SQL builds a step but is refused when `apply` is to run it (see apply).
 
 **Nozdormu, the ledger.** Every recorded change is a row of `caverns.ledger`. Caverns creates it itself:
 `install(connection)` applies Caverns' own changeset (named `caverns`, nine steps: `ledger`, then `fingerprint`,
@@ -105,8 +106,8 @@ that step `unknown`. A step outside a transaction that is in progress has its ef
 `unknown` too. Run `preflight` again after that run ends; `apply` reads under Caverns' lock and sees neither.
 
 A `failed` row never decides a status. A step's check runs only when the ledger is silent about the step.
-A check is exactly one statement: psycopg 3 refuses a second result set (`ChangesetError`), psycopg2
-cannot report one, so there the rule is documented rather than detected.
+A check is exactly one statement, counted by Caverns' SQL lexer before it runs (`ChangesetError` otherwise, and
+that check is not executed; earlier steps' checks may have run); a trailing `;` and comments are not statements.
 
 A step inserted before the baseline's step is `before_baseline`, not applied: `apply` refuses the run until the
 step is acknowledged (below); add new steps after the baseline's step to avoid it. A
@@ -212,6 +213,19 @@ Naming a step in any other status is a `PreflightRefused`; naming a label the ch
 label in both, is a `ChangesetError`. Preferred practice: add a new step rather than edit one that has
 been applied.
 
+**Statements a step cannot run.** Before anything is written or any step runs (pending steps' checks have run by
+then), `apply` reads the SQL of each step it is about to run (pending or reapplied) and refuses the run with a
+`ChangesetError` naming the step, and the statement's number when it has several, for:
+
+- a `ROLLBACK` or `ABORT` of the step's transaction (`AND CHAIN` included): it would end that transaction and undo
+  what the step did in it, while its row said `applied`. `ROLLBACK TO SAVEPOINT` and `ROLLBACK PREPARED` are not
+  refused, and a step outside a transaction is not checked for this;
+- `COPY ... FROM STDIN` or `TO STDOUT`, in any step: the data cannot pass through the driver's `execute`. Load the
+  rows with `INSERT`, or use `COPY` with a server-side file.
+
+An `accept`ed or already applied step is not checked, so a changeset holding one still loads, preflights and applies.
+`chromie apply` reports the refusal and exits 2.
+
 **Nozdormu, the guard.** Murozond (below) guards the SQL that `apply` is about to run. Every planned step whose SQL
 runs, that is a `pending` step or one named in `reapply` (an `accept`ed step runs nothing and needs nothing), is
 classified with `murozond.classify(step.sql)`; one that is not `safe` (`destructive`, `lock_hazard` or `unknown`)
@@ -225,14 +239,15 @@ returns the same `StepStatus`. The refusals come in this order, all before anyth
 
 1. the status refusal: a `conflict`, `unknown` or `before_baseline` step not named in `reapply` or `accept`
    (`PreflightRefused`, exactly that type), and the `reapply` and `accept` argument errors;
-2. an invalid `acknowledge` (`ChangesetError`; with several bad labels, the first of each kind in sorted label order,
+2. a statement a step cannot run (`ChangesetError`, above);
+3. an invalid `acknowledge` (`ChangesetError`; with several bad labels, the first of each kind in sorted label order,
    kinds in the order below): a label the changeset lacks (`changeset 'app' has no step 'x' to acknowledge`), a label
    whose step does not run in this apply, because it is `applied`, `accept`ed or otherwise not planned to run (`step
    'x' does not run in this apply: nothing to acknowledge`), and a label whose step is safe (`step 'x' is safe: nothing
    to acknowledge`). The check is strict, so a run that repeats an `acknowledge` after the step was applied is refused
    with the second message: pass only what the run needs;
-3. Murozond's guard: `GuardRefused`;
-4. drift: `DriftRefused`, unless `on_drift` is `"warn"` (below).
+4. Murozond's guard: `GuardRefused`;
+5. drift: `DriftRefused`, unless `on_drift` is `"warn"` (below).
 
 An acknowledged step is logged as a warning (`step <label> of changeset <name> runs acknowledged as <risk>`) before it
 runs and recorded in `caverns.acknowledgement`: one row, in the transaction of the step's own ledger row, whether that
@@ -680,16 +695,17 @@ meanwhile, fewer rows are written than planned (none: the `Nothing to apply` lin
 `refused` step it skips the question and prints the library's refusal and hint (exit 2). When every step is applied it
 still validates the flags' labels (exit 2 for a typo), then prints
 `ℹ️ Nothing to apply — every step of changeset X is applied.` and exits 0. `--dry-run` prints the plan and
-`ℹ️ Dry run — nothing applied.`, writes nothing and is advisory: the guard and the drift check are not run, so the real run
-may still refuse. Otherwise it asks `Apply N steps of changeset X? [y/N]` (default no; unattended it needs `--yes`, else
-exit 2), then prints the rows written as a `VERSION LABEL OUTCOME` table and `✅ Apply complete — N steps recorded for
-changeset X.`. A declined question prints `Aborted — no changes were made.`, exit 0. Library warnings (acknowledged steps,
-accepted drift) go to stderr. A refusal prints the library message and the flag that resolves it
-(`--acknowledge LABEL` for Murozond, `--reapply` or `--accept` for a status refusal, `--on-drift warn` for drift) and exits
-2. A failed step prints `Step failed: LABEL (ledger version N)` and the database error (`SQLSTATE: message`) on the next
-line and exits 1; the failure is recorded as a `failed` row. `--format json` prints `{"changeset", "written": [...]}`,
-the rows in the shape of `chromie log` (`[]` when nothing was applied); with `--dry-run` it prints
-`{"changeset", "steps": [...]}`, the `status` objects each with an `action`.
+`ℹ️ Dry run — nothing applied.`, writes nothing and is advisory: the guard, the drift check and the refusal of
+statements a step cannot run are skipped, so the real run may still refuse. Otherwise it asks `Apply N steps of
+changeset X? [y/N]` (default no; unattended it needs `--yes`, else exit 2), then prints the rows written as a `VERSION
+LABEL OUTCOME` table and `✅ Apply complete — N steps recorded for changeset X.`. A declined question prints `Aborted —
+no changes were made.`, exit 0. Library warnings (acknowledged steps, accepted drift) go to stderr. A refusal prints the
+library message and the flag that resolves it (`--acknowledge LABEL` for Murozond, `--reapply` or `--accept` for a
+status refusal, `--on-drift warn` for drift; none for a statement a step cannot run) and exits 2. A failed step prints
+`Step failed: LABEL (ledger version N)` and the database error (`SQLSTATE: message`) on the next line and exits 1; the
+failure is recorded as a `failed` row. `--format json` prints `{"changeset", "written": [...]}`, the rows in the shape
+of `chromie log` (`[]` when nothing was applied); with `--dry-run` it prints `{"changeset", "steps": [...]}`, the
+`status` objects each with an `action`.
 
 `chromie baseline DIRECTORY` records an existing database as the starting point of a changeset directory
 (`nozdormu.baseline`; the changeset is named after the directory unless `--changeset NAME` says otherwise): one
@@ -889,7 +905,7 @@ also with `--format json`):
 - Logging: library code logs through `logging` under the `caverns_of_time` logger, to which the package attaches a
   `logging.NullHandler`, so nothing is printed unless the application configures logging.
 - `Step(label, sql, check=None)`: the label is a non-empty single line without surrounding whitespace;
-  the SQL is not blank. A check is SQL returning exactly one row with one boolean column, true when the
+  the SQL is not blank. A check is one statement returning exactly one row with one boolean column, true when the
   step's effect is already present. `Step.from_file(path, *, label=None, check=None)` reads UTF-8 text.
 - `Step.transactional`: a read-only property, `False` when the SQL's first line is `-- caverns:no-transaction` (see
   the model); such a step holds exactly one statement, else `ChangesetError`.
@@ -944,8 +960,8 @@ also with `--format json`):
   reject UPDATE, DELETE and TRUNCATE (hard rule 5); a correction is a new row. `LedgerEntry` carries these
   columns in this order.
 - `preflight(connection, changeset) -> list[StepStatus]` and `Status` (`applied`, `pending`, `unknown`,
-  `conflict`, `before_baseline`). A check that does not return exactly one row with one boolean column, or raises a database
-  error, is a `ChangesetError` naming the step; so is a `baseline` row at a step the changeset lacks.
+  `conflict`, `before_baseline`). A check that is not one statement, does not return exactly one row with one boolean
+  column, or raises a database error, is a `ChangesetError` naming the step; so is a `baseline` row at a step the changeset lacks.
   `LedgerNotInstalled` is raised when Caverns' own changeset is not fully applied (call `install` first,
   also after an upgrade that added an own step).
   `PreflightRefused` carries `statuses`; `StepFailed` carries `label` and `version`.
@@ -958,7 +974,7 @@ also with `--format json`):
   *limit* that is not an integer from 1 to 9223372036854775807, the bigint maximum (a `bool` is not one).
   `chromie log --limit` takes 0 to the same maximum.
 - `apply(connection, changeset, *, reapply=(), accept=(), acknowledge=(), on_drift="refuse", lock_timeout=5.0) -> list[LedgerEntry]`: the rows written, in order
-  (`[]` when nothing is to do). A bare string for `reapply`, `accept` or `acknowledge`, a label in both `reapply` and `accept`, an `on_drift` that is not `"refuse"` or `"warn"`, an `acknowledge` label the changeset lacks or whose step does not run or is safe (see the guard), or a `lock_timeout` that is not
+  (`[]` when nothing is to do). A statement a step cannot run (a `ROLLBACK`, a client `COPY`; see apply), a bare string for `reapply`, `accept` or `acknowledge`, a label in both `reapply` and `accept`, an `on_drift` that is not `"refuse"` or `"warn"`, an `acknowledge` label the changeset lacks or whose step does not run or is safe (see the guard), or a `lock_timeout` that is not
   `None` or a number from 0.001 to 2147483.647 (a `bool` is not one) is a `ChangesetError`. The run holds Caverns' session lock throughout; a wait for it that times out is a `CavernsError`, nothing written, and so is a failed release after a completed run (its rows stand).
   Raises `PreflightRefused` (attribute `statuses`, the offending steps), its subclass `GuardRefused` (attributes `statuses` and `classifications`, parallel tuples: a step that is not safe and not named in `acknowledge`), `DriftRefused` (attributes `fingerprint_version` and `differences`: the live schema differs from the latest fingerprint and `on_drift` is `"refuse"`), `StepFailed` (attributes `label`
   and `version`, the failed row's ledger version; its `__cause__` is the driver's error), a plain
@@ -1093,7 +1109,8 @@ also with `--format json`):
 - The drift check runs in its own transaction before the first step: drift made between it and the first step is not
   seen, and the run's fingerprint absorbs it unrecorded.
 - Murozond reads strings as with `standard_conforming_strings = on` (PostgreSQL's default); `apply` does not check the
-  setting, and with it off a backslash in a plain string can hide a statement from the classifier. A `SET
+  setting, and with it off a backslash in a plain string can hide a statement from the classifier, and from the count
+  of a check's statements and the refusal of those a step cannot run. A `SET
   standard_conforming_strings = off` in one step also makes a later step's plain strings read differently from how
   Murozond reads them. Not tightened in v0.1.
 - `ALTER DOMAIN ... ADD CONSTRAINT` without `NOT VALID` and `ALTER DOMAIN ... SET NOT NULL` scan every column of the

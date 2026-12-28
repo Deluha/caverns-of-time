@@ -68,7 +68,7 @@ from caverns_of_time._fingerprint import (
     watched_schemas,
 )
 from caverns_of_time._fingerprint import latest as latest_fingerprint
-from caverns_of_time._sql import ASCII_WHITESPACE, split
+from caverns_of_time._sql import ASCII_WHITESPACE, Statement, split
 from caverns_of_time.errors import (
     BaselineRefused,
     CavernsError,
@@ -101,6 +101,15 @@ _log = logging.getLogger(__name__)
 _NO_TRANSACTION_MARKER = "-- caverns:no-transaction"
 _SQL_SUFFIX = ".sql"
 _CHECK_SUFFIX = ".check.sql"
+# What `apply` says of a statement it refuses to run (`_refusal`): why, and what to do instead.
+_UNDOES_THE_STEP = (
+    "would end the step's transaction and undo what the step did in it, while the ledger recorded the step as "
+    "applied: remove it (ROLLBACK TO SAVEPOINT is allowed)"
+)
+_CLIENT_COPY = (
+    "needs the client to send or receive the data, which a step cannot do: load the rows with INSERT, or use COPY "
+    "with a server-side file"
+)
 
 
 def _normalised(sql: str) -> str:
@@ -134,6 +143,8 @@ class Step:
     trailing whitespace on that line ignored) is not `transactional`: `apply` runs it outside a transaction, for
     a statement PostgreSQL refuses inside one (`CREATE INDEX CONCURRENTLY`, `VACUUM`). It must hold exactly one
     statement (`ChangesetError` otherwise). The marker is part of the SQL, so the checksum covers it.
+
+    Some SQL builds a step but is refused by `apply` when the step is to run: see `apply`.
     """
 
     label: str
@@ -751,6 +762,44 @@ def _guard(
     return {label: classified[label] for label in acknowledge}
 
 
+def _refusal(statement: Statement, transactional: bool) -> str | None:
+    """Why *statement* cannot run in a step, and what to do instead; None when it can."""
+    tokens = statement.tokens
+    words = [token.keyword for token in tokens] + ["", "", ""]  # padded: any of the first three can be read
+    head = words[0]
+    if transactional and head in ("ROLLBACK", "ABORT"):
+        target = words[2] if words[1] in ("WORK", "TRANSACTION") else words[1]
+        if head == "ROLLBACK" and (words[1] == "PREPARED" or target == "TO"):
+            return None
+        return f"{head} {_UNDOES_THE_STEP}"
+    if head == "COPY":
+        # The statement's own FROM or TO: not one of a parenthesised query or condition, nor a part of a name.
+        way = next(
+            (
+                i
+                for i, token in enumerate(tokens)
+                if token.keyword in ("FROM", "TO") and token.depth == 0 and not tokens[i - 1].is_dot
+            ),
+            None,
+        )
+        if way is not None and words[way + 1] in ("STDIN", "STDOUT"):
+            return f"COPY ... {words[way]} {words[way + 1]} {_CLIENT_COPY}"
+    return None
+
+
+def _reject_unrunnable(plan: Sequence[tuple[StepStatus, str]]) -> None:
+    """Refuse (`ChangesetError`) a step of *plan* that runs SQL holding a statement `_refusal` names."""
+    for status, outcome in plan:
+        if outcome != OUTCOME_APPLIED:
+            continue
+        step = status.step
+        statements = split(step.sql)
+        for number, statement in enumerate(statements, start=1):
+            if refusal := _refusal(statement, step.transactional):
+                where = f"statement {number}: " if len(statements) > 1 else ""
+                raise ChangesetError(f"step {step.label!r} cannot run: {where}{refusal}")
+
+
 @dataclass(frozen=True)
 class _Drift:
     """What differs between the latest recorded fingerprint (at ledger version *fingerprint_version*) and the live
@@ -1086,6 +1135,7 @@ def _apply_statuses(
 
     The caller holds Caverns' session lock and read *statuses* under it, so no other runner writes meanwhile.
 
+    A planned step holding SQL that cannot run is refused (`_reject_unrunnable`) before anything is written.
     *consumer* says the changeset is a consumer's, never Caverns' own: it governs the guard, the drift check and
     the fingerprint. Such a run is guarded (`_guard`, after the status refusal and before anything is written;
     *acknowledge* names the risky steps it may run); one that has steps to write then checks drift (`_check_drift`:
@@ -1093,6 +1143,7 @@ def _apply_statuses(
     transaction of its last ledger row.
     """
     plan = _plan(changeset, statuses, reapply, accept)
+    _reject_unrunnable(plan)
     acknowledgements = _guard(changeset, plan, acknowledge) if consumer else {}
     drift = _check_drift(connection, changeset, on_drift) if consumer and plan else None
     written: list[LedgerEntry] = []
@@ -1175,11 +1226,17 @@ def apply(
     and records nothing (after the statement of a step outside a transaction: `CavernsError`, its effect stands).
     Returns the rows written, in order.
 
+    A step whose SQL runs is refused with `ChangesetError`, nothing written and no step run, when it holds a
+    `COPY ... FROM STDIN` or `TO STDOUT`, or, in a step that runs in a transaction, a `ROLLBACK` or `ABORT` of that
+    transaction (`ROLLBACK TO SAVEPOINT` and `ROLLBACK PREPARED` are not refused). An *accept*ed or already applied
+    step is not checked.
+
     Murozond guards the SQL that runs (a pending step, or one in *reapply*; an *accept*ed step runs none): a step
     that `murozond.classify` does not call safe refuses the run (`GuardRefused`, a `PreflightRefused`, nothing
     written) unless its label is in *acknowledge*; an acknowledged step is logged as a warning and recorded in
     `caverns.acknowledgement`, in the transaction of its `applied` or `failed` row. Caverns' own changeset is not
-    guarded. The refusals, all before anything is written, come in this order: the status refusal, an *acknowledge*
+    guarded. The refusals, all before anything is written, come in this order: the status refusal, the statements
+    above, an *acknowledge*
     label the changeset lacks, whose step does not run in this apply or is safe (`ChangesetError`), the guard, drift.
 
     A run that writes ledger rows stores one fingerprint of the watched schemas, in the transaction of its

@@ -17,6 +17,7 @@ from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, Protocol
 
+from caverns_of_time._sql import split
 from caverns_of_time.errors import CavernsError, ChangesetError
 
 __all__ = [
@@ -511,29 +512,18 @@ def exists(cursor: Cursor, sql: str, params: Sequence[Any] | None = None) -> boo
     return row is not None and bool(row[0])
 
 
-def has_more_results(cursor: Cursor) -> bool:
-    """Whether the statement the cursor ran produced a further result set (a second statement)."""
-    nextset = getattr(cursor, "nextset", None)
-    if not callable(nextset):
-        return False
-    try:
-        return bool(nextset())
-    except Exception:
-        # NOTE: psycopg2 raises NotSupportedError here: such a driver cannot report further result sets,
-        # so the one-statement rule is documented rather than detected there.
-        return False
-
-
 def run_check(cursor: Cursor, label: str, check: str) -> bool:
-    """Run a step's check; it must be one statement returning one row with one boolean column."""
+    """Run a step's check; it must be one statement returning one row with one boolean column.
+
+    The statements are counted first, and only then is the check executed, as written.
+    """
+    if (count := len(split(check))) != 1:
+        raise ChangesetError(f"the check of step {label!r} must be one statement, not {count}")
     try:
         cursor.execute(check)
         rows = cursor.fetchall()
-        more = has_more_results(cursor)
     except Exception as error:
         raise ChangesetError(f"the check of step {label!r} failed: {error}") from error
-    if more:
-        raise ChangesetError(f"the check of step {label!r} must be one statement")
     if len(rows) == 1 and len(rows[0]) == 1 and isinstance(rows[0][0], bool):
         return rows[0][0]
     raise ChangesetError(f"the check of step {label!r} must return one row with one boolean column")

@@ -2,8 +2,8 @@
 
 Input: SQL text. Output: its statements, each a tuple of tokens (words, quoted identifiers, string literals,
 punctuation and other characters, with comments and whitespace dropped) and, for a statement the lexer cannot
-read to its end, the reason. Nothing is run and no database is touched. Not public: Murozond classifies the
-statements, and it counts them (a step is one statement). Contract: `caverns_of_time/README.md`.
+read to its end, the reason. Nothing is run and no database is touched. Not public: what to make of a statement
+is each caller's business. Contract: `caverns_of_time/README.md`.
 """
 
 from __future__ import annotations

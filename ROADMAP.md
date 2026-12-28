@@ -92,7 +92,7 @@ First, because Phase 10 uses the same SQL splitter.
 | 1 | Waiting for Caverns' lock no longer deadlocks with `CREATE INDEX CONCURRENTLY`. |
 | 2 | A second runner no longer reads a run in progress as drift, or reports a false `unknown`. Two-runner tests. |
 | 3 | An error at commit or after `SET ROLE` leaves a `failed` row. A lost connection raises the documented error. |
-| 4 | Refused before running: a `ROLLBACK` of the step's transaction, `COPY ... FROM STDIN`, and a check with several statements. |
+| 4 | Refused before running: a `ROLLBACK` of the step's transaction, `COPY ... FROM STDIN`, and a check with several statements. `COPY ... TO STDOUT` is refused too (decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify). |
 | 5 | Two concurrent first installs record each own step once. `install` refuses a ledger table without its triggers. A step file with a byte-order mark runs. |
 | 6 | Guard: a comma inside `[ ]` no longer splits an `ALTER TABLE` action, so `ADD COLUMN ... DEFAULT ARRAY[x, y] UNIQUE` is rated `lock_hazard`, as documented (added by the owner, 2026-12-23). |
 | 7 | Docs: `COMMIT` in a step, checks that read a table from an earlier pending step; the four scans rated `safe` that the v0.2 guard candidate names, as known limitations (added by the owner, 2026-12-23); release notes. |

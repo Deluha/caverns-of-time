@@ -65,6 +65,8 @@ FIRST_TWO = Changeset("app", [SCHEMA, TABLE])
 # Steps Murozond calls safe: one that changes nothing, and one that waits for a lock on `t` but writes no row.
 NOOP = Step("noop", "SET LOCAL application_name = 'noop'")
 TOUCH = Step("touch", "INSERT INTO nozdormu_test.t SELECT 1 WHERE false")
+HELD_ADVISORY_LOCKS = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+PROBE_LOCK = 424242  # an advisory lock only a check under test would take
 
 
 def _query(conn: Any, sql: str, params: tuple[Any, ...] | None = None) -> list[tuple[Any, ...]]:
@@ -726,17 +728,47 @@ def test_preflight_names_the_step_of_a_broken_check(ledger_conn: Any, check: str
     assert _query(ledger_conn, "SELECT count(*) FROM nozdormu_test.t") == [(0,)]
 
 
-def test_a_check_is_one_statement_where_the_driver_reports_a_second(ledger_conn: Any, request: Any) -> None:
+def _preflight_path(conn: Any, changeset: Changeset) -> None:
+    preflight(conn, changeset)
+
+
+def _apply_path(conn: Any, changeset: Changeset) -> None:
+    apply(conn, changeset)
+
+
+def _drift_path(conn: Any, changeset: Changeset) -> None:
+    """`drift`'s own check run: the step is recorded as applied, so its preflight does not run the check."""
+    _record(conn, changeset.steps[-1])
+    infinite.drift(conn, changeset)
+
+
+@pytest.mark.parametrize("path", [_preflight_path, _apply_path, _drift_path], ids=["preflight", "apply", "drift"])
+@pytest.mark.parametrize(
+    ("check", "count"),
+    [
+        (f"SELECT pg_advisory_lock({PROBE_LOCK}) IS NULL; SELECT true", 2),
+        (f"SELECT true; SELECT pg_advisory_lock({PROBE_LOCK}) IS NULL;", 2),
+        ("-- nothing but a comment", 0),
+    ],
+)
+def test_a_check_that_is_not_one_statement_is_refused_before_it_runs(
+    ledger_conn: Any, path: Callable[[Any, Changeset], None], check: str, count: int
+) -> None:
     install(ledger_conn)
-    one = Changeset("app", [Step("one", "SELECT 1", "SELECT false")])
-    assert [s.status for s in preflight(ledger_conn, one)] == [Status.PENDING]
-    two = Changeset("app", [Step("two", "SELECT 1", "SELECT false; SELECT true")])
-    if request.node.callspec.params["ledger_conn"] == "psycopg":
-        with pytest.raises(ChangesetError, match="'two'.*one statement"):
-            preflight(ledger_conn, two)
-        _assert_idle(ledger_conn)
-    else:  # psycopg2 cannot report a further result set: the rule is documented there, not detected
-        assert len(preflight(ledger_conn, two)) == 1
+    apply(ledger_conn, FIRST_TWO)
+    changeset = Changeset("app", [SCHEMA, TABLE, Step("two", "CREATE TABLE nozdormu_test.two ()", check)])
+    with pytest.raises(ChangesetError) as refused:
+        path(ledger_conn, changeset)
+    assert str(refused.value) == f"the check of step 'two' must be one statement, not {count}"
+    _assert_idle(ledger_conn)
+    assert _query(ledger_conn, HELD_ADVISORY_LOCKS) == [(0,)]  # a session lock would outlive a rollback
+    assert not _exists(ledger_conn, "nozdormu_test.two")
+
+
+def test_a_check_with_a_trailing_semicolon_and_comments_runs(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    step = Step("one", "SELECT 1", "-- is it there; SELECT 1\nSELECT false; /* no; */ -- end")
+    assert [s.status for s in preflight(ledger_conn, Changeset("app", [step]))] == [Status.PENDING]
 
 
 def test_preflight_refuses_a_connection_that_was_lost(second_conn: Any) -> None:
@@ -751,6 +783,132 @@ def test_preflight_is_read_only_and_leaves_the_connection_clean(ledger_conn: Any
     preflight(ledger_conn, APP)
     assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
     _assert_idle(ledger_conn)
+
+
+# --- statements a step cannot run ----------------------------------------------------------
+
+ROLLS_BACK = (
+    "would end the step's transaction and undo what the step did in it, while the ledger recorded the step as "
+    "applied: remove it (ROLLBACK TO SAVEPOINT is allowed)"
+)
+CLIENT_COPY = (
+    "needs the client to send or receive the data, which a step cannot do: load the rows with INSERT, or use COPY "
+    "with a server-side file"
+)
+
+
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        ("ROLLBACK", f"ROLLBACK {ROLLS_BACK}"),
+        ("rollback work;", f"ROLLBACK {ROLLS_BACK}"),
+        ("ROLLBACK TRANSACTION", f"ROLLBACK {ROLLS_BACK}"),
+        ("ROLLBACK AND CHAIN", f"ROLLBACK {ROLLS_BACK}"),
+        ("ROLLBACK WORK AND NO CHAIN", f"ROLLBACK {ROLLS_BACK}"),
+        ("ABORT", f"ABORT {ROLLS_BACK}"),
+        ("ABORT TRANSACTION", f"ABORT {ROLLS_BACK}"),
+        ("CREATE TABLE nozdormu_test.x (); /* undo */ ROLLBACK", f"statement 2: ROLLBACK {ROLLS_BACK}"),
+        ("COPY nozdormu_test.t FROM STDIN", f"COPY ... FROM STDIN {CLIENT_COPY}"),
+        ("copy nozdormu_test.t (id) from stdin WITH (FORMAT csv)", f"COPY ... FROM STDIN {CLIENT_COPY}"),
+        ("COPY nozdormu_test.t FROM STDOUT", f"COPY ... FROM STDOUT {CLIENT_COPY}"),
+        ("COPY nozdormu_test.t TO STDOUT", f"COPY ... TO STDOUT {CLIENT_COPY}"),
+        ("COPY nozdormu_test.t TO STDIN", f"COPY ... TO STDIN {CLIENT_COPY}"),
+        ("COPY nozdormu_test.from TO STDOUT", f"COPY ... TO STDOUT {CLIENT_COPY}"),
+        ("COPY (SELECT id FROM nozdormu_test.t) TO STDOUT", f"COPY ... TO STDOUT {CLIENT_COPY}"),
+        ("COPY nozdormu_test.t FROM stdin;\n1\n\\.\n", f"statement 1: COPY ... FROM STDIN {CLIENT_COPY}"),
+        ("-- caverns:no-transaction\nCOPY nozdormu_test.t FROM STDIN", f"COPY ... FROM STDIN {CLIENT_COPY}"),
+    ],
+)
+def test_apply_refuses_a_statement_a_step_cannot_run_before_anything_runs(
+    ledger_conn: Any, sql: str, message: str
+) -> None:
+    install(ledger_conn)
+    with pytest.raises(ChangesetError) as refused:
+        apply(ledger_conn, Changeset("app", [SCHEMA, TABLE, Step("bad", sql)]))
+    assert str(refused.value) == f"step 'bad' cannot run: {message}"
+    _assert_idle(ledger_conn)
+    assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
+    assert _query(ledger_conn, "SELECT to_regnamespace('nozdormu_test') IS NULL") == [(True,)]
+    assert [e.label for e in apply(ledger_conn, FIRST_TWO)] == ["schema", "table"]  # the connection is usable
+
+
+def test_apply_refuses_to_reapply_a_recorded_step_it_cannot_run(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    step = Step("bad", "ROLLBACK")
+    _record(ledger_conn, step, checksum="0" * 64)
+    with pytest.raises(ChangesetError, match="step 'bad' cannot run"):
+        apply(ledger_conn, Changeset("app", [step]), reapply=["bad"])
+    assert _query(ledger_conn, APP_ROWS) == [("bad", "applied")]
+
+
+def test_a_recorded_step_that_could_not_run_does_not_block_a_run(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    applied = Step("applied", "ROLLBACK")
+    accepted = Step("accepted", "COPY nozdormu_test.t FROM STDIN", check="SELECT true")
+    changeset = Changeset("app", [applied, accepted, SCHEMA])
+    _record(ledger_conn, applied)
+    entries = apply(ledger_conn, changeset, accept=["accepted"])
+    assert [(e.label, e.outcome) for e in entries] == [("accepted", "accepted"), ("schema", "applied")]
+    assert set(_statuses(ledger_conn, changeset).values()) == {Status.APPLIED}
+    assert apply(ledger_conn, changeset) == []
+
+
+def test_apply_leaves_rollback_prepared_to_the_server(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    step = Step("prepared", "ROLLBACK PREPARED 'x'")
+    acknowledge = [] if murozond.classify(step.sql).risk is murozond.Risk.SAFE else ["prepared"]
+    with pytest.raises(StepFailed):  # the server refuses it inside a transaction
+        apply(ledger_conn, Changeset("app", [step]), acknowledge=acknowledge)
+    assert _query(ledger_conn, APP_ROWS) == [("prepared", "failed")]
+
+
+@pytest.mark.parametrize(
+    "rollback",
+    [
+        "ROLLBACK TO s",
+        "ROLLBACK TO SAVEPOINT s",
+        "rollback work to s",
+        "ROLLBACK TRANSACTION TO SAVEPOINT s",
+    ],
+)
+def test_apply_runs_a_rollback_to_a_savepoint(ledger_conn: Any, rollback: str) -> None:
+    install(ledger_conn)
+    step = Step(
+        "saved",
+        f"CREATE TABLE nozdormu_test.kept (); SAVEPOINT s; CREATE TABLE nozdormu_test.gone (); {rollback}",
+    )
+    apply(ledger_conn, Changeset("app", [SCHEMA, step]), acknowledge=["saved"])
+    assert _query(ledger_conn, APP_ROWS) == [("schema", "applied"), ("saved", "applied")]
+    assert _exists(ledger_conn, "nozdormu_test.kept") and not _exists(ledger_conn, "nozdormu_test.gone")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "-- caverns:no-transaction\nROLLBACK",
+        "COPY (SELECT stdin FROM nozdormu_test.stdin) TO '/dev/null'",
+        "SET LOCAL search_path = nozdormu_test; COPY stdin FROM '/dev/null'",
+        "COPY nozdormu_test.stdin TO '/dev/null'",
+        "COPY nozdormu_test.stdin FROM '/dev/null' WHERE stdin IS DISTINCT FROM stdin",
+        "COPY nozdormu_test.stdin FROM PROGRAM 'true'",
+        "COPY nozdormu_test.\"from\" TO '/dev/null'",
+        "SELECT 'ROLLBACK; COPY t FROM STDIN'",
+        "-- ROLLBACK\n/* ; ROLLBACK; COPY t FROM STDIN */ SELECT 1",
+        'SELECT 1 AS "; ROLLBACK; COPY t FROM STDIN"',
+        "DO $$ BEGIN IF false THEN ROLLBACK; END IF; PERFORM 'COPY t FROM STDIN'; END $$",
+    ],
+)
+def test_apply_runs_sql_that_only_reads_like_a_refused_statement(ledger_conn: Any, sql: str) -> None:
+    install(ledger_conn)
+    _execute(
+        ledger_conn,
+        "CREATE SCHEMA nozdormu_test; CREATE TABLE nozdormu_test.stdin (stdin int);"
+        ' CREATE TABLE nozdormu_test."from" ()',
+    )
+    step = Step("allowed", sql)
+    acknowledge = [] if murozond.classify(sql).risk is murozond.Risk.SAFE else ["allowed"]
+    entries = apply(ledger_conn, Changeset("app", [step]), acknowledge=acknowledge)
+    assert [(e.label, e.outcome) for e in entries] == [("allowed", "applied")]
 
 
 @pytest.mark.parametrize(
@@ -2148,7 +2306,6 @@ UNIQUE_APP = Changeset(
     ],
 )
 LOCK_TIMEOUT = "SELECT current_setting('lock_timeout')"
-HELD_ADVISORY_LOCKS = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
 INDEX_VALID = "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)"
 
 

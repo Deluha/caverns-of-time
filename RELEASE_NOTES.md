@@ -25,6 +25,13 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   that leaves one open (`BEGIN`) no longer leaves the connection in it or with autocommit on. **Upgrade:** code that
   caught the driver's error for such a step must catch `StepFailed` (the error is its `__cause__`), and `chromie apply`
   now exits 1 for it, not 2.
+- `apply` now refuses, before anything is written, a step to be run that holds a `ROLLBACK` or `ABORT` of its own
+  transaction (`ROLLBACK TO SAVEPOINT` stays allowed) or a `COPY ... FROM STDIN` or `TO STDOUT`, and a check with
+  several statements is refused on every driver, before it runs. **Upgrade:** v0.1.0 recorded such a `ROLLBACK` step
+  as `applied` although what it did before the `ROLLBACK`, in that transaction, was undone (a step where nothing was
+  undone is refused too), and psycopg2 accepted a several-statement check. A step already recorded is not checked, so
+  compare the database with what such a step should have made; a step still to run, and any such check, must be
+  rewritten.
 
 ### Phase 9 — Guard and SQL reading
 
