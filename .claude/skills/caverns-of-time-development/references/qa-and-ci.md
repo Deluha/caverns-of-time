@@ -36,7 +36,7 @@ Claude Code sessions add guards from `.claude/settings.json` (not git hooks — 
 | `permissions.deny` | a `Read` of `.env*`, `*.pem`, `*.pfx`, `*.key`, `*.p12`, and `.pgpass`, `pg_service.conf`, `.pg_service.conf` in the repo or the home directory; the `Explore` agent | Keeps secret files out of the session context; `Explore` bypasses `reader` |
 | `permissions.allow` | the verify, the checkers, the test-database command, `pytest`, `ruff check`, `mypy`, read-only `git` | Runs the routine checks without a prompt |
 | `autoCompactWindow` | every session | Auto-compaction works from a 200 000-token window, whatever the model's context size; what a compaction keeps is stated in `CLAUDE.md` (Compact instructions) |
-| cloud environment `caverns-of-time-dev` | a cloud session's container is built | Its setup script preinstalls the `dev` extra, the pre-commit hook environments and the `postgres:18` image (network: package registries only); the session-start hook still starts Docker and the test instance; the script is edited in the environment's settings, not in the repo |
+| cloud environment `open-source-dev`, shared with the other open source projects | a cloud session's container is built | Its setup script preinstalls the `dev` extra, the pre-commit hook environments and the `postgres:18` image (network: package registries and a few listed hosts); the session-start hook still starts Docker and the test instance; the script is edited in the environment's settings, not in the repo |
 
 ## verify
 
