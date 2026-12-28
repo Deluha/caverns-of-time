@@ -41,6 +41,7 @@ from caverns_of_time._connection import (
     exists,
     lock,
     names,
+    quietly,
     read_only,
     recorded_error,
     run_check,
@@ -774,7 +775,9 @@ def _record_failure(
 ) -> StepFailed:
     """Record a failed step in a transaction of its own; the error to raise.
 
-    The run holds Caverns' lock; *lock_timeout* bounds the lock waits of this transaction.
+    The connection is rolled back first. When that fails too the connection cannot be used (lost, usually): *error*,
+    the driver's own, is raised and nothing is recorded. The run holds Caverns' lock; *lock_timeout* bounds the lock
+    waits of this transaction.
 
     With *consumer* the transaction also stores the fingerprint of the database as the failure left it (for a step
     outside a transaction that includes its partial effect, an invalid index), with an *acknowledgement* (the step
@@ -783,6 +786,8 @@ def _record_failure(
     its own) or writing the row fails (a read-only session). The transaction is rolled back either way, so no
     fingerprint is recorded then.
     """
+    if not quietly(connection.rollback):
+        raise error
     try:
         with transaction(connection) as cursor:
             set_lock_timeout(cursor, lock_timeout)
@@ -897,41 +902,6 @@ def _check_drift(connection: Connection, changeset: Changeset, on_drift: str) ->
     return drift
 
 
-def _execute_step(
-    connection: Connection,
-    changeset: Changeset,
-    cursor: Cursor,
-    step: Step,
-    *,
-    consumer: bool,
-    lock_timeout: float | None,
-    acknowledgement: Classification | None,
-    drift: _Drift | None,
-) -> int:
-    """Run the step's SQL as written; its duration in milliseconds.
-
-    A failure rolls the transaction back, records a `failed` row and raises `StepFailed`; when that row
-    cannot be written, nothing is recorded and `CavernsError` is raised from the database error.
-    """
-    started = time.monotonic()
-    try:
-        cursor.execute(step.sql)
-    except Exception as error:
-        connection.rollback()
-        raise _record_failure(
-            connection,
-            changeset,
-            step,
-            error,
-            _elapsed_ms(started),
-            consumer=consumer,
-            lock_timeout=lock_timeout,
-            acknowledgement=acknowledgement,
-            drift=drift,
-        ) from error
-    return _elapsed_ms(started)
-
-
 def _invalid_indexes(connection: Connection) -> list[str]:
     """Every invalid index of the database (a failed `CREATE INDEX CONCURRENTLY` leaves one), `schema.index`."""
     with read_only(connection) as cursor:
@@ -956,42 +926,6 @@ def _warn_of_invalid_indexes(connection: Connection, changeset: Changeset, step:
         )
 
 
-def _execute_step_outside_transaction(
-    connection: Connection,
-    changeset: Changeset,
-    step: Step,
-    *,
-    consumer: bool,
-    lock_timeout: float | None,
-    acknowledgement: Classification | None,
-    drift: _Drift | None,
-) -> int:
-    """Run the step's one statement with autocommit on; its duration in milliseconds.
-
-    Nothing is rolled back on a failure: the invalid indexes of the database are warned of, a `failed` row is
-    recorded and `StepFailed` is raised; when that row cannot be written, `CavernsError` is raised from the
-    database error (the warning is logged either way).
-    """
-    started = time.monotonic()
-    try:
-        with autocommit(connection, lock_timeout=lock_timeout) as cursor:
-            cursor.execute(step.sql)
-    except Exception as error:
-        _warn_of_invalid_indexes(connection, changeset, step)  # first: recording the failure may raise
-        raise _record_failure(
-            connection,
-            changeset,
-            step,
-            error,
-            _elapsed_ms(started),
-            consumer=consumer,
-            lock_timeout=lock_timeout,
-            acknowledgement=acknowledgement,
-            drift=drift,
-        ) from error
-    return _elapsed_ms(started)
-
-
 def _warn_acknowledged(changeset: Changeset, step: Step, acknowledgement: Classification | None) -> None:
     if acknowledgement is not None:
         _log.warning(
@@ -1010,22 +944,24 @@ def _write_step_outside_transaction(
     acknowledgement: Classification | None,
     drift: _Drift | None,
 ) -> LedgerEntry:
-    """Run a non-transactional step, then record it.
+    """Run a non-transactional step's one statement with autocommit on, then record it in a transaction.
 
-    The statement runs in autocommit, so its effect and its row are not one unit: a crash between them leaves the
-    effect without a row, and so does a row that cannot be written, which raises `CavernsError` saying so.
+    A failing statement is not rolled back: the invalid indexes of the database are warned of, a `failed` row is
+    recorded and `StepFailed` is raised; when that row cannot be written, `CavernsError` is raised from the database
+    error (the warning is logged either way). A connection lost during the statement raises the driver's own error
+    and records nothing.
+
+    The effect and the row are not one unit: a crash between them leaves the effect without a row, and so does any
+    error after the statement (a row that cannot be written, a lost connection), which raises `CavernsError` saying
+    so.
     """
     _warn_acknowledged(changeset, step, acknowledgement)
-    duration = _execute_step_outside_transaction(
-        connection,
-        changeset,
-        step,
-        consumer=consumer,
-        lock_timeout=lock_timeout,
-        acknowledgement=acknowledgement,
-        drift=drift,
-    )
+    duration = None
+    started = time.monotonic()
     try:
+        with autocommit(connection, lock_timeout=lock_timeout) as cursor:
+            cursor.execute(step.sql)
+            duration = _elapsed_ms(started)
         with transaction(connection) as cursor:
             set_lock_timeout(cursor, lock_timeout)
             return _record_row(
@@ -1039,10 +975,23 @@ def _write_step_outside_transaction(
                 drift=drift,
             )
     except Exception as error:
-        raise CavernsError(
-            f"step {step.label!r} of changeset {changeset.name!r} ran outside a transaction, but its ledger "
-            f"row could not be written: {str(error).strip()}; its effect stands without a row "
-            "(preflight reads it as unknown with a check, pending without)"
+        if duration is not None:
+            raise CavernsError(
+                f"step {step.label!r} of changeset {changeset.name!r} ran outside a transaction, but its ledger "
+                f"row could not be written: {str(error).strip()}; its effect stands without a row "
+                "(preflight reads it as unknown with a check, pending without)"
+            ) from error
+        _warn_of_invalid_indexes(connection, changeset, step)  # first: recording the failure may raise
+        raise _record_failure(
+            connection,
+            changeset,
+            step,
+            error,
+            _elapsed_ms(started),
+            consumer=consumer,
+            lock_timeout=lock_timeout,
+            acknowledgement=acknowledgement,
+            drift=drift,
         ) from error
 
 
@@ -1059,6 +1008,11 @@ def _write_step(
     drift: _Drift | None = None,
 ) -> LedgerEntry:
     """Run or accept one step in one transaction, under the run's lock; *lock_timeout* bounds its lock waits.
+
+    The step runs its SQL as written. A step that runs and fails anywhere from there to the commit (its ledger row
+    and a deferred constraint included) is rolled back, recorded as `failed` and raised as `StepFailed` (see
+    `_record_failure` for a lost connection and for a row that cannot be written). An error of an accepted step,
+    which runs nothing, propagates as it is.
 
     With *consumer* a failure of the step records a fingerprint with its `failed` row, and, when the step is the
     *last* of the run, so does its own row. A step run with an *acknowledgement* (its Murozond classification)
@@ -1080,31 +1034,40 @@ def _write_step(
             acknowledgement=acknowledgement,
             drift=drift,
         )
-    with transaction(connection) as cursor:
-        set_lock_timeout(cursor, lock_timeout)
-        duration = None
-        if outcome == OUTCOME_APPLIED:
-            _warn_acknowledged(changeset, step, acknowledgement)
-            duration = _execute_step(
-                connection,
-                changeset,
+    duration = None
+    started = time.monotonic()
+    try:
+        with transaction(connection) as cursor:
+            set_lock_timeout(cursor, lock_timeout)
+            if outcome == OUTCOME_APPLIED:
+                _warn_acknowledged(changeset, step, acknowledgement)
+                started = time.monotonic()
+                cursor.execute(step.sql)
+                duration = _elapsed_ms(started)
+            return _record_row(
                 cursor,
+                changeset,
                 step,
-                consumer=consumer,
-                lock_timeout=lock_timeout,
+                outcome,
+                duration_ms=duration,
                 acknowledgement=acknowledgement,
+                with_fingerprint=consumer and last,
                 drift=drift,
             )
-        return _record_row(
-            cursor,
+    except Exception as error:
+        if outcome != OUTCOME_APPLIED:
+            raise
+        raise _record_failure(
+            connection,
             changeset,
             step,
-            outcome,
-            duration_ms=duration,
+            error,
+            _elapsed_ms(started) if duration is None else duration,
+            consumer=consumer,
+            lock_timeout=lock_timeout,
             acknowledgement=acknowledgement,
-            with_fingerprint=consumer and last,
             drift=drift,
-        )
+        ) from error
 
 
 def _apply_statuses(
@@ -1207,8 +1170,10 @@ def apply(
     A step already applied is skipped. A `conflict`, `unknown` or `before_baseline` step refuses the
     whole run (`PreflightRefused`, nothing written) unless named in *reapply* (conflict or before_baseline:
     run the SQL, record a new `applied` row) or *accept* (any of the three: record `accepted` without
-    running). A step that fails is rolled back, recorded as `failed` and raised as `StepFailed`;
-    later steps do not run. Returns the rows written, in order.
+    running). A step that fails, anywhere from its SQL to its commit, is rolled back, recorded as `failed` and
+    raised as `StepFailed`; later steps do not run. A connection lost during a step raises the driver's own error
+    and records nothing (after the statement of a step outside a transaction: `CavernsError`, its effect stands).
+    Returns the rows written, in order.
 
     Murozond guards the SQL that runs (a pending step, or one in *reapply*; an *accept*ed step runs none): a step
     that `murozond.classify` does not call safe refuses the run (`GuardRefused`, a `PreflightRefused`, nothing

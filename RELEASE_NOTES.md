@@ -18,6 +18,13 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
 - A comma inside `[ ]` no longer splits an `ALTER TABLE` action, so `ADD COLUMN ... DEFAULT ARRAY[x, y] UNIQUE` is
   rated `lock_hazard`, as documented. **Upgrade:** a step still to run with such an action, which v0.1.0 accepted, is
   refused until `apply` names its label in `acknowledge` (`chromie apply --acknowledge LABEL`).
+- A step that fails while its ledger row is written (after `SET ROLE` to a role without rights on `caverns`, say) or at
+  commit (a deferred constraint) now leaves a `failed` row and raises `StepFailed`, not the driver's error, and a lost
+  connection raises the driver's own error, no longer one from the clean-up after it (lost after the statement of a
+  step outside a transaction: a `CavernsError` saying its effect stands without a row). A step outside a transaction
+  that leaves one open (`BEGIN`) no longer leaves the connection in it or with autocommit on. **Upgrade:** code that
+  caught the driver's error for such a step must catch `StepFailed` (the error is its `__cause__`), and `chromie apply`
+  now exits 1 for it, not 2.
 
 ### Phase 9 — Guard and SQL reading
 

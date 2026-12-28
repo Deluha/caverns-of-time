@@ -121,31 +121,35 @@ session-mode pooler. A second runner waits (below), then reads the ledger as the
 `acknowledge`, `reapply` or `accept` naming a step applied meanwhile is refused, as in a run started afterwards). Each
 write transaction starts at READ COMMITTED whatever the session's isolation level. Each step is its own transaction:
 execute the step's SQL as written, insert the ledger row and commit, so the step's effect and its row stand or fall
-together. A step that raises is rolled back, then recorded as a `failed` row in a transaction of its own, and
-`StepFailed` is raised from the database error; later steps do not run, and the step is `pending` again.
-If the failure cannot be recorded, nothing is recorded and a `CavernsError` is raised instead, from the
-step's own error. That happens when the failed step was Caverns' own `ledger` step (`install` as a role
-that cannot create the schema), so there is no ledger to record into, or when the `failed` row cannot be
-written (a read-only session). A connection lost during a step raises the driver's error and records
-nothing. The rows written are returned and logged. A release of the lock that fails after the run succeeded (an error,
-or `pg_advisory_unlock` returning false) raises a `CavernsError` saying the run completed and every ledger row it wrote
-is committed. So does a step that calls `pg_advisory_unlock_all()`: it drops Caverns' lock, the rest of the run is not
-protected from other runners, and the run reports at its end that the lock was not held.
+together. A step that fails anywhere from its SQL to the commit (writing its ledger row or a deferred constraint
+included) is rolled back, then recorded as a `failed` row in a transaction of its own, and `StepFailed` is raised from
+the database error; later steps do not run, and the step is `pending` again. An `accept`ed step runs no SQL: an error
+writing its row propagates as it is. If the failure cannot be recorded, nothing is recorded and a `CavernsError` is
+raised instead, from the step's own error. That happens when the failed step was Caverns' own `ledger` step (`install`
+as a role that cannot create the schema), so there is no ledger to record into, or when the `failed` row cannot be
+written (a read-only session). A connection that cannot be used after a step failed (lost, usually) raises the driver's
+error and records nothing. A connection lost while committing leaves it unknown to the client whether the step
+committed, but the step and its row stand or fall together, so the next `preflight` reads the truth. The rows written
+are returned and logged. A release of the lock that fails after the run succeeded (an error, or `pg_advisory_unlock`
+returning false) raises a `CavernsError` saying the run completed and every ledger row it wrote is committed. So does a
+step that calls `pg_advisory_unlock_all()`: it drops Caverns' lock, the rest of the run is not protected from other
+runners, and the run reports at its end that the lock was not held.
 
 *A step outside a transaction.* A step marked `-- caverns:no-transaction` runs differently: under the run's lock,
 Caverns runs the statement with autocommit on, under `lock_timeout` as the session's setting, which is put back
-afterwards, with autocommit switched off again whatever happens; then writes the row (with its fingerprint when it is
-the run's last, and its acknowledgement) in a transaction. Nothing can be rolled back: a step
-that fails leaves its partial effect (a failed `CREATE INDEX CONCURRENTLY` leaves an invalid index), records a
-`failed` row and raises `StepFailed`, and Caverns logs a warning naming every invalid index in the database (those in
-the watched schemas are in the failed row's fingerprint, which is read after the partial effect). Drop each with `DROP
-INDEX CONCURRENTLY`, which is then drift from that fingerprint, and apply the step again with `on_drift="warn"`. Give such
-a step a check: a crash between the statement and its row leaves the effect without a row, which preflight then reads
-as `unknown` with a check and as `pending` without one; so does a row that cannot be written (a runner role without the
-privilege on `caverns.acknowledgement`, say), which raises a `CavernsError` saying the step ran outside a transaction and
-its effect stands without a row. The invalid-index warning is logged before the failure is recorded, so it appears even
-when that record cannot be written. The guard and the acknowledgement apply as for any step, and a statement that cannot
-run inside a transaction (`CREATE INDEX CONCURRENTLY`) is supported through the `-- caverns:no-transaction` marker.
+afterwards, with autocommit switched off again whatever happens (a transaction the statement itself opened is rolled
+back first); then writes the row (with its fingerprint when it is the run's last, and its acknowledgement) in a
+transaction. Nothing can be rolled back: a step that fails leaves its partial effect (a failed `CREATE INDEX
+CONCURRENTLY` leaves an invalid index), records a `failed` row and raises `StepFailed`, and Caverns logs a warning
+naming every invalid index in the database (those in the watched schemas are in the failed row's fingerprint, which is
+read after the partial effect). Drop each with `DROP INDEX CONCURRENTLY`, which is then drift from that fingerprint, and
+apply the step again with `on_drift="warn"`. Give such a step a check: a crash between the statement and its row leaves
+the effect without a row, which preflight then reads as `unknown` with a check and as `pending` without one; so does a
+row that cannot be written (a runner role without the privilege on `caverns.acknowledgement`, or a connection lost after
+the statement, say), which raises a `CavernsError` saying the step ran outside a transaction and its effect stands
+without a row. The invalid-index warning is logged before the failure is recorded, so it appears even when that record
+cannot be written. The guard and the acknowledgement apply as for any step, and a statement that cannot run inside a
+transaction (`CREATE INDEX CONCURRENTLY`) is supported through the `-- caverns:no-transaction` marker.
 
 *Waiting for Caverns' lock.* Every write (`install`, `apply`, `baseline`, `record_dump`, `register`, `unregister`,
 `snapshot` and `delete` without `dry_run`) takes Caverns' one advisory lock: `apply`, `install` and `snapshot` at
@@ -958,8 +962,9 @@ also with `--format json`):
   `None` or a number from 0.001 to 2147483.647 (a `bool` is not one) is a `ChangesetError`. The run holds Caverns' session lock throughout; a wait for it that times out is a `CavernsError`, nothing written, and so is a failed release after a completed run (its rows stand).
   Raises `PreflightRefused` (attribute `statuses`, the offending steps), its subclass `GuardRefused` (attributes `statuses` and `classifications`, parallel tuples: a step that is not safe and not named in `acknowledge`), `DriftRefused` (attributes `fingerprint_version` and `differences`: the live schema differs from the latest fingerprint and `on_drift` is `"refuse"`), `StepFailed` (attributes `label`
   and `version`, the failed row's ledger version; its `__cause__` is the driver's error), a plain
-  `CavernsError` (its `__cause__` is the step's error) when a failed step cannot be recorded, and the
-  errors of `preflight`. A run that writes rows stores a fingerprint and, with `on_drift="warn"`, logs drift warnings and records the drift (see apply).
+  `CavernsError` (its `__cause__` is the step's error) when a failed step cannot be recorded or a step outside a
+  transaction ran and its row could not be written, the driver's own error when the connection is lost during a step
+  (nothing recorded), and the errors of `preflight`. A run that writes rows stores a fingerprint and, with `on_drift="warn"`, logs drift warnings and records the drift (see apply).
 - `baseline(connection, changeset, *, through=None, schemas=None, dump=None) -> LedgerEntry`: the `through` step's row (one
   row is written per step up to it). Raises
   `BaselineRefused` (the changeset has rows; a named schema that does not exist; a `dump` that is unusable, see the baseline dump) and `ChangesetError` (a

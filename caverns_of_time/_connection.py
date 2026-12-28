@@ -14,7 +14,7 @@ import math
 import reprlib
 import time
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from typing import Any, Protocol
 
 from caverns_of_time.errors import CavernsError, ChangesetError
@@ -41,6 +41,7 @@ __all__ = [
     "pin_definition_settings",
     "pin_output_settings",
     "pin_search_path",
+    "quietly",
     "read_only",
     "recorded_error",
     "run_check",
@@ -108,6 +109,8 @@ DEFAULT_LOCK_TIMEOUT = 5.0
 _LOCK_TIMEOUT_SQL = "SELECT set_config('lock_timeout', %s, true)"
 # Session-wide, for a statement run in autocommit (a transaction-local setting would end with the statement).
 _SESSION_LOCK_TIMEOUT_SQL = "SELECT set_config('lock_timeout', %s, false)"
+_BEGIN_SQL = "BEGIN"
+_ROLLBACK_SQL = "ROLLBACK"
 _CURRENT_LOCK_TIMEOUT_SQL = "SELECT current_setting('lock_timeout')"
 # The same setting as a number of milliseconds; 0: no timeout.
 _LOCK_TIMEOUT_MS_SQL = "SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'"
@@ -200,10 +203,20 @@ def cursor(connection: Connection) -> Iterator[Cursor]:
         cur.close()
 
 
+def quietly(clean_up: Callable[..., object], *args: object) -> bool:
+    """Run a clean-up step on the way out of a failure, whose error matters more; False when the step raised."""
+    try:
+        clean_up(*args)
+    except Exception:
+        return False
+    return True
+
+
 @contextmanager
 def transaction(connection: Connection, *, repeatable_read: bool = False) -> Iterator[Cursor]:
     """One transaction: committed when the block ends, rolled back when it raises.
 
+    A rollback that fails too (a lost connection) does not replace the block's error.
     READ COMMITTED unless *repeatable_read*: the caller then holds the lock already (`session_lock`).
     """
     try:
@@ -212,22 +225,27 @@ def transaction(connection: Connection, *, repeatable_read: bool = False) -> Ite
             cur.execute(_REPEATABLE_READ_SQL if repeatable_read else _READ_COMMITTED_SQL)
             yield cur
     except BaseException:
-        connection.rollback()
+        quietly(connection.rollback)
         raise
     connection.commit()
 
 
 @contextmanager
 def read_only(connection: Connection, *, repeatable_read: bool = False) -> Iterator[Cursor]:
-    """A read-only transaction that is always rolled back; with *repeatable_read* every read sees one snapshot."""
+    """A read-only transaction that is always rolled back; with *repeatable_read* every read sees one snapshot.
+
+    A rollback that fails after the block raised does not replace the block's error.
+    """
     try:
         with cursor(connection) as cur:
             cur.execute(_READ_ONLY_SQL)
             if repeatable_read:
                 cur.execute(_REPEATABLE_READ_SQL)
             yield cur
-    finally:
-        connection.rollback()
+    except BaseException:
+        quietly(connection.rollback)
+        raise
+    connection.rollback()
 
 
 def sqlstate(error: BaseException) -> str | None:
@@ -336,12 +354,12 @@ def session_lock(
     except CavernsError:
         raise  # timed out: there is nothing to release
     except BaseException:
-        _release_session_lock_quietly(connection)
+        quietly(_release_session_lock, connection)
         raise
     try:
         yield
     except BaseException:
-        _release_session_lock_quietly(connection)
+        quietly(_release_session_lock, connection)
         raise
     try:
         held = _release_session_lock(connection)
@@ -357,8 +375,10 @@ def autocommit(connection: Connection, *, lock_timeout: float | None) -> Iterato
 
     The connection is rolled back first (autocommit can only change while it is idle; the caller has committed
     its own work). *lock_timeout* seconds (None: the session's own setting) bound the statement's lock waits as
-    the session setting, put back when the block ends; autocommit is switched off again whatever happens. The
-    statement cannot be rolled back: a failure leaves its partial effect.
+    the session setting, put back when the block ends; autocommit is switched off again whatever happens, after a
+    transaction the statement itself left open (`BEGIN`) is rolled back. A statement run in autocommit cannot be
+    rolled back: a failure leaves its partial effect. After a failure, neither that rollback, putting the setting
+    back nor switching autocommit off replaces the block's error when it fails too.
     """
     connection.rollback()
     connection.autocommit = True
@@ -373,14 +393,26 @@ def autocommit(connection: Connection, *, lock_timeout: float | None) -> Iterato
             try:
                 yield cur
             except BaseException:
+                quietly(_roll_back_in_autocommit, cur)  # first: a rollback would undo the setting put back
                 if saved is not None:
-                    with suppress(Exception):  # the error already propagating matters more
-                        cur.execute(_SESSION_LOCK_TIMEOUT_SQL, (saved,))
+                    quietly(cur.execute, _SESSION_LOCK_TIMEOUT_SQL, (saved,))
                 raise
+            _roll_back_in_autocommit(cur)
             if saved is not None:
                 cur.execute(_SESSION_LOCK_TIMEOUT_SQL, (saved,))
-    finally:
-        connection.autocommit = False
+    except BaseException:
+        quietly(setattr, connection, "autocommit", False)
+        raise
+    connection.autocommit = False
+
+
+def _roll_back_in_autocommit(cursor: Cursor) -> None:
+    """End a transaction a statement opened under autocommit, where psycopg2's `rollback()` does nothing.
+
+    `BEGIN` comes first so that the server logs no warning when none is open, the usual case.
+    """
+    cursor.execute(_BEGIN_SQL)
+    cursor.execute(_ROLLBACK_SQL)
 
 
 def _release_failure(committed: str, reason: str) -> str:
@@ -398,13 +430,6 @@ def _release_session_lock(connection: Connection) -> bool:
         row = cur.fetchone()
     connection.commit()
     return bool(row and row[0])
-
-
-def _release_session_lock_quietly(connection: Connection) -> None:
-    try:
-        _release_session_lock(connection)
-    except Exception:
-        pass  # the caller re-raises the error that matters; a lost connection frees the lock
 
 
 def pin_search_path(cursor: Cursor) -> None:

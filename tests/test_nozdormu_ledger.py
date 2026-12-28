@@ -8,7 +8,8 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
 from typing import Any
 
 import psycopg
@@ -1043,6 +1044,152 @@ def test_a_failure_that_cannot_be_recorded_raises_a_caverns_error(
     assert isinstance(refused.value.__cause__, DRIVER_ERRORS)
     _run(ledger_conn, "RESET ROLE")
     assert _query(ledger_conn, APP_ROWS) == []
+
+
+DEFERRED = Step(
+    "deferred",
+    "CREATE TABLE nozdormu_test.d (id int); "
+    "ALTER TABLE nozdormu_test.d ADD CONSTRAINT d_uniq UNIQUE (id) DEFERRABLE INITIALLY DEFERRED; "
+    "INSERT INTO nozdormu_test.d VALUES (1), (1)",
+)
+DEFERRED_ERROR = '23505: duplicate key value violates unique constraint "d_uniq"'
+FAILED_ROWS = "SELECT version, error, duration_ms FROM caverns.ledger WHERE outcome = 'failed'"
+
+
+def test_a_step_that_fails_at_commit_is_rolled_back_recorded_and_raised(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    changeset = Changeset("app", [SCHEMA, DEFERRED, LATER])
+    with pytest.raises(StepFailed) as failed:
+        apply(ledger_conn, changeset)
+    _assert_idle(ledger_conn)
+    assert failed.value.label == "deferred"
+    assert isinstance(failed.value.__cause__, DRIVER_ERRORS)
+    assert _query(ledger_conn, APP_ROWS) == [("schema", "applied"), ("deferred", "failed")]
+    ((version, error, duration),) = _query(ledger_conn, FAILED_ROWS)
+    assert (version, error) == (failed.value.version, DEFERRED_ERROR) and duration >= 0
+    assert not _exists(ledger_conn, "nozdormu_test.d")
+    assert not _exists(ledger_conn, "nozdormu_test.later")
+    assert _statuses(ledger_conn, changeset) == {
+        "schema": Status.APPLIED,
+        "deferred": Status.PENDING,
+        "later": Status.PENDING,
+    }
+
+
+def test_a_last_step_that_fails_at_commit_keeps_its_acknowledgement_drift_and_fingerprint(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, Changeset("app", [SCHEMA, TABLE]))
+    _execute(ledger_conn, "CREATE TABLE nozdormu_test.oob ()")
+    risky = Step("risky", f"{DEFERRED.sql}; DELETE FROM nozdormu_test.t")
+    with pytest.raises(StepFailed) as failed:
+        apply(ledger_conn, Changeset("app", [SCHEMA, TABLE, risky]), acknowledge=["risky"], on_drift="warn")
+    version = failed.value.version
+    assert [row[:2] for row in _query(ledger_conn, FAILED_ROWS)] == [(version, DEFERRED_ERROR)]
+    assert [row[:2] for row in _query(ledger_conn, ACKNOWLEDGEMENTS)] == [(version, "destructive")]
+    assert [row[0] for row in _query(ledger_conn, DRIFT_ROWS)] == [version]
+    assert _query(ledger_conn, FINGERPRINT_ROWS)[-1][0] == version
+
+
+def test_a_step_that_leaves_a_role_without_rights_on_caverns_is_recorded_as_failed(
+    ledger_conn: Any, roles: tuple[str, str, str]
+) -> None:
+    install(ledger_conn)
+    before = _query(ledger_conn, "SELECT current_user, session_user")
+    switch = Step("switch", f"SET ROLE {roles[1]}")
+    with pytest.raises(StepFailed) as failed:
+        apply(ledger_conn, Changeset("app", [switch, LATER]))
+    _assert_idle(ledger_conn)
+    assert failed.value.label == "switch"
+    assert _query(ledger_conn, "SELECT current_user, session_user") == before
+    ((version, error, _),) = _query(ledger_conn, FAILED_ROWS)
+    assert version == failed.value.version and error.startswith("42501: ")
+    assert _query(ledger_conn, APP_ROWS) == [("switch", "failed")]
+
+
+def test_an_accepted_step_whose_row_cannot_be_written_raises_the_drivers_error(
+    ledger_conn: Any, roles: tuple[str, str, str]
+) -> None:
+    _as_a_role_that_cannot_write_the_ledger(ledger_conn, roles[2])
+    with pytest.raises(DRIVER_ERRORS):
+        apply(ledger_conn, Changeset("app", [Step("present", "SELECT 1", check="SELECT true")]), accept=["present"])
+    _run(ledger_conn, "RESET ROLE")
+    assert _query(ledger_conn, APP_ROWS) == []
+
+
+# What a terminated backend's statement or commit raises: psycopg 3 reports the server's message, psycopg2 the closed
+# socket; the clean-up after it would report a connection that is already lost or closed.
+TERMINATED = "terminating connection due to administrator command|server closed the connection unexpectedly"
+TERMINATE_SQL = "SELECT pg_terminate_backend(pg_backend_pid())"
+TERMINATE_AT_COMMIT_SQL = """
+CREATE TABLE nozdormu_test.gone (id int);
+CREATE FUNCTION nozdormu_test.terminate() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_terminate_backend(pg_backend_pid());
+    PERFORM pg_sleep(10);
+    RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER terminate AFTER INSERT ON nozdormu_test.gone DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION nozdormu_test.terminate();
+INSERT INTO nozdormu_test.gone VALUES (1)
+"""
+
+
+@pytest.mark.parametrize(
+    ("sql", "acknowledge"),
+    [
+        (f"CREATE TABLE nozdormu_test.gone (); {TERMINATE_SQL}", ["lost"]),
+        (f"-- caverns:no-transaction\n{TERMINATE_SQL}", ["lost"]),
+        (TERMINATE_AT_COMMIT_SQL, []),  # Murozond calls it safe
+    ],
+    ids=["in-a-transaction", "outside-a-transaction", "at-commit"],
+)
+def test_a_connection_lost_during_a_step_raises_the_drivers_error_and_records_nothing(
+    ledger_conn: Any, second_conn: Any, sql: str, acknowledge: list[str]
+) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, Changeset("app", [SCHEMA]))
+    lost = Step("lost", sql)
+    with pytest.raises(DRIVER_ERRORS, match=TERMINATED):
+        apply(second_conn, Changeset("app", [SCHEMA, lost, LATER]), acknowledge=acknowledge)
+    assert second_conn.closed
+    assert _query(ledger_conn, APP_ROWS) == [("schema", "applied")]
+    assert not _exists(ledger_conn, "nozdormu_test.gone")
+    assert not _exists(ledger_conn, "nozdormu_test.later")
+
+
+class _Boom(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        _connection.transaction,
+        _connection.read_only,
+        lambda conn: _connection.autocommit(conn, lock_timeout=1.0),
+    ],
+    ids=["transaction", "read_only", "autocommit"],
+)
+def test_a_failing_clean_up_does_not_replace_the_blocks_error(second_conn: Any, block: Any) -> None:
+    with pytest.raises(_Boom):
+        with block(second_conn):
+            second_conn.close()  # the rollback, or switching autocommit off, fails from here on
+            raise _Boom
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        _connection.transaction,
+        _connection.read_only,
+        lambda conn: _connection.autocommit(conn, lock_timeout=None),
+    ],
+    ids=["transaction", "read_only", "autocommit"],
+)
+def test_a_clean_up_that_fails_after_the_block_succeeded_raises(second_conn: Any, block: Any) -> None:
+    with pytest.raises(DRIVER_ERRORS):
+        with block(second_conn):
+            second_conn.close()
 
 
 RACE_STEP = Step("race", "CREATE TABLE nozdormu_test.race_t ()")
@@ -2140,6 +2287,63 @@ def test_a_failed_non_transactional_step_that_cannot_be_recorded_still_warns_of_
     assert "nozdormu_test.t_uniq" in warnings[0]
     _run(ledger_conn, "RESET ROLE")
     assert _query(ledger_conn, APP_ROWS) == []
+
+
+IDLE = 0  # libpq's PQTRANS_IDLE, as both drivers report it in `info.transaction_status`
+TERMINATE_BACKEND_SQL = "SELECT pg_terminate_backend(%s, 10000)"  # waits until the backend is gone
+
+
+def test_a_connection_lost_after_a_non_transactional_statement_says_its_effect_stands(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, Changeset("app", [SCHEMA]))
+    ((pid,),) = _query(second_conn, "SELECT pg_backend_pid()")
+    real = nozdormu.autocommit
+
+    @contextmanager
+    def lose_after_the_statement(connection: Any, *, lock_timeout: float | None) -> Iterator[Any]:
+        with real(connection, lock_timeout=lock_timeout) as cursor:
+
+            def execute_then_lose(sql: str) -> None:
+                cursor.execute(sql)
+                assert _query(ledger_conn, TERMINATE_BACKEND_SQL, (pid,)) == [(True,)]
+
+            yield SimpleNamespace(execute=execute_then_lose)
+
+    monkeypatch.setattr(nozdormu, "autocommit", lose_after_the_statement)
+    stays = Step("stays", "-- caverns:no-transaction\nCREATE TABLE nozdormu_test.stays ()")
+    with pytest.raises(CavernsError, match="ran outside a transaction") as refused:
+        apply(second_conn, Changeset("app", [SCHEMA, stays]))  # the default lock_timeout: it is put back afterwards
+    assert not isinstance(refused.value, StepFailed)
+    assert isinstance(refused.value.__cause__, DRIVER_ERRORS)
+    assert second_conn.closed
+    assert _exists(ledger_conn, "nozdormu_test.stays")
+    assert _query(ledger_conn, APP_ROWS) == [("schema", "applied")]
+
+
+def test_a_non_transactional_step_that_opens_a_transaction_leaves_the_connection_as_it_was(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    _execute(ledger_conn, "SET lock_timeout = '7s'")
+    begin = Step("begin", "-- caverns:no-transaction\nBEGIN")
+    entries = apply(ledger_conn, Changeset("app", [begin]), acknowledge=["begin"])
+    assert [(e.label, e.outcome) for e in entries] == [("begin", "applied")]
+    assert ledger_conn.info.transaction_status == IDLE
+    _assert_outside_state_restored(ledger_conn, "7s")
+    assert _query(ledger_conn, APP_ROWS) == [("begin", "applied")]
+
+
+@pytest.mark.parametrize("error", [None, _Boom], ids=["success", "failure"])
+def test_autocommit_rolls_back_a_transaction_the_block_left_open(
+    ledger_conn: Any, error: type[Exception] | None
+) -> None:
+    with pytest.raises(error) if error else nullcontext():
+        with _connection.autocommit(ledger_conn, lock_timeout=1.0) as cursor:
+            cursor.execute("BEGIN")
+            if error:
+                raise error
+    assert ledger_conn.info.transaction_status == IDLE  # psycopg2 switches autocommit off inside one, too
+    _assert_outside_state_restored(ledger_conn)
 
 
 def test_autocommit_restores_the_lock_timeout_and_lets_the_blocks_error_propagate(
