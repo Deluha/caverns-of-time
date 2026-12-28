@@ -45,6 +45,8 @@ from caverns_of_time.nozdormu import Changeset, install, preflight
 from tests.conftest import (
     RUNNER_GRANTS,
     WAIT_SECONDS,
+    WatchedCursor,
+    change_before,
     throwaway_roles,
     wait_for_a_refused_try,
     watch_refused_lock_tries,
@@ -1259,21 +1261,6 @@ def test_a_change_committed_before_the_lock_is_granted_is_what_the_epoch_holds(
     assert table.row_count == len(rows)
 
 
-class _WatchedCursor:
-    """A cursor that calls *before* with each statement it is about to run."""
-
-    def __init__(self, cursor: Any, before: Callable[[str], None]) -> None:
-        self._cursor = cursor
-        self._before = before
-
-    def execute(self, query: str, params: Any = None) -> Any:
-        self._before(query)
-        return self._cursor.execute(query, params)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._cursor, name)
-
-
 def _quoted(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
@@ -1318,7 +1305,7 @@ def test_every_registered_table_is_locked_before_the_first_read(
         @contextmanager
         def watched(connection: Any, **options: Any) -> Iterator[Any]:
             with original(connection, **options) as cursor:
-                yield _WatchedCursor(cursor, at_the_first_read)
+                yield WatchedCursor(cursor, at_the_first_read)
 
         monkeypatch.setattr(epochs, "transaction", watched)
         taken = snapshot(ledger_conn, "locked")
@@ -1665,6 +1652,18 @@ def test_as_of_refuses_a_table_the_epoch_lacks(ledger_conn: Any) -> None:
     assert as_of(ledger_conn, "first", SCHEMA, "one").rows == ()
 
 
+def test_as_of_holds_the_rows_of_an_epoch_deleted_during_the_read(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _taken_one(ledger_conn)
+    expected = as_of(ledger_conn, "first", SCHEMA, "one")
+    ran = change_before(monkeypatch, epochs, epochs._SELECT_AT_SQL, lambda: delete(second_conn, ["first"]))
+    assert as_of(ledger_conn, "first", SCHEMA, "one") == expected and expected.rows
+    assert ran  # the epoch was deleted between finding it and reading its rows
+    with pytest.raises(EpochRefused, match="was deleted"):
+        as_of(ledger_conn, "first", SCHEMA, "one")
+
+
 def test_as_of_refuses_a_deleted_epoch(ledger_conn: Any) -> None:
     taken = _taken_one(ledger_conn)
     _execute(ledger_conn, INSERT_TOMBSTONE.replace(EPOCH_ID, str(taken.epoch)))
@@ -1996,6 +1995,17 @@ def test_diff_refuses_an_unknown_epoch(ledger_conn: Any) -> None:
         with pytest.raises(EpochNotFound, match=f"no epoch is named '{name}'"):
             diff(ledger_conn, old, new)
         _assert_idle(ledger_conn)
+
+
+@pytest.mark.parametrize("deleted", ["a", "b"])
+def test_diff_compares_the_rows_of_an_epoch_deleted_during_the_read(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch, deleted: str
+) -> None:
+    _one_changed(ledger_conn)
+    expected = diff(ledger_conn, "a", "b")
+    ran = change_before(monkeypatch, epochs, epochs._SELECT_DIFF_SQL, lambda: delete(second_conn, [deleted]))
+    assert diff(ledger_conn, "a", "b") == expected and expected.tables
+    assert ran  # the epoch was deleted between finding both and comparing their rows
 
 
 def test_diff_refuses_a_deleted_epoch(ledger_conn: Any) -> None:

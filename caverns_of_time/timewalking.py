@@ -394,7 +394,7 @@ def _replay(scratch: Connection, planned: list[tuple[Replayed, Step]]) -> None:
 def _compare(scratch: Connection, recorded: Fingerprint) -> tuple[Difference, ...]:
     """What differs between the rebuilt schema and *recorded*, over the schemas *recorded* covers, as `infinite.drift`
     compares a live database (a schema the rebuild lacks reads as empty: its objects are `removed`)."""
-    with read_only(scratch) as cursor:
+    with read_only(scratch, repeatable_read=True) as cursor:
         return tuple(differences_from(cursor, recorded, recorded.schemas))
 
 
@@ -412,8 +412,8 @@ def timewalk(
     `failed` rows, `accepted` rows (their effect was there without Caverns running it) and Caverns' own rows.
 
     Then, when a fingerprint is recorded at exactly *version* (a row of a multi-step run may have none), the scratch
-    database is read over the schemas that fingerprint covers, in a read-only transaction under the settings
-    `infinite.fingerprint` pins, and compared as `infinite.drift` compares: `Timewalk.fingerprint_version` is
+    database is read over the schemas that fingerprint covers, in a read-only REPEATABLE READ transaction under the
+    settings `infinite.fingerprint` pins, and compared as `infinite.drift` compares: `Timewalk.fingerprint_version` is
     *version* and `Timewalk.differences` what differs (`removed`: recorded,
     not rebuilt; `added`: rebuilt, not recorded; a recorded schema the rebuild lacks shows its objects as
     `removed`). Without one, `fingerprint_version` is None and nothing is compared.

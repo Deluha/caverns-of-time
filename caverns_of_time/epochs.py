@@ -752,16 +752,17 @@ def _find_epoch(cursor: Cursor, name: str) -> Epoch:
 def as_of(connection: Connection, epoch: str, schema: str, table: str, *, limit: int | None = None) -> TableAt:
     """The table *schema*.*table* as it was at the epoch named *epoch*, rows ordered by key, at most *limit*.
 
-    The columns are the epoch's own, not the live table's. Runs in one read-only transaction and writes nothing.
-    Raises `ChangesetError` for a bad argument (a *limit* that is not a positive integer up to
-    9223372036854775807 included), `LedgerNotInstalled` before `install()`, `EpochNotFound` for an unknown epoch or
-    an epoch that lacks the table and `EpochRefused` for a deleted epoch.
+    The columns are the epoch's own, not the live table's. Runs in one read-only REPEATABLE READ transaction (one
+    consistent view) and writes nothing.
+    Raises `ChangesetError` for a bad argument (a *limit* that is not a positive integer up to 9223372036854775807
+    included), `LedgerNotInstalled` before `install()`, `EpochNotFound` for an unknown epoch or an epoch that lacks the
+    table and `EpochRefused` for a deleted epoch.
     """
     check_connection(connection)
     validate_name("epoch name", epoch)
     _validate_table(schema, table)
     validate_limit(limit)
-    with read_only(connection) as cursor:
+    with read_only(connection, repeatable_read=True) as cursor:
         _require_installed(cursor)
         found = _find_epoch(cursor, epoch)
         entry = next((t for t in found.tables if (t.schema, t.table) == (schema, table)), None)
@@ -858,16 +859,17 @@ def diff(connection: Connection, old: str, new: str, *, tables: Collection[tuple
 
     *tables* is a non-empty collection of `(schema, table)` pairs. A table in one epoch only is reported as added or
     removed, its rows not listed. A table in both is compared on the columns both epochs have, row by row by its
-    key; a column added, removed or of another type is reported as well. Runs in one read-only transaction and
-    writes nothing. Raises `ChangesetError` for a bad argument, `LedgerNotInstalled` before `install()`,
-    `EpochNotFound` for an unknown epoch or a named table that neither epoch has and `EpochRefused` for a deleted
-    epoch or a table whose key differs between the epochs, in a column name or in a column's type.
+    key; a column added, removed or of another type is reported as well. Runs in one read-only REPEATABLE READ
+    transaction (one consistent view) and writes nothing. Raises `ChangesetError` for a bad argument,
+    `LedgerNotInstalled` before `install()`, `EpochNotFound` for an unknown epoch or a named table that neither epoch
+    has and `EpochRefused` for a deleted epoch or a table whose key differs between the epochs, in a column name or in a
+    column's type.
     """
     check_connection(connection)
     validate_name("epoch name", old)
     validate_name("epoch name", new)
     named = _validate_tables(tables)
-    with read_only(connection) as cursor:
+    with read_only(connection, repeatable_read=True) as cursor:
         _require_installed(cursor)
         old_epoch = _find_epoch(cursor, old)
         new_epoch = _find_epoch(cursor, new)

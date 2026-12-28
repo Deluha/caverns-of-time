@@ -237,8 +237,9 @@ lost connection, say) stores none, and the next `drift` shows those steps' chang
 until the next fingerprint.
 Before its first step, and only when the run has a step to write (after the guard, so a run that writes nothing is
 never checked), `apply` compares the live database with the latest recorded fingerprint (the watched schemas plus
-those the fingerprint covers, as `drift` does) in a read-only transaction; it says nothing and records nothing when no
-fingerprint is recorded or nothing differs. What `apply` does with a difference is the `on_drift` argument:
+those the fingerprint covers, as `drift` does) in one read-only REPEATABLE READ transaction; it says nothing and records
+nothing when no fingerprint is recorded or nothing differs. What `apply` does with a difference is the `on_drift`
+argument:
 
 | `on_drift` | Effect |
 |---|---|
@@ -425,13 +426,23 @@ a runner role needs `SELECT, INSERT` on `caverns.schema_dump` (the grants above)
 (below) and `record_dump` attaches a dump to a baseline taken without one; nothing else reads it: query it.
 
 **Infinite, the fingerprint.** `infinite.fingerprint(connection, *, schemas=None)` reads the shape of a
-database's schemas from the system catalogs, in one read-only transaction that writes nothing and is always
-rolled back, with `search_path` pinned to `pg_catalog` so that type, default and definition texts print the same
-whatever the session's path, and with the settings that shape how a catalog prints a definition pinned for the
+database's schemas from the system catalogs, in one read-only REPEATABLE READ transaction that writes nothing and
+is always rolled back, with `search_path` pinned to `pg_catalog` so that type, default and definition texts print the
+same whatever the session's path, and with the settings that shape how a catalog prints a definition pinned for the
 transaction (the caller's session is untouched): `TimeZone` `UTC`, `IntervalStyle` `postgres`, `extra_float_digits` 1,
 `bytea_output` `hex`, `DateStyle` `ISO, MDY`, `lc_monetary` `C`, `quote_all_identifiers` `off` and
-`standard_conforming_strings` `on`. A hash does not depend on the session that took it, and a hash recorded under default
-settings is unchanged. The document is keyed by schema, then by kind, then by object name; every schema
+`standard_conforming_strings` `on`. A hash does not depend on the session that took it, and a hash recorded under
+default settings is unchanged.
+
+*One consistent view.* The rows that the fingerprint, `drift` and `apply`'s drift check select, the catalogs'
+included, come from one snapshot, so another session's commit does not mix two states. Two limits. PostgreSQL's catalog functions
+(`pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_viewdef`, `format_type`, `to_regclass` and their like) follow the
+newest catalogs, not the snapshot: a schema change that commits during the read can still show in a name or a
+definition, leave a definition empty, or fail the read with the driver's error. And a fingerprint captured inside a
+write transaction (`apply`'s run, `baseline`) stays READ COMMITTED: that transaction has already taken the advisory
+lock or run the step.
+
+The document is keyed by schema, then by kind, then by object name; every schema
 named appears with all ten kinds, empty when it holds none, so an empty or dropped schema is visible:
 
 | Kind | Key | Value |
@@ -468,18 +479,18 @@ the latest fingerprint (below), so a schema dropped since shows as removed, with
 **Infinite, drift.** `infinite.drift(connection, changeset=None, *, schemas=None)` compares the live schemas with
 the latest row of `caverns.fingerprint` and writes nothing. It reads in read-only transactions: with a
 `changeset`, `preflight` runs first in its own, then one transaction reads the fingerprint, runs the checks and
-reads the catalogs. The reference is always the latest fingerprint, whatever baseline it came from. The compared
-schemas are the watched schemas plus those of the latest fingerprint, narrowed by `schemas` (one that is in
-neither is a `ChangesetError`; a dropped one is accepted and shows its objects as removed); the
-recorded document is restricted to them and the live document of them is read. Each object only in the live
-one is `added`, only in the recorded one `removed`, and in both with another value `changed`, one
-`Difference(kind, name, change)` each, sorted by schema, kind and key; `name` is `<schema>.<key>`, for example
-`public.users.nickname` or `public.touch_updated()`. A watched schema the fingerprint lacks (created since)
-shows all its objects as added; a dropped one, as removed, with or without a baseline. With a `changeset`, a step the ledger records as
-`applied` whose check is now false is a disagreement between the ledger and the database, returned as its
-`StepStatus`; a step without a check, or `unknown`, never is. The checks run before the catalogs are read, with
-the session's `search_path`. `drift` takes no lock, and a run records its fingerprint at its last row: during another
-runner's `apply`, the changes of the steps already committed show as drift.
+reads the catalogs, in REPEATABLE READ (one consistent view, above). The reference is always the latest fingerprint,
+whatever baseline it came from. The compared schemas are the watched schemas plus those of the latest fingerprint,
+narrowed by `schemas` (one that is in neither is a `ChangesetError`; a dropped one is accepted and shows its objects as
+removed); the recorded document is restricted to them and the live document of them is read. Each object only in the
+live one is `added`, only in the recorded one `removed`, and in both with another value `changed`, one `Difference(kind,
+name, change)` each, sorted by schema, kind and key; `name` is `<schema>.<key>`, for example `public.users.nickname` or
+`public.touch_updated()`. A watched schema the fingerprint lacks (created since) shows all its objects as added; a
+dropped one, as removed, with or without a baseline. With a `changeset`, a step the ledger records as `applied` whose
+check is now false is a disagreement between the ledger and the database, returned as its `StepStatus`; a step without a
+check, or `unknown`, never is. The checks run before the catalogs are read, with the session's `search_path`. `drift`
+takes no lock, and a run records its fingerprint at its last row: during another runner's `apply`, the changes of the
+steps already committed show as drift.
 
 **The fingerprint table.** `caverns.fingerprint`, created by the own step `fingerprint`, holds one row per
 apply run that writes ledger rows and per baseline:
@@ -606,7 +617,8 @@ newest first, deleted ones included, each with its tables.
 epoch, the table's entry in it and its rows ordered by the key columns in their declared order (an integer key
 sorts as a number, so 2 comes before 10), at most `limit`. The columns are the epoch's own, in the order they had
 then, whatever the live table has become; each row is a dict of the values as JSON holds them (their SQL types are
-the epoch's `Column.type`). It reads in one read-only transaction and writes nothing. A deleted epoch is refused, and so is a table
+the epoch's `Column.type`). It reads in one read-only REPEATABLE READ transaction (one consistent view: a `delete`
+committed meanwhile does not show) and writes nothing. A deleted epoch is refused, and so is a table
 the epoch does not hold (one registered after it was taken included).
 
 **Epochs, diff.** `diff(connection, old, new, *, tables=None)` compares two epochs, by default every table either one
@@ -619,9 +631,9 @@ column whose type changed counts as changed in a row only when its JSON value di
 them) is reported as a column change, and a row that differs only in an added or a removed column is not a changed
 row. A table whose key differs between the epochs, in a column name or in a key column's type, is refused
 (`EpochRefused`, naming the table and both keys with their types, `(id integer)` and `(id text)`): leave it out with
-`tables`. A table that does not differ is left out of the result. It reads in one read-only transaction, writes
-nothing and ignores the live tables; a deleted epoch is refused. Rows come back ordered by the key columns in their
-declared order, as in `as_of`.
+`tables`. A table that does not differ is left out of the result. It reads in one read-only REPEATABLE READ
+transaction (one consistent view, as `as_of`), writes nothing and ignores the live tables; a deleted epoch is refused.
+Rows come back ordered by the key columns in their declared order, as in `as_of`.
 
 **Epochs, retention.** Nothing is pruned automatically: every epoch is kept until it is deleted by name, and a
 snapshot never deletes. `delete(connection, names)` deletes the epochs called *names*: for each it writes a tombstone
@@ -676,7 +688,7 @@ constants `SOURCE_ARCHIVE`, `SOURCE_CHANGESET`, `SKIPPED_FAILED`, `SKIPPED_ACCEP
 
 *The comparison.* The same read-only REPEATABLE READ transaction of the source also reads the fingerprint recorded at
 exactly `version` (only the last row of a run records one, so an intermediate row of a multi-step run has none). When there is one, then, after the replay, the scratch
-database is read over the schemas that fingerprint covers, in a read-only transaction under the settings
+database is read over the schemas that fingerprint covers, in a read-only REPEATABLE READ transaction under the settings
 `infinite.fingerprint` pins, and compared exactly as `infinite.drift` compares a live database (the same comparison,
 restricted to the kinds the recorded document holds): `Timewalk.fingerprint_version` is `version` and
 `Timewalk.differences` a tuple of `Difference(kind, name, change)` (`removed`: the recorded fingerprint holds it and
@@ -1084,9 +1096,9 @@ also with `--format json`):
   frozen dataclass of the sorted, unique schema names (a tuple), the document, its SHA-256 hex and the server's
   `server_version_num` read in the same transaction (`int | None`: None only for a row recorded before the
   `fingerprint_server` step; the hash covers the document alone); without
-  `schemas`, the watched ones. It runs in one read-only transaction and writes nothing. Raises `ChangesetError` for a bare string, a name that is not a string
-  or an empty collection for `schemas`, and for a named schema that does not exist; the connection is checked as
-  for every public function.
+  `schemas`, the watched ones. It runs in one read-only REPEATABLE READ transaction and writes nothing. Raises
+  `ChangesetError` for a bare string, a name that is not a string or an empty collection for `schemas`, and for a named
+  schema that does not exist; the connection is checked as for every public function.
 - `infinite.drift(connection, changeset=None, *, schemas=None) -> Drift`: `Drift(fingerprint_version, schemas,
   differences, disagreements)`, a frozen dataclass of the ledger version of the fingerprint compared with, the
   schemas compared (a tuple), the `Difference(kind, name, change)` values (`kind` one of the ten kinds, `change`
@@ -1123,16 +1135,16 @@ also with `--format json`):
   `ChangesetError` for a bad *names*, `LedgerNotInstalled`, `EpochNotFound` (an unknown epoch) and `EpochRefused` (an
   already deleted epoch). Logs `deleted epoch NAME: N rows in M tables` per epoch.
 - `epochs.as_of(connection, epoch, schema, table, *, limit=None) -> TableAt`: the table as it was at the epoch named
-  *epoch*, rows ordered by key, at most *limit* (None: all) in one read-only transaction that writes nothing. Raises
-  `ChangesetError` for a bad argument (a *limit* that is not a positive integer up to 9223372036854775807 included),
-  `LedgerNotInstalled`, `EpochNotFound` (no such epoch, or the epoch lacks the table) and `EpochRefused` (a deleted
-  epoch).
+  *epoch*, rows ordered by key, at most *limit* (None: all) in one read-only REPEATABLE READ transaction that writes
+  nothing. Raises `ChangesetError` for a bad argument (a *limit* that is not a positive integer up to
+  9223372036854775807 included), `LedgerNotInstalled`, `EpochNotFound` (no such epoch, or the epoch lacks the table)
+  and `EpochRefused` (a deleted epoch).
 - `epochs.diff(connection, old, new, *, tables=None) -> EpochDiff`: the difference between the epochs named *old* and
-  *new* (the same name is allowed: no difference), in one read-only transaction that writes nothing. *tables* is None
-  (every table of either epoch) or a non-empty collection, never a bare string, of `(schema, table)` pairs of
-  non-empty strings; duplicates collapse. Raises `ChangesetError` for a bad argument, `LedgerNotInstalled`,
-  `EpochNotFound` (an unknown epoch, or a named table neither epoch has) and `EpochRefused` (a deleted epoch, or a
-  table whose key, a column name or a key column's type, differs between the epochs).
+  *new* (the same name is allowed: no difference), in one read-only REPEATABLE READ transaction that writes nothing.
+  *tables* is None (every table of either epoch) or a non-empty collection, never a bare string, of `(schema, table)`
+  pairs of non-empty strings; duplicates collapse. Raises `ChangesetError` for a bad argument, `LedgerNotInstalled`,
+  `EpochNotFound` (an unknown epoch, or a named table neither epoch has) and `EpochRefused` (a deleted epoch, or a table
+  whose key, a column name or a key column's type, differs between the epochs).
 - `EpochDiff(old, new, tables)`: a frozen dataclass of the two `Epoch` values and a tuple of the `TableDiff` values of
   the tables that differ, ordered by schema and table (empty: no difference). `TableDiff(schema, table, change, key,
   columns, added, removed, changed)`: `change` is `added` or `removed` (a table in one epoch only: `columns`, `added`,

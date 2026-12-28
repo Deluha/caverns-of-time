@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from caverns_of_time import _connection, nozdormu, timewalking
+from caverns_of_time import _connection, _fingerprint, infinite, nozdormu, timewalking
 from caverns_of_time.errors import (
     BaselineRefused,
     CavernsError,
@@ -32,6 +32,7 @@ from tests.conftest import (
     LATER,
     NO_TRANSACTION,
     SOURCE_SQL,
+    change_before,
     execute,
     query,
     record_row,
@@ -313,7 +314,7 @@ def test_the_source_is_read_in_one_read_only_repeatable_read_transaction(ledger_
         assert cursor.fetchone() == ("read committed",)
 
 
-def test_timewalk_reads_the_source_under_repeatable_read_and_the_scratch_database_under_the_default(
+def test_timewalk_reads_the_source_and_compares_the_rebuild_under_repeatable_read(
     ledger_conn: Any, scratch_conn: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, versions = timeline(ledger_conn, tmp_path)
@@ -331,7 +332,10 @@ def test_timewalk_reads_the_source_under_repeatable_read_and_the_scratch_databas
     timewalk(ledger_conn, scratch_conn, versions[-1])
 
     assert [kwargs for connection, kwargs in calls if connection is ledger_conn] == [{"repeatable_read": True}]
-    assert [kwargs for connection, kwargs in calls if connection is scratch_conn] == [{}, {}]  # refusals, comparison
+    assert [kwargs for connection, kwargs in calls if connection is scratch_conn] == [
+        {},  # the refusals
+        {"repeatable_read": True},  # the comparison
+    ]
 
 
 # --- the refusals --------------------------------------------------------------------------
@@ -954,3 +958,14 @@ def test_a_dump_with_a_byte_order_mark_is_stored_with_it_and_restores(
     assert query(ledger_conn, "SELECT dump FROM caverns.schema_dump") == [(f"\ufeff{DUMP}",)]
 
     assert timewalk(ledger_conn, scratch_conn, entry.version).differences == ()
+
+
+def test_the_comparison_sees_no_change_committed_while_it_reads(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execute(ledger_conn, SOURCE_SQL)
+    recorded = infinite.fingerprint(ledger_conn, schemas=["nozdormu_test"])
+    late = "ALTER TABLE nozdormu_test.users ADD COLUMN late integer"
+    ran = change_before(monkeypatch, timewalking, _fingerprint._COLUMNS_SQL, lambda: execute(second_conn, late))
+    assert timewalking._compare(ledger_conn, recorded) == ()
+    assert ran and timewalking._compare(ledger_conn, recorded)

@@ -932,11 +932,11 @@ def _record_drift(cursor: Cursor, entry: LedgerEntry, drift: _Drift) -> None:
 
 def _find_drift(connection: Connection) -> _Drift | None:
     """The differences between the latest recorded fingerprint and the live database; None when there is no
-    fingerprint or no difference. Read-only.
+    fingerprint or no difference. Read-only, in one REPEATABLE READ transaction.
 
     Compares the watched schemas plus those the fingerprint covers, so a schema dropped since reads as removed.
     """
-    with read_only(connection) as cursor:
+    with read_only(connection, repeatable_read=True) as cursor:
         found = latest_fingerprint(cursor)
         if found is None:
             return None
@@ -1268,12 +1268,12 @@ def apply(
 
     A run that writes ledger rows stores one fingerprint of the watched schemas, in the transaction of its last row (a
     failed step's `failed` row included). Before its first step a run with steps to write compares the live watched
-    schemas (and those the fingerprint covers) with the latest recorded fingerprint, in a read-only transaction; no
-    fingerprint, no check. With *on_drift* `"refuse"` (the default) a difference refuses the run (`DriftRefused`,
-    nothing written); with `"warn"` it logs a warning per difference and the run proceeds, and the drift is recorded in
-    `caverns.drift`, in the transaction of the run's first row (`applied`, `accepted` or `failed`). Drift made between
-    the check and the first step is absorbed by that step's fingerprint, unrecorded. Any other *on_drift* is a
-    `ChangesetError`.
+    schemas (and those the fingerprint covers) with the latest recorded fingerprint, in a read-only REPEATABLE READ
+    transaction; no fingerprint, no check. With *on_drift* `"refuse"` (the default) a difference refuses the run
+    (`DriftRefused`, nothing written); with `"warn"` it logs a warning per difference and the run proceeds, and the
+    drift is recorded in `caverns.drift`, in the transaction of the run's first row (`applied`, `accepted` or `failed`).
+    Drift made between the check and the first step is absorbed by that step's fingerprint, unrecorded. Any other
+    *on_drift* is a `ChangesetError`.
 
     *lock_timeout* is the seconds the run waits, once at its start, for Caverns' advisory lock, and each step's
     transaction for a lock its SQL needs (None keeps the session's own `lock_timeout`; a number must be positive,

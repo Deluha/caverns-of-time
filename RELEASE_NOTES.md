@@ -12,6 +12,9 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   forms, a table rename, `DROP TABLE`, `TRUNCATE`) now waits from the start of a snapshot to its end (and later
   queries on that table queue behind it), and a role needs table-level `SELECT` on each registered table: a role with
   column-level grants only, which v0.1.0 accepted, is now refused (`42501`).
+- `as_of`, `diff`, the fingerprint, `drift` and `apply`'s drift check each read one consistent view (REPEATABLE READ),
+  so a change committed by another session during the read no longer mixes two states (the package README,
+  "Infinite, the fingerprint", states what catalog functions can still show).
 
 ### Phase 10 — Ledger and concurrency
 
