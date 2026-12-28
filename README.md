@@ -1,10 +1,10 @@
 # Caverns of Time
 
-A recorded timeline for PostgreSQL. Caverns of Time is a generic Python library and CLI that will give a
+A recorded timeline for PostgreSQL. Caverns of Time is a generic Python library and CLI that gives a
 database a past you can query: which schema changes were applied and when, what opted-in tables looked
 like at an earlier run, and whether anything changed outside the timeline.
 
-**Status: v0.1.0 released** (`RELEASE_NOTES.md`). The CLI is installed with the
+**Current version: v0.1.1** (`RELEASE_NOTES.md`). The CLI is installed with the
 `cli` extra (`pip install 'caverns-of-time[cli]'`). `ROADMAP.md` holds the scope rules and the phase process.
 
 ## Components
@@ -81,7 +81,7 @@ Known gaps: its "Known limitations".
 ## Release & versioning
 
 The version is stated once, in `pyproject.toml`. `RELEASE_NOTES.md` records what shipped; `ROADMAP.md`
-records what is planned and leaves a release's section when that release is tagged.
+records what is planned; a release's section leaves it in that release's last phase.
 
 ## Licence
 

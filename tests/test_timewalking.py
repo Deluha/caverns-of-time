@@ -565,6 +565,33 @@ def test_a_failing_dump_is_rolled_back_and_named(ledger_conn: Any, scratch_conn:
     assert query(scratch_conn, "SELECT 1") == [(1,)]
 
 
+@pytest.mark.parametrize("creator", ["schema dump", "public"], ids=["dump", "step"])
+def test_creating_public_needs_it_dropped_from_the_scratch_database(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path, creator: str
+) -> None:
+    install(ledger_conn)
+    execute(ledger_conn, SOURCE_SQL)
+    create = "CREATE SCHEMA public"  # in a dump, what `pg_dump --schema=public` writes
+    text = f"{DUMP}{create};\n" if creator == "schema dump" else DUMP
+    version = baseline(ledger_conn, BASE, dump=write_dump(tmp_path, text)).version
+    supplied = []
+    if creator == "public":  # a row written by hand: the source that ran it had no `public`, this one keeps its own
+        version = record_row(ledger_conn, Step(creator, create))
+        supplied = [Changeset("app_later", [Step(creator, create)])]
+
+    with pytest.raises(TimewalkFailed) as failed:
+        timewalk(ledger_conn, scratch_conn, version, changesets=supplied)
+
+    assert (failed.value.version, failed.value.label) == (version, creator)
+    assert failed.value.reason.startswith("42P06")
+
+    execute(scratch_conn, "DROP SCHEMA IF EXISTS nozdormu_test CASCADE; DROP SCHEMA public")  # empty, without `public`
+    result = timewalk(ledger_conn, scratch_conn, version, changesets=supplied)
+
+    assert result.differences == ()
+    assert query(scratch_conn, "SELECT to_regnamespace('public') IS NOT NULL") == [(True,)]
+
+
 class _LostConnection(Exception):
     """A driver error of the connection exception class: it carries a SQLSTATE, but not of a statement."""
 

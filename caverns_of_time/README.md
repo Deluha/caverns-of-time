@@ -742,16 +742,16 @@ compares nothing and leaves the run's settings on the scratch session, as a fail
 `LedgerEntry`, both in version order; `fingerprint_version` and `differences` come from the comparison below.
 
 *The comparison.* The same read-only REPEATABLE READ transaction of the source also reads the fingerprint recorded at
-exactly `version` (only the last row of a run records one, so an intermediate row of a multi-step run has none). When there is one, then, after the replay, the scratch
-database is read over the schemas that fingerprint covers, in a read-only REPEATABLE READ transaction under the settings
-`infinite.fingerprint` pins, and compared exactly as `infinite.drift` compares a live database (the same comparison,
-restricted to the kinds the recorded document holds): `Timewalk.fingerprint_version` is `version` and
-`Timewalk.differences` a tuple of `Difference(kind, name, change)` (`removed`: the recorded fingerprint holds it and
-the rebuild lacks it; `added`: the rebuild has it and the fingerprint does not; `changed`). A recorded schema the
-rebuild lacks does not raise: its objects read as `removed`. When no fingerprint is recorded at `version`,
-`fingerprint_version` is `None`, `differences` is empty and nothing was compared. A difference means the dump and the
-archived steps do not rebuild the schema the fingerprint saw (a change made outside Caverns' steps, an accepted row, a
-row skipped).
+exactly `version` (only the last row of a run records one, so an intermediate row of a multi-step run has none). When
+there is one, then, after the replay, the scratch database is read over the schemas that fingerprint covers, in a
+read-only REPEATABLE READ transaction under the settings `infinite.fingerprint` pins, and compared exactly as
+`infinite.drift` compares a live database (the same comparison, restricted to the kinds the recorded document holds):
+`Timewalk.fingerprint_version` is `version` and `Timewalk.differences` a tuple of `Difference(kind, name, change)`
+(`removed`: the recorded fingerprint holds it and the rebuild lacks it; `added`: the rebuild has it and the fingerprint
+does not; `changed`). A recorded schema the rebuild lacks does not raise: its objects read as `removed`. When no
+fingerprint is recorded at `version`, `fingerprint_version` is `None`, `differences` is empty and nothing was compared.
+A difference means the dump and the archived steps do not rebuild the schema the fingerprint saw (a change made outside
+Caverns' steps, an accepted row, a row skipped).
 
 *Refusals.* Everything is decided, from the source's snapshot and read-only queries of the scratch database, before
 anything is written to the scratch database, and every reason found goes into one `TimewalkRefused` (`.reasons`, a
@@ -1338,6 +1338,11 @@ also with `--format json`):
   existed needs its changeset supplied, a `baseline` row after the dump needs `record_dump`, and an `accepted` row is
   not replayed (a database changed outside Caverns' steps rebuilds without that change). A failed timewalk leaves its
   scratch database as it is: drop it and create another.
+- A rebuild and the schema `public`, which a new scratch database already has: the recommended dump never says whether
+  `public` exists (it writes no `CREATE SCHEMA public`, and nothing for it when the source has no `public`), but
+  `pg_dump --schema=public` writes `CREATE SCHEMA public;`, and so may a step after the baseline (on a source that had
+  no `public` at the baseline). Either fails there with `TimewalkFailed` (`42P06`). For such a rebuild, run
+  `DROP SCHEMA public` in the scratch database before the timewalk: an absent `public` passes the emptiness check.
 - Logical replication of the `caverns` schema is unsupported: the ledger, fingerprint and epoch tables are not
   designed to be replicated, and a subscriber's copy is not a ledger Caverns can write.
 

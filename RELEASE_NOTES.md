@@ -2,7 +2,11 @@
 
 What shipped, newest first. What is planned: `ROADMAP.md`.
 
-## v0.1.1 — in development
+## v0.1.1 — 2026-12-28
+
+Corrections that make v0.1.0 do what its documentation says: no new command or parameter, and no change to the ledger
+schema, checksum, fingerprint format or epoch layout. It can refuse some things v0.1.0 accepted, marked **Upgrade**.
+To upgrade, replace the package on every runner together; `install()` has no new own step to apply.
 
 ### Phase 12 — CLI, Timewalking and release
 
@@ -25,6 +29,8 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   stayed on the scratch database when the restore failed. **Upgrade:** `baseline --dump` and `record_dump` now refuse
   such a file; remove the statement (a schema-only `pg_dump` writes none). A dump already stored is restored as before.
 - A `\restrict` line inside a function body, another quote or a comment of a dump is no longer removed by the restore.
+- The package README documents a limit of a rebuild: `CREATE SCHEMA public`, in a dump or a replayed step, fails on a
+  scratch database that has `public`, as a new one does; drop `public` there first.
 
 ### Phase 11 — Epochs and drift reads
 

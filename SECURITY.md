@@ -13,8 +13,7 @@ a fix or mitigation will be coordinated before any public disclosure.
 
 ## Supported versions
 
-Nothing is released yet. From the first release on, the current minor line (`pyproject.toml`) is
-supported.
+The latest release of the current minor line (0.1.x) is supported; fixes ship in a new patch release.
 
 ## Credentials model
 
