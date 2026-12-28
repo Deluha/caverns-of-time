@@ -10,7 +10,7 @@ For a project that already has a PostgreSQL database and its own migration files
 ## Install
 
 ```bash
-pip install "caverns-of-time[cli]==0.1.0"
+pip install "caverns-of-time[cli]==0.1.1"
 ```
 
 Python 3.11 or newer; PostgreSQL 18 is the tested version. The library alone (no extra) imports no driver:

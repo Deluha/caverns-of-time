@@ -12,13 +12,14 @@ import argparse
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol, TypeVar
+from typing import NoReturn, Protocol, TypeVar
 
-from caverns_of_time import __version__, console, epochs, infinite, murozond, nozdormu, timewalking
+from caverns_of_time import __version__, _dump, console, epochs, infinite, murozond, nozdormu, timewalking
 from caverns_of_time._connection import DEFAULT_LOCK_TIMEOUT, recorded_error
 from caverns_of_time.errors import (
     CavernsError,
@@ -41,6 +42,38 @@ EXIT_USAGE = 2
 DEFAULT_LIMIT = 20
 _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 _DEFAULT_SCHEMAS = "every schema but pg_*, information_schema and caverns"
+_URI_SCHEMES = ("postgresql://", "postgres://")
+# In an option but `password` and `options`, a sign that libpq read something else into it, a password perhaps. A
+# user name may be an email address, so there an `@` is no sign, while a `:`, `/`, `,`, `|` or space (a password that
+# was not split off) is one.
+_MISREAD_MARKS = ("=", "@", ";", "&", "://")
+_USER_MISREAD_MARKS = ("=", ":", ";", "&", "://", "/", ",", "|", " ")
+# Said in place of the driver's message when that may quote part of the connection string, a password included.
+_MALFORMED_DSN = (
+    "the connection string is malformed or could not be read safely: percent-encode special characters in a URI's"
+    " user name or password, and quote a value with spaces in the key=value form"
+)
+# Said in place of a message that may quote a connection string given as an argument (`_may_hold_dsn`).
+_HIDDEN_ARGUMENTS = (
+    "the arguments are wrong and may hold a connection string, so they are not shown: pass it after the command as one"
+    f" quoted --dsn value, or set {ENV_DSN}"
+)
+_PASSWORD_KEY = re.compile(r"password[\s=:]", re.IGNORECASE)
+
+
+def _may_hold_dsn(text: str) -> bool:
+    """Whether *text* holds a sign of a connection string: a URI's `://`, or a password's key."""
+    return "://" in text or _PASSWORD_KEY.search(text) is not None
+
+
+class _Parser(argparse.ArgumentParser):
+    """A parser whose error message never quotes what may be a connection string; `add_subparsers` uses it too."""
+
+    def error(self, message: str) -> NoReturn:
+        if _may_hold_dsn(message):
+            message = _HIDDEN_ARGUMENTS
+        super().error(message)
+
 
 # Shared by every subcommand: each passes `parents=[_common]`.
 _common = argparse.ArgumentParser(add_help=False)
@@ -94,9 +127,25 @@ def _table_name(text: str) -> tuple[str, str]:
     return schema, table
 
 
+def _directory(text: str) -> str:
+    """An argparse type: a path, refused when none exists there and it may be a connection string.
+
+    A later message would quote it.
+    """
+    if _may_hold_dsn(text) and not os.path.exists(text):  # False, not an error, for a NUL byte or a name too long
+        raise argparse.ArgumentTypeError(_HIDDEN_ARGUMENTS)
+    return text
+
+
+def _file(text: str) -> Path:
+    """An argparse type: `_directory`'s check, as a `Path`."""
+    return Path(_directory(text))
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the `chromie` parser; each subcommand sets `handler` with `set_defaults`."""
-    parser = argparse.ArgumentParser(
+    # Declared as the base class so that `parents=[_common]` type-checks; the subcommands are `_Parser`s too.
+    parser: argparse.ArgumentParser = _Parser(
         prog="chromie", description="the timeline of a PostgreSQL database: its ledger and drift"
     )
     parser.add_argument(
@@ -115,14 +164,20 @@ def build_parser() -> argparse.ArgumentParser:
     status = commands.add_parser(
         "status", parents=[_common], help="show the status of each step of a changeset directory"
     )
-    status.add_argument("directory", metavar="DIRECTORY", help="the directory of the changeset's .sql files")
+    status.add_argument(
+        "directory", metavar="DIRECTORY", type=_directory, help="the directory of the changeset's .sql files"
+    )
     status.add_argument("--changeset", help="the changeset name (default: the directory's name)")
     status.set_defaults(handler=_status)
     drift = commands.add_parser(
         "drift", parents=[_common], help="compare the live schema with the last recorded fingerprint"
     )
     drift.add_argument(
-        "directory", nargs="?", metavar="DIRECTORY", help="the changeset directory whose applied steps' checks to run"
+        "directory",
+        nargs="?",
+        metavar="DIRECTORY",
+        type=_directory,
+        help="the changeset directory whose applied steps' checks to run",
     )
     drift.add_argument("--changeset", help="the changeset name (default: the directory's name)")
     drift.add_argument("--schema", action="append", help="narrow the report to this schema (repeatable)")
@@ -168,6 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="changesets",
         action="append",
         metavar="DIRECTORY",
+        type=_directory,
         help="a changeset directory that supplies the steps the archive lacks (repeatable)",
     )
     walk.set_defaults(handler=_timewalk)
@@ -181,7 +237,9 @@ def build_parser() -> argparse.ArgumentParser:
     apply = commands.add_parser(
         "apply", parents=[_common], help="apply the pending steps of a changeset directory to the database"
     )
-    apply.add_argument("directory", metavar="DIRECTORY", help="the directory of the changeset's .sql files")
+    apply.add_argument(
+        "directory", metavar="DIRECTORY", type=_directory, help="the directory of the changeset's .sql files"
+    )
     apply.add_argument("--changeset", help="the changeset name (default: the directory's name)")
     for flag, meaning in (
         ("reapply", "run an edited or before-the-baseline step again and record it (repeatable)"),
@@ -210,7 +268,9 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[_common],
         help="record an existing database as the starting point of a changeset directory, running nothing",
     )
-    baseline.add_argument("directory", metavar="DIRECTORY", help="the directory of the changeset's .sql files")
+    baseline.add_argument(
+        "directory", metavar="DIRECTORY", type=_directory, help="the directory of the changeset's .sql files"
+    )
     baseline.add_argument("--changeset", help="the changeset name (default: the directory's name)")
     baseline.add_argument("--through", metavar="LABEL", help="record the steps up to this one (default: every step)")
     baseline.add_argument(
@@ -222,7 +282,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     baseline.add_argument(
         "--dump",
-        type=Path,
+        type=_file,
         metavar="FILE",
         help="a plain-format, schema-only pg_dump file, kept for good (Timewalking restores it)",
     )
@@ -237,10 +297,45 @@ def resolve_dsn(argument: str | None, environ: Mapping[str, str], variable: str 
     return argument or environ.get(variable) or None
 
 
-def connect(dsn: str, *, target: str | None = None) -> _ClosableConnection:
-    """Open a psycopg 3 connection (autocommit off); the message never contains the connection string.
+def _may_quote_dsn(dsn: str) -> bool:
+    """Whether the driver's message about a failed connection to *dsn* may hold part of a password.
 
-    *target* names the database in the failure message when it is not the main one (the scratch database).
+    True when libpq cannot parse it, when an option other than `password` and `options` holds a `_MISREAD_MARKS`
+    entry (`user`: a `_USER_MISREAD_MARKS` entry), when a URI has an `@` that may not end the user and password, and
+    when a port is not a number up to 65535. A needless True only costs a less specific message; some misreadings pass
+    (`caverns_of_time/README.md`).
+    """
+    from psycopg import ProgrammingError
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        options = conninfo_to_dict(dsn)
+    except ProgrammingError:
+        return True
+    if any(
+        mark in str(value)
+        for name, value in options.items()
+        if name not in ("password", "options")
+        for mark in (_USER_MISREAD_MARKS if name == "user" else _MISREAD_MARKS)
+    ):
+        return True
+    if dsn.startswith(_URI_SCHEMES):
+        rest = dsn.partition("://")[2]
+        if rest.count("@") > 1 or "@" in rest.partition("/")[2]:
+            return True
+    # The length is tested before `int`, which refuses very long digit strings.
+    return any(
+        entry and not (len(entry) <= 5 and entry.isascii() and entry.isdigit() and int(entry) <= 65535)
+        for entry in str(options.get("port") or "").split(",")
+    )
+
+
+def connect(dsn: str, *, target: str | None = None) -> _ClosableConnection:
+    """Open a psycopg 3 connection (autocommit off).
+
+    The failure message is the driver's, or `_MALFORMED_DSN` where that may hold part of a password (`_may_quote_dsn`,
+    which does not detect every misreading). *target* names the database in it when it is not the main one (the
+    scratch database).
     """
     try:
         import psycopg
@@ -248,8 +343,9 @@ def connect(dsn: str, *, target: str | None = None) -> _ClosableConnection:
         raise UsageError("chromie needs the cli extra: pip install 'caverns-of-time[cli]'") from exc
     try:
         return psycopg.connect(dsn)
-    except psycopg.Error as exc:
-        raise UsageError(f"cannot connect{f' to {target}' if target else ''}: {exc}") from None
+    except (psycopg.Error, UnicodeError) as exc:  # UnicodeError: a byte that is not UTF-8
+        reason = _MALFORMED_DSN if isinstance(exc, UnicodeError) or _may_quote_dsn(dsn) else str(exc)
+        raise UsageError(f"cannot connect{f' to {target}' if target else ''}: {reason}") from None
 
 
 def _utc(moment: datetime) -> str:
@@ -421,7 +517,9 @@ def _baseline_labels(changeset: nozdormu.Changeset, through: str | None) -> list
 
 
 def _baseline_dry_run(args: argparse.Namespace, name: str, labels: Sequence[str], schemas: str) -> int:
-    """Report what `baseline` would record, record nothing."""
+    """Report what `baseline` would record, record nothing; an unusable dump is refused as the real run does."""
+    if args.dump is not None:
+        _dump.load(args.dump)
     if args.format == "json":
         dump = None if args.dump is None else str(args.dump)
         console.emit_json({"changeset": name, "steps": labels, "schemas": args.schemas, "dump": dump})
@@ -851,12 +949,29 @@ def _show(args: argparse.Namespace, connection: Connection) -> int:
             }
         )
     else:
-        console.text(shown.sql)
+        try:
+            console.text(shown.sql)
+        except UnicodeEncodeError:
+            console.error(
+                "stdout's encoding cannot write this SQL, so nothing was written: set PYTHONIOENCODING=utf-8"
+                " or use --format json."
+            )
+            return EXIT_USAGE
     return EXIT_OK
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line and return the exit code."""
+    try:
+        with console.guarded_output():
+            return _dispatch(argv)
+    except OSError as exc:  # output that cannot be written (a full disk, say), at a write or at the flush on exit
+        console.error(f"{type(exc).__name__}: {exc}")
+        return EXIT_USAGE
+
+
+def _dispatch(argv: Sequence[str] | None) -> int:
+    """Parse the command line, connect and run the command; its exit code."""
     logging.basicConfig(level=logging.WARNING, format="%(message)s")
     args = build_parser().parse_args(argv)
     dsn = resolve_dsn(args.dsn, os.environ)

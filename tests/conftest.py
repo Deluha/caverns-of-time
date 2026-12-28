@@ -339,6 +339,67 @@ def throwaway_roles(conn: Any, *kinds: tuple[str, str]) -> Iterator[tuple[str, .
         raise failures[0]
 
 
+# --- the connection strings of chromie's secrecy tests (test_chromie) ------------------------
+
+# (connection string, the fragments of it that must not be printed). psycopg itself cannot read these.
+UNREADABLE_DSNS = [
+    ("postgresql://u:s3%zzcret@h/db", ("s3%zz", "zzcret")),
+    ("postgresql://u:s3cret@[::1/db", ("s3cret",)),
+    ("host=h password=a s3cret", ("s3cret",)),
+    ("postgresql://u:kv8@[s3cret]@h", ("kv8", "s3cret")),
+    ("postgresql://u:kv8\udcff@127.0.0.1:1/db", ("kv8", "udcff")),  # a byte that is not UTF-8
+]
+# These parse, so the driver goes on to resolve a host or a service; `refusing_connect` stands in for it.
+MISREAD_DSNS = [
+    ("postgresql://u:kv8@s3cret@h/db", ("kv8", "s3cret")),
+    ("postgres://u:kv8/s3cret@h/db", ("kv8", "s3cret")),
+    ("postgresql://u:4711/s3cret@h/db", ("4711", "s3cret")),
+    ("postgresql://u:s3cret/db", ("s3cret",)),
+    ("host=127.0.0.1 port=s3cret", ("s3cret",)),
+    ("host=127.0.0.1,127.0.0.1 port=5432,s3cret", ("s3cret",)),
+    ("host=127.0.0.1;port=1;user=u;password=s3cret;dbname=x", ("s3cret",)),
+    ("host=127.0.0.1&password=s3cret", ("s3cret",)),
+    ("postgresql://u@127.0.0.1:1/db&password=s3cret", ("s3cret",)),
+    ("host=127.0.0.1 port=1 user=u/s3cret", ("s3cret",)),
+    ("host=127.0.0.1 port=1 user=u,s3cret", ("s3cret",)),
+    ("host=127.0.0.1 port=1 user=u|s3cret", ("s3cret",)),
+    ("host=127.0.0.1 port=1 user='u s3cret'", ("s3cret",)),
+    ("host=u:s3cret@127.0.0.1 port=1", ("s3cret",)),
+    ("host=postgresql://u:s3cret@127.0.0.1:1/db", ("s3cret",)),
+    ("dbname=postgresql://u:s3cret@h/db", ("s3cret",)),
+    ("postgresql://u:p@s3cret%40h/db", ("s3cret",)),
+    ("postgresql://u%3As3cret@h/db", ("s3cret",)),
+    ("postgresql://u:4711/s3cret@h?dbname=mydb", ("s3cret",)),  # only the URI's `@` shows the misreading
+    ("postgresql://127.0.0.1:90210991/db", ("90210991",)),
+    ("host=127.0.0.1 port=65536", ("65536",)),
+    (f"host=127.0.0.1 port={'7' * 5000}", ("7777",)),
+    ("host=127.0.0.1 port=\u0664\u0662", ("\u0664\u0662",)),
+]
+MALFORMED_DSNS = UNREADABLE_DSNS + MISREAD_DSNS
+# Well-formed strings nothing listens at: the failure keeps the driver's own message.
+REFUSED_DSNS = [
+    "host=127.0.0.1 port=1 dbname=x connect_timeout=2",
+    "postgresql://u:s3%40cret@127.0.0.1:1/x?connect_timeout=2",
+    "host=127.0.0.1,127.0.0.1 port=1, dbname=x connect_timeout=2",
+    "host=127.0.0.1 port=1 dbname=x connect_timeout=2 options='-c search_path=x'",
+    "host=127.0.0.1 port=65535 dbname=x connect_timeout=2",
+    "host=127.0.0.1 port=1 user=me@example.com dbname=x connect_timeout=2",
+    "postgresql://me%40example.com:fake@127.0.0.1:1/x?connect_timeout=2",
+]
+
+
+def refusing_connect(monkeypatch: pytest.MonkeyPatch, refused: str) -> None:
+    """Make `psycopg.connect` fail for *refused* with a message that quotes it, without a name lookup."""
+    connect = psycopg.connect
+
+    def fake(dsn: str, *args: Any, **kwargs: Any) -> Any:
+        if dsn == refused:
+            raise psycopg.OperationalError(f"failed to resolve something in {dsn}")
+        return connect(dsn, *args, **kwargs)
+
+    monkeypatch.setattr(psycopg, "connect", fake)
+
+
 # --- the Timewalking fixtures shared by test_timewalking and test_chromie ---------------------
 
 TOKEN = "fixture"  # pg_dump writes a random token here

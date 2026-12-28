@@ -1,10 +1,10 @@
 # Caverns of Time — Roadmap
 
 The planned scope of the next release. `RELEASE_NOTES.md` records what shipped; this file records
-what is planned. A release's section leaves this file when the release is tagged. Owner decisions are dated.
+what is planned. A release's section leaves this file in the release's last phase. Owner decisions are dated.
 
-v0.1.0 shipped on 2026-12-09 (`RELEASE_NOTES.md`); its decisions are in the git history of this file. The
-next release is v0.1.1, below.
+v0.1.0 shipped on 2026-12-09 and v0.1.1 is prepared (`RELEASE_NOTES.md`); their decisions are in the git history of
+this file. No next release scope is approved yet: the candidates are below.
 
 ## Scope rules (owner decisions, 2026-11-22)
 
@@ -45,74 +45,27 @@ is merged. Kick-off prompt: "Implement Phase N of `ROADMAP.md` following its Run
 6. **Stay in scope.** The scope rules bind every phase. A phase that finds an agreed item infeasible, or
    needs something not listed here, stops and asks the owner; it never narrows or widens scope itself.
 
-## v0.1.1 — Corrections
+## v0.1.1 — for the owner to ratify
 
-Makes v0.1.0 do what its documentation says. No new commands or parameters, and no change to the ledger schema,
-the checksum, the fingerprint format or the epoch layout. Scope approved by the owner, 2026-12-23.
+Each item was decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify.
 
-### Status
+- Snapshot locks: `LOCK TABLE` needs table-level `SELECT` on each registered table, so a role with column-level
+  grants only, which v0.1.0 accepted, is now refused: an exception to the patch rule (a patch refuses what the previous
+  release accepted only where the old result contradicts the documentation or could never work).
+- Snapshot locks: a schema rename and most `ATTACH PARTITION` do not wait for a snapshot; documented as
+  limitations, no new refusal.
+- Rebuild settings: the session user and role are put back between runs, with the settings.
+- Rebuild settings: the reset assumes one session per run, as the CLI gives. A history of runs applied on one
+  connection, where a later run relied on an earlier run's `SET`, rebuilds differently unless the value is set on the
+  scratch session first.
+- Steps: `COPY ... TO STDOUT` in a step is refused too, like `COPY ... FROM STDIN`.
+- Baseline dump: besides `COMMIT`, a dump with `END`, `ROLLBACK`, `ABORT` or `PREPARE TRANSACTION` is refused
+  when it is loaded.
+- Baseline dump: a dump v0.1.0 already stored cannot be replaced, so `timewalk` restores it as before
+  (documented).
 
-| Phase | Status | Pull request |
-|---|---|---|
-| 9 — Guard and SQL reading | Merged | [#14](https://github.com/Deluha/caverns-of-time/pull/14) |
-| 10 — Ledger and concurrency | Merged | [#19](https://github.com/Deluha/caverns-of-time/pull/19) |
-| 11 — Epochs and drift reads | In review | [#20](https://github.com/Deluha/caverns-of-time/pull/20) |
-| 12 — CLI, Timewalking and release | Planned | |
-
-### Sign-off decisions (owner, 2026-12-23: P1–P10 confirmed; P5, P6 and P8 amended the same day)
-
-| # | Phase | Item | Decision |
-|---|---|---|---|
-| P1 | All | Patch rule | v0.1.1 may refuse something v0.1.0 accepted only where the old result contradicts the documentation or could never work. |
-| P2 | 9 | Destructive list | The forms in Phase 9 commit 2 are added (the `MERGE` form added by the owner on 2026-12-23). The documentation calls `DELETE` and `DROP COLUMN` destructive but lists every other `CREATE` as `safe`; that row is corrected. |
-| P3 | 9 | Property tests | `hypothesis` joins the `dev` extra; no runtime dependency. |
-| P4 | 10 | Lock for a run | `apply` holds one session lock for the whole run, polled in short transactions. No run identifier is needed; a second runner may time out during a long run. Transaction-mode poolers are already unsupported. |
-| P5 | 10 | `ROLLBACK` in a step | Refused; `ROLLBACK TO SAVEPOINT` stays allowed. `BEGIN` and `COMMIT` are documented in v0.1.1; refusing them is proposed for v0.2. |
-| P6 | 10, 12 | Byte-order mark | Ignored wherever the SQL is read or run: the guard, the `no-transaction` marker, the dump check and the execution. The checksum and the stored text keep it: removing it on load would turn a baselined file into a `conflict`. |
-| P7 | 11 | Snapshot locks | Every registered table is locked in `ACCESS SHARE` for the whole copy, so a change that needs `ACCESS EXCLUSIVE` on any of them waits longer. `LOCK TABLE` needs table-level `SELECT`, so a role with column-level grants only is now refused: an exception to P1 (decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify). A schema rename and most `ATTACH PARTITION` do not wait: documented as limitations, no new refusal (same delegation). |
-| P8 | 11 | Size limit | `max_bytes` counts inheritance children, which can refuse a snapshot that passed before: an explicit exception to P1. Raising `max_bytes` is the way out. |
-| P9 | 12 | Rebuild settings | Session settings are reset after each ledger row that has a fingerprint, which marks the end of a run; within a run they carry over, as in a live run. A run that stored no fingerprint (for example, after a lost connection) is documented as a limitation. |
-| P10 | 12 | Dry run | `baseline --dry-run` with a missing dump exits 2, as the real run does. |
-
-### Phase 9 — Guard and SQL reading
-
-First, because Phase 10 uses the same SQL splitter.
-
-| Commit | Content |
-|---|---|
-| 1 | The splitter reads `AS case` inside a `BEGIN ATOMIC` body correctly, so a following `DROP TABLE` is seen. |
-| 2 | `CREATE TABLE ... AS WITH d AS (DELETE ...) SELECT ...` and `ALTER TABLE ONLY (name) DROP COLUMN` are rated `destructive`; so is a `MERGE` with a `DELETE` action in such a `WITH` (added by the owner, 2026-12-23). |
-| 3 | Property-based tests for the splitter, the classifier and the checksum. |
-| 4 | Docs: the known scans and rewrites rated `safe`; release notes. |
-
-### Phase 10 — Ledger and concurrency
-
-| Commit | Content |
-|---|---|
-| 1 | Waiting for Caverns' lock no longer deadlocks with `CREATE INDEX CONCURRENTLY`. |
-| 2 | A second runner no longer reads a run in progress as drift, or reports a false `unknown`. Two-runner tests. |
-| 3 | An error at commit or after `SET ROLE` leaves a `failed` row. A lost connection raises the documented error. |
-| 4 | Refused before running: a `ROLLBACK` of the step's transaction, `COPY ... FROM STDIN`, and a check with several statements. `COPY ... TO STDOUT` is refused too (decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify). |
-| 5 | Two concurrent first installs record each own step once. `install` refuses a ledger table without its triggers. A step file or a schema dump with a byte-order mark runs. |
-| 6 | Guard: a comma inside `[ ]` no longer splits an `ALTER TABLE` action, so `ADD COLUMN ... DEFAULT ARRAY[x, y] UNIQUE` is rated `lock_hazard`, as documented (added by the owner, 2026-12-23). |
-| 7 | Docs: `COMMIT` in a step, checks that read a table from an earlier pending step; the four scans rated `safe` that the v0.2 guard candidate names, as known limitations (added by the owner, 2026-12-23); release notes. |
-
-### Phase 11 — Epochs and drift reads
-
-| Commit | Content |
-|---|---|
-| 1 | A snapshot locks every registered table before its first read, so a concurrent `TRUNCATE`, rename or column drop cannot corrupt it. Change-during-snapshot tests. |
-| 2 | `as_of`, `diff` and the fingerprint each read from one consistent view. |
-| 3 | `max_bytes` counts inheritance children. A `\u0000` in JSON is refused by table and column name. |
-| 4 | Docs: number precision, `diff` blind spots and memory use, what drift does not cover; release notes. |
-
-### Phase 12 — CLI, Timewalking and release
-
-| Commit | Content |
-|---|---|
-| 1 | A malformed `--dsn` or `--scratch-dsn` never prints the password. A non-UTF-8 terminal or a closed pipe no longer turns success into exit 2. `baseline --dry-run` refuses a missing dump. |
-| 2 | A rebuild resets session settings between runs, keeps a `\restrict` line inside a function body and refuses a dump that holds its own `COMMIT` (not yet reproduced: starts with a failing test). |
-| 3 | v0.1.1 release: version, release notes, stale lines in `README.md` and `SECURITY.md`, the `public` schema limitation; this section removed. |
+Open question for the owner: `README.md`, "Stability", says a patch release never breaks the public surface, while the
+patch rule let v0.1.1 refuse some things v0.1.0 accepted. The promise is unchanged; its wording is the owner's call.
 
 ## v0.2 — Candidates (scope not approved)
 

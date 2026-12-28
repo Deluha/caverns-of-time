@@ -2,7 +2,40 @@
 
 What shipped, newest first. What is planned: `ROADMAP.md`.
 
-## v0.1.1 — in development
+## v0.1.1 — 2026-12-28
+
+Corrections that make v0.1.0 do what its documentation says: no new command or parameter, and no change to the ledger
+schema, checksum, fingerprint format or epoch layout. It can refuse some things v0.1.0 accepted, marked **Upgrade**.
+To upgrade, replace the package on every runner together; `install()` has no new own step to apply.
+
+### Phase 12 — CLI, Timewalking and release
+
+- When a connection fails and `--dsn`, `--scratch-dsn`, `CAVERNS_DSN` or `CAVERNS_SCRATCH_DSN` looks malformed,
+  `chromie` prints a fixed message instead of the driver's, which could quote the password. A `/`, `,`, `|` or space
+  in the user name counts as malformed. Not every misreading is detected: see `caverns_of_time/README.md`.
+- A mistake in the arguments (`chromie --dsn URI log`, the flag before the command) no longer prints most connection
+  strings: a fixed message says to pass `--dsn` after the command, or to set `CAVERNS_DSN`. Not all are caught: see
+  `caverns_of_time/README.md`. A directory or `--dump` argument that looks like one, and is no existing path, gets the
+  fixed message too.
+- With stdin closed (`<&-`), a command that would ask now refuses as any unattended run does (needs `--yes`, exit 2).
+- A stdout encoding without the icons (a non-UTF-8 terminal or redirect) or a closed pipe (`chromie log | head -1`) no
+  longer stops a command or turns its exit code into 2 or 120. `chromie show` still writes nothing and exits 2 when
+  stdout cannot encode the SQL, and now says what to set. An error handler you chose (`PYTHONIOENCODING`) is kept.
+- Output that cannot be written (a full disk) exits 2 when it is stdout; on stderr it is dropped and the command keeps
+  its exit code. That exit 2 does not mean nothing was done: the work may already be committed, so check `chromie log`.
+- `chromie baseline --dry-run` now loads the `--dump` file. **Upgrade:** a dry run with a missing or unusable dump,
+  which exited 0, now exits 2 with the real run's message.
+- `timewalk` no longer lets a session setting of one run (`SET search_path`, `SET ROLE`, ...) reach the next: after each
+  row that has a fingerprint, the scratch session's settings, user and role are put back. Limits: the package README,
+  "Timewalking". **Upgrade:** the replay assumes one session per run, as the CLI gives; where runs applied on one
+  connection relied on an earlier run's `SET`, the rebuild now differs or fails: set the value on the scratch session
+  before `timewalk`. A reset the database rejects is a `TimewalkFailed`. `temp_buffers` is not put back.
+- A baseline dump with `COMMIT`, `END`, `ROLLBACK`, `ABORT` or `PREPARE TRANSACTION` is refused: what ran before it
+  stayed on the scratch database when the restore failed. **Upgrade:** `baseline --dump` and `record_dump` now refuse
+  such a file; remove the statement (a schema-only `pg_dump` writes none). A dump already stored is restored as before.
+- A `\restrict` line inside a function body, another quote or a comment of a dump is no longer removed by the restore.
+- The package README documents a limit of a rebuild: `CREATE SCHEMA public`, in a dump or a replayed step, fails on a
+  scratch database that has `public`, as a new one does; drop `public` there first.
 
 ### Phase 11 — Epochs and drift reads
 

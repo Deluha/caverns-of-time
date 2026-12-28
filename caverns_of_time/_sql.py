@@ -2,8 +2,9 @@
 
 Input: SQL text. Output: its statements, each a tuple of tokens (words, quoted identifiers, string literals,
 punctuation and other characters, with comments and whitespace dropped) and, for a statement the lexer cannot
-read to its end, the reason. Nothing is run and no database is touched. Not public: what to make of a statement
-is each caller's business. Contract: `caverns_of_time/README.md`.
+read to its end, the reason; the text without the parts a pattern finds outside quotes and comments; and whether a
+statement rolls its transaction back. Nothing is run and no database is touched. Not public: what to make of a
+statement is each caller's business. Contract: `caverns_of_time/README.md`.
 """
 
 from __future__ import annotations
@@ -14,7 +15,16 @@ import string
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-__all__ = ["ASCII_WHITESPACE", "Kind", "Statement", "Token", "split", "without_bom"]
+__all__ = [
+    "ASCII_WHITESPACE",
+    "Kind",
+    "Statement",
+    "Token",
+    "remove_outside_quotes",
+    "rollback_verb",
+    "split",
+    "without_bom",
+]
 
 # The reasons a statement is broken; Murozond reports them as its findings' reasons.
 UNTERMINATED = "unterminated quote or comment"
@@ -88,6 +98,35 @@ def without_bom(sql: str) -> str:
     A U+FEFF anywhere else, a second leading one included, stays: PostgreSQL reads it as part of a name.
     """
     return sql.removeprefix("\ufeff")
+
+
+def remove_outside_quotes(sql: str, pattern: re.Pattern[str]) -> str:
+    """The SQL without the parts *pattern* matches that start outside quotes, dollar quotes and comments."""
+    kept: list[str] = []
+    pos = done = 0  # where the lexer stands, and where the text not yet kept begins
+    found = pattern.search(sql)
+    while found:  # the SQL is lexed only as far as the last match
+        while pos < found.start():
+            pos = _scan(sql, pos)[2]
+        if pos == found.start():  # else a token holds its start
+            kept.append(sql[done:pos])
+            pos = done = found.end()
+        found = pattern.search(sql, pos)
+    kept.append(sql[done:])
+    return "".join(kept)
+
+
+def rollback_verb(statement: Statement) -> str | None:
+    """`ROLLBACK` or `ABORT` when the statement rolls its transaction back, else None.
+
+    `ROLLBACK [WORK | TRANSACTION] TO` a savepoint and `ROLLBACK PREPARED` leave the transaction open.
+    """
+    words = [token.keyword for token in statement.tokens[:3]] + ["", "", ""]  # padded: any of three can be read
+    head = words[0]
+    if head not in ("ROLLBACK", "ABORT"):
+        return None
+    target = words[2] if words[1] in ("WORK", "TRANSACTION") else words[1]
+    return None if head == "ROLLBACK" and (words[1] == "PREPARED" or target == "TO") else head
 
 
 def split(sql: str) -> list[Statement]:

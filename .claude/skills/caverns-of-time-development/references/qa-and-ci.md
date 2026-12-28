@@ -108,7 +108,7 @@ No workflow holds a secret (`release.yml` publishes through OIDC trusted publish
   points · How it works · Interfaces & contracts · Extending · See also**.
 - READMEs carry local detail only — never the hard rules or CI mechanics.
 - Root `README.md` = human overview; `RELEASE_NOTES.md` = the single changelog; `ROADMAP.md` = the scope rules, the
-  phase process and the planned next release (its section leaves when the release is tagged);
+  phase process and the planned next release (its section leaves in the release's last phase);
   `tests/README.md` = test inventory; `ADOPTING.md` = the adoption guide for a consuming project.
 - A README describes what is built. Planned behaviour belongs in `ROADMAP.md` until its phase ships.
 
