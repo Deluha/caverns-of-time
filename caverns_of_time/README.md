@@ -142,6 +142,22 @@ A `failed` row never decides a status. A step's check runs only when the ledger 
 A check is exactly one statement, counted by Caverns' SQL lexer before it runs (`ChangesetError` otherwise, and
 that check is not executed; earlier steps' checks may have run); a trailing `;` and comments are not statements.
 
+*A check on what an earlier pending step creates.* The checks of all steps the ledger is silent about run before any
+step runs, so on a new database a check that names a table or column not yet there cannot be run. It has no status:
+`preflight` and `apply` raise `ChangesetError` (`the check of step '002_email' failed: relation "app.users" does not
+exist`; `chromie status` and `apply` exit 2) and no step runs. `CASE`, `AND` and a `'app.users'::regclass` cast do not
+help: PostgreSQL resolves the name before it evaluates anything. Ask the catalogs through `to_regclass()`, which is
+null for a missing table or schema. This check is false on a new database (`pending`) and before the column is added
+(`pending`), and true once it is there (`applied` with its ledger row, else `unknown`):
+
+```sql
+SELECT EXISTS (SELECT 1 FROM pg_attribute
+    WHERE attrelid = to_regclass('app.users') AND attname = 'email' AND NOT attisdropped)
+```
+
+A check on the rows of such a table cannot be written this way: give the step no check (it is then `pending` until
+the ledger records it) and write its SQL so that running it on data already there is harmless.
+
 A step inserted before the baseline's step is `before_baseline`, not applied: `apply` refuses the run until the
 step is acknowledged (below); add new steps after the baseline's step to avoid it. A
 `baseline` row whose step the changeset no longer has makes preflight and apply refuse (`ChangesetError`);
@@ -155,19 +171,20 @@ session-mode pooler. A second runner waits (below), then reads the ledger as the
 `acknowledge`, `reapply` or `accept` naming a step applied meanwhile is refused, as in a run started afterwards). Each
 write transaction starts at READ COMMITTED whatever the session's isolation level. Each step is its own transaction:
 execute the step's SQL as written (a leading byte-order mark apart, above), insert the ledger row and commit, so the
-step's effect and its row stand or fall together. A step that fails anywhere from its SQL to the commit (writing its
-ledger row or a deferred constraint included) is rolled back, then recorded as a `failed` row in a transaction of its
-own, and `StepFailed` is raised from the database error; later steps do not run, and the step is `pending` again. An
-`accept`ed step runs no SQL: an error writing its row propagates as it is. If the failure cannot be recorded, nothing is
-recorded and a `CavernsError` is raised instead, from the step's own error. That happens when the failed step was
-Caverns' own `ledger` step (`install` as a role that cannot create the schema), so there is no ledger to record into, or
-when the `failed` row cannot be written (a read-only session). A connection that cannot be used after a step failed
-(lost, usually) raises the driver's error and records nothing. A connection lost while committing leaves it unknown to
-the client whether the step committed, but the step and its row stand or fall together, so the next `preflight` reads
-the truth. The rows written are returned and logged. A release of the lock that fails after the run succeeded (an error,
-or `pg_advisory_unlock` returning false) raises a `CavernsError` saying the run completed and every ledger row it wrote
-is committed. So does a step that calls `pg_advisory_unlock_all()`: it drops Caverns' lock, the rest of the run is not
-protected from other runners, and the run reports at its end that the lock was not held.
+step's effect and its row stand or fall together (not with a `COMMIT` in the step, below). A step that fails anywhere
+from its SQL to the commit (writing its ledger row or a deferred constraint included) is rolled back, then recorded as
+a `failed` row in a transaction of its own, and `StepFailed` is raised from the database error; later steps do not
+run, and the step is `pending` again. An `accept`ed step runs no SQL: an error writing its row propagates as it is. If
+the failure cannot be recorded, nothing is recorded and a `CavernsError` is raised instead, from the step's own error.
+That happens when the failed step was Caverns' own `ledger` step (`install` as a role that cannot create the schema), so
+there is no ledger to record into, or when the `failed` row cannot be written (a read-only session). A connection that
+cannot be used after a step failed (lost, usually) raises the driver's error and records nothing. A connection lost
+while committing leaves it unknown to the client whether the step committed, but the step and its row stand or fall
+together, so the next `preflight` reads the truth. The rows written are returned and logged. A release of the lock that
+fails after the run succeeded (an error, or `pg_advisory_unlock` returning false) raises a `CavernsError` saying the run
+completed and every ledger row it wrote is committed. So does a step that calls `pg_advisory_unlock_all()`: it drops
+Caverns' lock, the rest of the run is not protected from other runners, and the run reports at its end that the lock was
+not held.
 
 *A step outside a transaction.* A step marked `-- caverns:no-transaction` runs differently: under the run's lock,
 Caverns runs the statement with autocommit on, under `lock_timeout` as the session's setting, which is put back
@@ -258,6 +275,24 @@ then), `apply` reads the SQL of each step it is about to run (pending or reappli
 
 An `accept`ed or already applied step is not checked, so a changeset holding one still loads, preflights and applies.
 `chromie apply` reports the refusal and exits 2.
+
+**`COMMIT` in a step.** `COMMIT`, `END`, `COMMIT AND CHAIN` and `BEGIN` in a transactional step are accepted in v0.1.x
+and not recommended. Murozond rates them `unknown` (transaction control), so `apply` runs such a step only when
+`acknowledge` names it. `BEGIN` alone changes nothing: the step already runs in a transaction, and PostgreSQL only
+warns. `COMMIT` (or `END`) ends that transaction, so the step is no longer one unit with its ledger row:
+
+- what ran before it is committed and stays, whatever happens next. A later failure records a `failed` row, whose
+  fingerprint includes what stayed, and the step is `pending` again (`unknown` when its check is already true): run
+  again, it starts from its first statement, which may now fail (`relation ... already exists`);
+- the statements after it form a transaction of their own, committed before the ledger row is written: when writing
+  the row fails, their effect stays too. After `COMMIT AND CHAIN`, or `COMMIT` followed by `BEGIN`, they stay open
+  instead and stand or fall with the row;
+- the locks taken before it are released, and `SET LOCAL` settings end, among them the step's `lock_timeout`: the
+  rest of the step, its ledger row and the fingerprint wait under the session's own (PostgreSQL's default, 0, does not
+  bound the wait).
+
+Split such SQL into several steps instead: each commits with its own row. Refusing transaction control is proposed for
+a later release (`ROADMAP.md`).
 
 **Nozdormu, the guard.** Murozond (below) guards the SQL that `apply` is about to run. Every planned step whose SQL
 runs, that is a `pending` step or one named in `reapply` (an `accept`ed step runs nothing and needs nothing), is
@@ -1127,6 +1162,7 @@ also with `--format json`):
   are never read. Other statements that change name resolution (for example a `GRANT` on a schema earlier in the
   `search_path`) do not end the created-table exemption. A `MERGE` in the `WITH` of a `CREATE TABLE ... AS` that
   deletes nothing but reads a column named `delete` right after a `CASE`'s `THEN` is rated `destructive`.
+- A `COMMIT` in a step commits part of it apart from its ledger row: see "`COMMIT` in a step".
 - Table rewrites and scans Murozond does not flag (each is rated `safe`):
   - a volatile `DEFAULT` on `ADD COLUMN`;
   - `ADD COLUMN ... GENERATED ... AS IDENTITY` and `serial` (a volatile fill);
@@ -1141,7 +1177,21 @@ also with `--format json`):
   - `ADD PRIMARY KEY USING INDEX` on nullable columns: sets them `NOT NULL`, so it scans the table under
     `ACCESS EXCLUSIVE` (no scan when they are already `NOT NULL`);
   - `ALTER TYPE ... ALTER ATTRIBUTE ... TYPE ... CASCADE`: rewrites every typed table of that type, under
-    `ACCESS EXCLUSIVE`.
+    `ACCESS EXCLUSIVE`;
+  - `ADD CONSTRAINT ... NOT VALID` with `VALIDATE CONSTRAINT` in the same step: the validation scans the table while
+    the lock of the `ADD` is still held, `ACCESS EXCLUSIVE` for `CHECK` and `NOT NULL`, and `SHARE ROW EXCLUSIVE` on
+    both tables (writes wait) for a foreign key. Validate in a later step: it scans under `SHARE UPDATE EXCLUSIVE`
+    (and `ROW SHARE` on the referenced table), which lets writes through;
+  - `ADD COLUMN ... GENERATED ALWAYS AS (...) VIRTUAL NOT NULL` (`VIRTUAL` is the default): scans the table without
+    rewriting it, under `ACCESS EXCLUSIVE`. Add the column without `NOT NULL`, then `ADD CONSTRAINT ... NOT NULL
+    <column> NOT VALID`, and validate that in a later step;
+  - `ALTER CONSTRAINT ... ENFORCED` on a foreign key: checks every row, reading both tables, under
+    `ACCESS EXCLUSIVE` on the referencing table and `SHARE ROW EXCLUSIVE` on both. The constraint cannot be altered to
+    `NOT VALID`: instead add a second foreign key `NOT VALID`, validate it in a later step, then drop the unenforced
+    one (`destructive`, so acknowledged);
+  - a foreign key added to a table created and filled in the same step: the check reads the new and the referenced
+    table, and writes to the referenced table wait from the `ADD` until the step commits (`SHARE ROW EXCLUSIVE`).
+    Create and fill the table in one step, add the key `NOT VALID` in the next and validate it in a third.
 - The drift check runs in its own transaction before the first step: drift made between it and the first step is not
   seen, and the run's fingerprint absorbs it unrecorded.
 - Murozond reads strings as with `standard_conforming_strings = on` (PostgreSQL's default); `apply` does not check the

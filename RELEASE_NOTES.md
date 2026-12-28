@@ -41,6 +41,8 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   undone is refused too), and psycopg2 accepted a several-statement check. A step already recorded is not checked, so
   compare the database with what such a step should have made; a step still to run, and any such check, must be
   rewritten.
+- The package README now documents three kinds of limit: a `COMMIT` inside a step (accepted, not recommended), a check
+  that names what an earlier pending step creates, and four more scans rated `safe`.
 
 ### Phase 9 — Guard and SQL reading
 

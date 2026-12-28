@@ -811,6 +811,25 @@ def _preflight_path(conn: Any, changeset: Changeset) -> None:
     preflight(conn, changeset)
 
 
+def test_a_check_through_to_regclass_runs_before_its_table_exists(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    add = "ALTER TABLE nozdormu_test.t ADD COLUMN email text"
+    named = Step("email", add, check="SELECT EXISTS (SELECT 1 FROM nozdormu_test.t WHERE email IS NOT NULL)")
+    with pytest.raises(ChangesetError, match="the check of step 'email' failed"):
+        apply(ledger_conn, Changeset("app", [SCHEMA, TABLE, named]))
+    assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS  # nothing ran
+    catalog = Step(
+        "email",
+        add,
+        check="SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('nozdormu_test.t')"
+        " AND attname = 'email' AND NOT attisdropped)",
+    )
+    changeset = Changeset("app", [SCHEMA, TABLE, catalog])
+    assert _statuses(ledger_conn, changeset)["email"] is Status.PENDING
+    apply(ledger_conn, changeset)
+    assert _statuses(ledger_conn, changeset)["email"] is Status.APPLIED
+
+
 def _apply_path(conn: Any, changeset: Changeset) -> None:
     apply(conn, changeset)
 
@@ -909,6 +928,22 @@ def test_apply_refuses_a_statement_a_step_cannot_run_before_anything_runs(
     assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
     assert _query(ledger_conn, "SELECT to_regnamespace('nozdormu_test') IS NULL") == [(True,)]
     assert [e.label for e in apply(ledger_conn, FIRST_TWO)] == ["schema", "table"]  # the connection is usable
+
+
+@pytest.mark.parametrize(
+    ("control", "survives"),
+    [("COMMIT", True), ("END", True), ("COMMIT AND CHAIN", True), ("BEGIN", False)],
+)
+def test_a_commit_in_a_step_keeps_what_ran_before_it(ledger_conn: Any, control: str, survives: bool) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, FIRST_TWO)
+    sql = f"CREATE TABLE nozdormu_test.a (); {control}; CREATE TABLE nozdormu_test.b (); SELECT 1/0"
+    with pytest.raises(StepFailed):
+        apply(ledger_conn, Changeset("app", [SCHEMA, TABLE, Step("split", sql)]), acknowledge=["split"])
+    # `BEGIN` alone ends nothing, so the step is still one unit.
+    assert _exists(ledger_conn, "nozdormu_test.a") is survives
+    assert not _exists(ledger_conn, "nozdormu_test.b")
+    assert _query(ledger_conn, APP_ROWS)[-1] == ("split", "failed")
 
 
 def test_apply_refuses_to_reapply_a_recorded_step_it_cannot_run(ledger_conn: Any) -> None:
