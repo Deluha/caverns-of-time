@@ -331,17 +331,16 @@ def session_lock(
 ) -> Iterator[None]:
     """Hold Caverns' advisory lock for the session, taken and committed before the block begins.
 
-    For a block that runs a REPEATABLE READ `transaction`: a `lock` inside it would take that transaction's
-    snapshot before the lock is held (see `_READ_COMMITTED_SQL`), while this one commits first, so the snapshot
-    comes after the lock is held. Also for a run of several transactions and statements outside one (`autocommit`),
-    which no other Caverns writer may come between. *lock_timeout* bounds the wait as for `lock`, and nothing inside
-    the block; every try is committed, so no snapshot is held between tries whatever the session's isolation level.
-    The lock is released when the block ends. A session
-    lock survives a rollback, so a failure while taking it (the server may have granted it) and a block that raised
-    release it best-effort and let the error propagate (a lost connection frees the lock). A wait that times out
-    releases nothing: every try was refused. A release that fails after the block succeeded (an error, or `false`
-    from `pg_advisory_unlock`: the lock was not held, as behind a transaction-mode pooler) raises `CavernsError`
-    that names *committed*, the block's work, which stands, and the cause.
+    For a block that runs a REPEATABLE READ `transaction`: a `lock` inside it would take that transaction's snapshot
+    before the lock is held (see `_READ_COMMITTED_SQL`), while this one commits first, so the snapshot comes after the
+    lock is held. Also for a run of several transactions and statements outside one (`autocommit`), which no other
+    Caverns writer may come between. *lock_timeout* bounds the wait as for `lock`, and nothing inside the block; every
+    try is committed, so no snapshot is held between tries whatever the session's isolation level. The lock is released
+    when the block ends. A session lock survives a rollback, so a failure while taking it (the server may have granted
+    it) and a block that raised release it best-effort and let the error propagate (a lost connection frees the lock). A
+    wait that times out releases nothing: every try was refused. A release that fails after the block succeeded (an
+    error, or `false` from `pg_advisory_unlock`: the lock was not held, as behind a transaction-mode pooler) raises
+    `CavernsError` that names *committed*, the block's work, which stands, and the cause.
     """
     try:
         with cursor(connection) as cur:

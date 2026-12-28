@@ -1258,37 +1258,35 @@ def apply(
     transaction (`ROLLBACK TO SAVEPOINT` and `ROLLBACK PREPARED` are not refused). An *accept*ed or already applied
     step is not checked.
 
-    Murozond guards the SQL that runs (a pending step, or one in *reapply*; an *accept*ed step runs none): a step
-    that `murozond.classify` does not call safe refuses the run (`GuardRefused`, a `PreflightRefused`, nothing
-    written) unless its label is in *acknowledge*; an acknowledged step is logged as a warning and recorded in
+    Murozond guards the SQL that runs (a pending step, or one in *reapply*; an *accept*ed step runs none): a step that
+    `murozond.classify` does not call safe refuses the run (`GuardRefused`, a `PreflightRefused`, nothing written)
+    unless its label is in *acknowledge*; an acknowledged step is logged as a warning and recorded in
     `caverns.acknowledgement`, in the transaction of its `applied` or `failed` row. Caverns' own changeset is not
-    guarded. The refusals, all before anything is written, come in this order: the status refusal, the statements
-    above, an *acknowledge*
-    label the changeset lacks, whose step does not run in this apply or is safe (`ChangesetError`), the guard, drift.
+    guarded. The refusals, all before anything is written, come in this order: the status refusal, the statements above,
+    an *acknowledge* label the changeset lacks, whose step does not run in this apply or is safe (`ChangesetError`), the
+    guard, drift.
 
-    A run that writes ledger rows stores one fingerprint of the watched schemas, in the transaction of its
-    last row (a failed step's `failed` row included). Before its first step a run with steps to write compares the
-    live watched schemas (and those the fingerprint covers) with the latest recorded fingerprint, in a read-only
-    transaction; no fingerprint, no check. With *on_drift* `"refuse"` (the default) a difference refuses the run
-    (`DriftRefused`, nothing written); with `"warn"` it logs a warning per difference and the run proceeds, and
-    the drift is recorded in `caverns.drift`, in the transaction of the run's first row (`applied`,
-    `accepted` or `failed`). Drift
-    made between the check and the first step is absorbed by that step's fingerprint, unrecorded. Any other
-    *on_drift* is a `ChangesetError`.
+    A run that writes ledger rows stores one fingerprint of the watched schemas, in the transaction of its last row (a
+    failed step's `failed` row included). Before its first step a run with steps to write compares the live watched
+    schemas (and those the fingerprint covers) with the latest recorded fingerprint, in a read-only transaction; no
+    fingerprint, no check. With *on_drift* `"refuse"` (the default) a difference refuses the run (`DriftRefused`,
+    nothing written); with `"warn"` it logs a warning per difference and the run proceeds, and the drift is recorded in
+    `caverns.drift`, in the transaction of the run's first row (`applied`, `accepted` or `failed`). Drift made between
+    the check and the first step is absorbed by that step's fingerprint, unrecorded. Any other *on_drift* is a
+    `ChangesetError`.
 
     *lock_timeout* is the seconds the run waits, once at its start, for Caverns' advisory lock, and each step's
     transaction for a lock its SQL needs (None keeps the session's own `lock_timeout`; a number must be positive,
     1 ms or more). A wait for Caverns' lock that times out raises `CavernsError`, nothing written; one inside a step
     fails the step like any other error (`failed` row `55P03: ...`, `StepFailed`).
 
-    A step that is not `transactional` (its SQL starts with `-- caverns:no-transaction`) runs outside a
-    transaction, with autocommit on, with *lock_timeout* as the session's lock timeout for its statement; its row,
-    acknowledgement
-    and fingerprint follow in a transaction. A failure cannot be rolled back: it leaves the statement's partial
-    effect (an invalid index), records a `failed` row, raises `StepFailed` and logs a warning naming every invalid
-    index of the database, to drop with `DROP INDEX CONCURRENTLY` before reapplying with `on_drift="warn"` (the
-    failed row's fingerprint holds those in watched schemas, so dropping them is drift from it). A crash between
-    the statement and its row leaves the effect without a row: give such a step a check.
+    A step that is not `transactional` (its SQL starts with `-- caverns:no-transaction`) runs outside a transaction,
+    with autocommit on, with *lock_timeout* as the session's lock timeout for its statement; its row, acknowledgement
+    and fingerprint follow in a transaction. A failure cannot be rolled back: it leaves the statement's partial effect
+    (an invalid index), records a `failed` row, raises `StepFailed` and logs a warning naming every invalid index of the
+    database, to drop with `DROP INDEX CONCURRENTLY` before reapplying with `on_drift="warn"` (the failed row's
+    fingerprint holds those in watched schemas, so dropping them is drift from it). A crash between the statement and
+    its row leaves the effect without a row: give such a step a check.
 
     A standby or a read-only session is refused with `CavernsError`, nothing written.
     """

@@ -23,7 +23,8 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   drift or reports a false `unknown`, and `preflight` reads in one snapshot. **Upgrade:** a second runner, and every
   other write, now waits for the whole run, even with nothing to do, and may time out (`lock_timeout`, 5 s) where it
   used to interleave; `reapply`, `accept` or `acknowledge` naming a step applied meanwhile is refused. A transaction-mode
-  pooler, already unsupported, can now fail a run at its end.
+  pooler, already unsupported, can now fail a run at its end. A step that calls `pg_advisory_unlock_all()`, which v0.1.0
+  reported as a success, now makes the run raise `CavernsError` at its end, with its rows committed.
 - A comma inside `[ ]` no longer splits an `ALTER TABLE` action, so `ADD COLUMN ... DEFAULT ARRAY[x, y] UNIQUE` is
   rated `lock_hazard`, as documented. **Upgrade:** a step still to run with such an action, which v0.1.0 accepted, is
   refused until `apply` names its label in `acknowledge` (`chromie apply --acknowledge LABEL`).

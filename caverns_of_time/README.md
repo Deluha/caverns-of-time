@@ -291,6 +291,20 @@ warns. `COMMIT` (or `END`) ends that transaction, so the step is no longer one u
   rest of the step, its ledger row and the fingerprint wait under the session's own (PostgreSQL's default, 0, does not
   bound the wait).
 
+On psycopg2 a plain `COMMIT` or `END` costs more: unlike psycopg 3 it sends no new `BEGIN` afterwards, so unless the
+step opens a transaction again (`AND CHAIN`, `BEGIN`), what Caverns writes for that step is not one transaction:
+
+- the ledger row, archive, acknowledgement, drift record and fingerprint each commit on their own, and when a later one
+  fails the earlier stay. The run raises `StepFailed` (`CavernsError` when the `failed` row cannot be written either),
+  yet the `applied` row stays, preflight reads the step as `applied` and it does not run again;
+- the fingerprint is read without the settings its capture pins (`search_path` among them). When this step is the last
+  one the run writes, the stored fingerprint can therefore differ from every later reading (a `serial` column in a
+  `public` table is enough), and the next `apply` with a step to write raises `DriftRefused` although nothing changed.
+  Check that the listed differences are only these, then run that `apply` once with `on_drift="warn"`
+  (`chromie apply --on-drift warn`): it records them in `caverns.drift` and stores a correct fingerprint (unless its
+  last step again holds such a `COMMIT`). A run with nothing to write stores none, and a later step without `COMMIT`
+  is refused like any other until then.
+
 Split such SQL into several steps instead: each commits with its own row. Refusing transaction control is proposed for
 a later release (`ROADMAP.md`).
 
@@ -1162,7 +1176,8 @@ also with `--format json`):
   are never read. Other statements that change name resolution (for example a `GRANT` on a schema earlier in the
   `search_path`) do not end the created-table exemption. A `MERGE` in the `WITH` of a `CREATE TABLE ... AS` that
   deletes nothing but reads a column named `delete` right after a `CASE`'s `THEN` is rated `destructive`.
-- A `COMMIT` in a step commits part of it apart from its ledger row: see "`COMMIT` in a step".
+- A `COMMIT` in a step commits part of it apart from its ledger row, and on psycopg2 a plain one can also leave an
+  `applied` row for a step that raised, or cause false drift: see "`COMMIT` in a step".
 - Table rewrites and scans Murozond does not flag (each is rated `safe`):
   - a volatile `DEFAULT` on `ADD COLUMN`;
   - `ADD COLUMN ... GENERATED ... AS IDENTITY` and `serial` (a volatile fill);

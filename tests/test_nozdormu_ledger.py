@@ -1237,6 +1237,29 @@ BAD = Step(
     check="SELECT to_regclass('nozdormu_test.bad') IS NOT NULL",
 )
 LATER = Step("later", "CREATE TABLE nozdormu_test.later (id int)")
+
+
+def test_a_plain_commit_in_the_last_step_is_false_drift_on_psycopg2_only(ledger_conn: Any) -> None:
+    """psycopg2 sends no new BEGIN after it, so the fingerprint is read without its pinned `search_path`."""
+    install(ledger_conn)
+    apply(ledger_conn, Changeset("app", [SCHEMA]))
+    _execute(ledger_conn, "SET search_path = nozdormu_test")  # an unpinned reading now drops the schema's name
+    split = Step("split", "CREATE TABLE nozdormu_test.users (id serial); COMMIT")
+    apply(ledger_conn, Changeset("app", [SCHEMA, split]), acknowledge=["split"])
+    later = Changeset("app", [SCHEMA, split, NOOP])
+    if isinstance(ledger_conn, psycopg2.extensions.connection):
+        with pytest.raises(DriftRefused) as refused:
+            apply(ledger_conn, later)
+        assert [(d.change, d.kind, d.name) for d in refused.value.differences] == [
+            ("changed", "column", "nozdormu_test.users.id")
+        ]
+        assert [e.label for e in apply(ledger_conn, later, on_drift="warn")] == ["noop"]
+    else:
+        assert [e.label for e in apply(ledger_conn, later)] == ["noop"]
+    # Either way, the fingerprint stored by now is a correct one.
+    assert [e.label for e in apply(ledger_conn, Changeset("app", [SCHEMA, split, NOOP, TABLE]))] == ["table"]
+
+
 FAILING = Changeset("app", [SCHEMA, BAD, LATER])
 
 
@@ -2461,6 +2484,38 @@ def test_a_non_transactional_step_runs_under_the_lock_timeout_of_the_call(ledger
     _assert_outside_state_restored(ledger_conn)
 
 
+# A trigger of the test's own on the ledger: the `lock_timeout` in force while each row is written.
+RECORD_LOCK_TIMEOUT_SQL = """
+    CREATE SCHEMA nozdormu_test;
+    CREATE TABLE nozdormu_test.written (label text, outcome text, lock_timeout text);
+    CREATE FUNCTION nozdormu_test.note() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO nozdormu_test.written VALUES (NEW.label, NEW.outcome, current_setting('lock_timeout'));
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER note BEFORE INSERT ON caverns.ledger FOR EACH ROW EXECUTE FUNCTION nozdormu_test.note();
+"""
+
+
+@pytest.mark.parametrize(
+    ("sql", "outcome"),
+    [
+        ("CREATE TABLE nozdormu_test.a AS SELECT 1/0 AS v", "failed"),
+        ("-- caverns:no-transaction\nCREATE TABLE nozdormu_test.a ()", "applied"),
+    ],
+    ids=["a-failure's-record", "a-step-outside-a-transaction"],
+)
+def test_a_row_written_apart_from_its_step_waits_under_the_lock_timeout(
+    ledger_conn: Any, sql: str, outcome: str
+) -> None:
+    install(ledger_conn)
+    _execute(ledger_conn, RECORD_LOCK_TIMEOUT_SQL)
+    _execute(ledger_conn, "SET lock_timeout = '7s'")
+    with pytest.raises(StepFailed) if outcome == "failed" else nullcontext():
+        apply(ledger_conn, Changeset("app", [Step("apart", sql)]), lock_timeout=2.5)
+    assert _query(ledger_conn, "SELECT * FROM nozdormu_test.written") == [("apart", outcome, "2500ms")]
+
+
 def test_a_non_transactional_step_that_is_last_records_the_fingerprint_at_its_row(ledger_conn: Any) -> None:
     install(ledger_conn)
     entries = apply(ledger_conn, CONCURRENT_APP)
@@ -2711,7 +2766,10 @@ def test_a_waiting_runner_does_not_deadlock_with_create_index_concurrently(
         threads.append(_start("holder", lambda: apply(ledger_conn, CIC, lock_timeout=WAIT_SECONDS), outcome))
         _wait_until_blocked(second_conn, "%CREATE INDEX CONCURRENTLY%", outcome)
         threads.append(_start("waiter", lambda: waiter(second_conn), outcome))
-        refused.wait(2)  # asserted below, after the outcomes, which say more about a failure
+        # Until a try is refused or the waiter ends; asserted below, after the outcomes, which say more about a failure.
+        deadline = time.monotonic() + WAIT_SECONDS
+        while not refused.wait(0.02) and threads[-1].is_alive() and time.monotonic() < deadline:
+            pass
     finally:
         db_conn.rollback()
         for thread in threads:
