@@ -18,7 +18,7 @@ Timewalking, the rebuild of the schema at a past ledger version in a scratch dat
 | `_connection.py` | Shared private plumbing, not a component: the `Connection` and `Cursor` protocols, the connection guard and the writable check (`check_connection`, `check_writable`), the transaction helpers, the advisory lock every Caverns write takes, polled for and never waited for in the server (`ADVISORY_LOCK_KEY`, `lock`; `session_lock` for what spans transactions, a whole `apply` or `install` run or a snapshot's REPEATABLE READ `transaction`, whose failed release is a `CavernsError`), `autocommit` (a cursor with autocommit on and a session `lock_timeout`, both restored, for a step that runs outside a transaction) and its lock timeout (`DEFAULT_LOCK_TIMEOUT`, `set_lock_timeout`), the SQLSTATE reader `sqlstate`, the error text a record keeps (`recorded_error`), `exists` (a boolean query's answer), a `read_only` transaction that can be REPEATABLE READ, the ledger's vocabulary the components share (`OWN_CHANGESET_NAME`, the `OUTCOME_*` strings and the `*_EXISTS_SQL` checks of the ledger and the epoch tables), the name, limit and lock timeout validation (`validate_name`, `validate_limit`, `validate_lock_timeout`), the pinned search path and settings (`pin_search_path`, `pin_output_settings`, `pin_definition_settings`), the one-statement check runner and the collection-of-names guard |
 | `_dump.py` | Shared private baseline-dump handling, not a component: `read` (a plain-format dump file as UTF-8 text), `load` (the checked `Path` argument, the file read and scanned), `restorable` (without the `\restrict` lines), `problems` (what a restore may not run), `checksum` and `record`, the one writer of `caverns.schema_dump`; only `record` touches a database |
 | `_fingerprint.py` | Shared private fingerprint machinery, not a component: `Fingerprint`, the catalog queries, the document and its hash, the default, watched and missing schemas, `Difference`, `restrict` and `compare`, `differences_from` (a database against a recorded fingerprint, shared by `drift` and Timewalking), and the storage of fingerprints in `caverns.fingerprint` (`record`, `latest`, `fingerprint_at`) |
-| `_sql.py` | Shared private SQL reading, not a component: the lexer and the splitter of SQL text into statements of tokens (`split`, `Statement`, `Token`, `Kind`); no database access |
+| `_sql.py` | Shared private SQL reading, not a component: the lexer and the splitter of SQL text into statements of tokens (`split`, `Statement`, `Token`, `Kind`) and `without_bom`, the one place a leading byte-order mark is dropped; no database access |
 | `console.py` | The console helpers: status lines with their icons, tables and JSON, `text` (undecorated output, used by `chromie show`), the confirmation prompt (`confirm`, `interactive`); the only module that prints or reads |
 | `chromie.py` | Chromie: the `chromie` command's parsing, connection configuration and dispatch (command flow only) |
 | `nozdormu.py` | Nozdormu: the `Step` and `Changeset` model, the checksum, the loaders, the ledger, `install`, `preflight`, `history`, `apply` (with Murozond's guard, the acknowledgement record and the drift refusal and record) and `baseline`; it re-exports `Connection`, whose contract lives in `_connection.py`, and offers the package-internal accessors `own_changeset()` and `require_installed()` (not public) |
@@ -46,6 +46,15 @@ trailing whitespace on the line is ignored), for a Python list and a file alike;
 for it. Such a step must hold exactly one statement (`ChangesetError` otherwise, counted by Caverns' SQL lexer;
 comments are not statements). The marker is part of the SQL, so the checksum covers it and the ledger is unchanged.
 Some SQL builds a step but is refused when `apply` is to run it (see apply).
+
+One leading byte-order mark (U+FEFF, which some editors write) is ignored wherever a step's SQL or check is read or
+run: the marker, the statement count, the guard, `apply` and a timewalk. The step's text, the step archive and the
+checksum keep it, so a row recorded with it still matches its file. A second one, or one elsewhere in the text, is
+part of what PostgreSQL reads. Two kinds of file baselined under v0.1.0 are now a `ChangesetError` when the changeset
+is built, so every command that loads it stops: one whose mark hid the marker line and that holds several statements,
+and one holding only the mark. The way out: delete the marker line (removing the mark alone is not enough), or give the
+empty file a comment such as `-- nothing to run`; the step is then a `conflict`, and `apply(accept=[label])`
+(`chromie apply --accept LABEL`) records the new text and runs nothing for it.
 
 **Nozdormu, the ledger.** Every recorded change is a row of `caverns.ledger`. Caverns creates it itself:
 `install(connection)` applies Caverns' own changeset (named `caverns`, nine steps: `ledger`, then `fingerprint`,
@@ -83,9 +92,33 @@ A run with `on_drift="warn"` that fails records its `failed` row together with t
 `caverns.drift` grant cannot record that failure (a `CavernsError`, as for any unrecordable failure).
 Reading (`preflight`, `history`, `drift`, `catalog`, `as_of`, `diff`) needs `USAGE` and `SELECT` only. `install`
 runs as the schema's owner or a member of the owner's role that inherits its privileges. The append-only triggers guard against mistakes, not
-against the schema's owner or a superuser, who can drop or disable them. **Upgrade:** run `install()` once after
-upgrading, as the owner; it applies `privileges`, after which a role that used the schema only through `PUBLIC` needs
-the grants above.
+against the schema's owner or a superuser, who can drop or disable them (`install` then refuses the ledger, below).
+**Upgrade:** run `install()` once after upgrading, as the owner; it applies `privileges`, after which a role that used
+the schema only through `PUBLIC` needs the grants above.
+
+**The ledger's triggers.** The ledger is append-only because of two triggers, `ledger_no_update_delete` and
+`ledger_no_truncate`. When `caverns.ledger` exists and one is missing, disabled or enabled for replicas only,
+`install` refuses with a `CavernsError`, nothing written (only `install` checks this; `ENABLE ALWAYS` is accepted). The
+check reads only each trigger's name and whether it is enabled: a same-named trigger or function changed to do nothing
+is not noticed. Rows of such a ledger may have been changed, so check them first; Caverns repairs nothing by itself.
+Then, as the schema's owner, run these statements, which create the function and the triggers again, each trigger
+enabled:
+
+```sql
+CREATE OR REPLACE FUNCTION caverns.ledger_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'caverns.ledger is append-only: % refused', TG_OP;
+END
+$$;
+REVOKE ALL ON FUNCTION caverns.ledger_append_only() FROM PUBLIC;
+CREATE OR REPLACE TRIGGER ledger_no_update_delete BEFORE UPDATE OR DELETE ON caverns.ledger
+    FOR EACH ROW EXECUTE FUNCTION caverns.ledger_append_only();
+CREATE OR REPLACE TRIGGER ledger_no_truncate BEFORE TRUNCATE ON caverns.ledger
+    FOR EACH STATEMENT EXECUTE FUNCTION caverns.ledger_append_only();
+```
+
+After `DISABLE TRIGGER ALL` the table's internal foreign-key triggers stay disabled too: a superuser restores them
+with `ALTER TABLE caverns.ledger ENABLE TRIGGER ALL`.
 
 **Nozdormu, preflight.** `preflight(connection, changeset)` reports one `StepStatus` (step, status and the
 ledger row that decided it, if any) per step in changeset order and writes nothing: it runs in one
@@ -121,20 +154,20 @@ session-mode pooler. A second runner waits (below), then reads the ledger as the
 `applied`, its changes are in the latest fingerprint, and the second's arguments are checked against that ledger (an
 `acknowledge`, `reapply` or `accept` naming a step applied meanwhile is refused, as in a run started afterwards). Each
 write transaction starts at READ COMMITTED whatever the session's isolation level. Each step is its own transaction:
-execute the step's SQL as written, insert the ledger row and commit, so the step's effect and its row stand or fall
-together. A step that fails anywhere from its SQL to the commit (writing its ledger row or a deferred constraint
-included) is rolled back, then recorded as a `failed` row in a transaction of its own, and `StepFailed` is raised from
-the database error; later steps do not run, and the step is `pending` again. An `accept`ed step runs no SQL: an error
-writing its row propagates as it is. If the failure cannot be recorded, nothing is recorded and a `CavernsError` is
-raised instead, from the step's own error. That happens when the failed step was Caverns' own `ledger` step (`install`
-as a role that cannot create the schema), so there is no ledger to record into, or when the `failed` row cannot be
-written (a read-only session). A connection that cannot be used after a step failed (lost, usually) raises the driver's
-error and records nothing. A connection lost while committing leaves it unknown to the client whether the step
-committed, but the step and its row stand or fall together, so the next `preflight` reads the truth. The rows written
-are returned and logged. A release of the lock that fails after the run succeeded (an error, or `pg_advisory_unlock`
-returning false) raises a `CavernsError` saying the run completed and every ledger row it wrote is committed. So does a
-step that calls `pg_advisory_unlock_all()`: it drops Caverns' lock, the rest of the run is not protected from other
-runners, and the run reports at its end that the lock was not held.
+execute the step's SQL as written (a leading byte-order mark apart, above), insert the ledger row and commit, so the
+step's effect and its row stand or fall together. A step that fails anywhere from its SQL to the commit (writing its
+ledger row or a deferred constraint included) is rolled back, then recorded as a `failed` row in a transaction of its
+own, and `StepFailed` is raised from the database error; later steps do not run, and the step is `pending` again. An
+`accept`ed step runs no SQL: an error writing its row propagates as it is. If the failure cannot be recorded, nothing is
+recorded and a `CavernsError` is raised instead, from the step's own error. That happens when the failed step was
+Caverns' own `ledger` step (`install` as a role that cannot create the schema), so there is no ledger to record into, or
+when the `failed` row cannot be written (a read-only session). A connection that cannot be used after a step failed
+(lost, usually) raises the driver's error and records nothing. A connection lost while committing leaves it unknown to
+the client whether the step committed, but the step and its row stand or fall together, so the next `preflight` reads
+the truth. The rows written are returned and logged. A release of the lock that fails after the run succeeded (an error,
+or `pg_advisory_unlock` returning false) raises a `CavernsError` saying the run completed and every ledger row it wrote
+is committed. So does a step that calls `pg_advisory_unlock_all()`: it drops Caverns' lock, the rest of the run is not
+protected from other runners, and the run reports at its end that the lock was not held.
 
 *A step outside a transaction.* A step marked `-- caverns:no-transaction` runs differently: under the run's lock,
 Caverns runs the statement with autocommit on, under `lock_timeout` as the session's setting, which is put back
@@ -619,8 +652,9 @@ wrapped: a lost connection, a terminated backend or an OS error propagates as it
 finding). A failed dump is rolled back. **The scratch database is left as the failure left it**: the steps before the
 failed one stay committed (a failed step outside a transaction may leave its partial effect), so drop the scratch
 database and create a new one to try again. Each replayed step is logged through the `caverns_of_time.timewalking`
-logger at INFO. Step SQL and dumps run on the scratch database as stored; a step that reads or writes outside the
-database (a `COPY ... PROGRAM`, a call to another database) runs there too. `chromie timewalk` is the command.
+logger at INFO. Step SQL and dumps run on the scratch database as stored (a leading byte-order mark apart); a step that
+reads or writes outside the database (a `COPY ... PROGRAM`, a call to another database) runs there too. `chromie
+timewalk` is the command.
 
 `record_dump(connection, version, dump)` attaches a dump to a `baseline` row that has none (a baseline taken before
 dumps existed, or without one): `dump` is a `pathlib.Path` (a `ChangesetError` for anything else) to a plain-format,
@@ -906,7 +940,8 @@ also with `--format json`):
   `logging.NullHandler`, so nothing is printed unless the application configures logging.
 - `Step(label, sql, check=None)`: the label is a non-empty single line without surrounding whitespace;
   the SQL is not blank. A check is one statement returning exactly one row with one boolean column, true when the
-  step's effect is already present. `Step.from_file(path, *, label=None, check=None)` reads UTF-8 text.
+  step's effect is already present. `Step.from_file(path, *, label=None, check=None)` reads UTF-8 text. A
+  byte-order mark alone is no SQL and an empty check.
 - `Step.transactional`: a read-only property, `False` when the SQL's first line is `-- caverns:no-transaction` (see
   the model); such a step holds exactly one statement, else `ChangesetError`.
 - `Step.checksum`: the SHA-256 hex of the SQL as UTF-8 after line endings are normalised to `\n` and the
@@ -929,8 +964,8 @@ also with `--format json`):
   (a `CavernsError` from the driver's error), and also left untouched: roll it back or reconnect, then call again. A transaction that only read is accepted and ended with a
   rollback, which also ends anything transaction-scoped the caller set in it (`SET LOCAL`, an uncommitted
   `SET`, transaction-level locks). A psycopg 3 connection inside `with conn.transaction():` is unsupported,
-  because Caverns must commit and roll back itself. A step's SQL and check run exactly as written, with no parameters, so a
-  `%` in them is literal.
+  because Caverns must commit and roll back itself. A step's SQL and check run as written (a leading byte-order mark
+  apart, see "Nozdormu, the model"), with no parameters, so a `%` in them is literal.
 - Every write (`install`, `apply`, `baseline`, `record_dump`, `register`, `unregister`, `snapshot` and `delete` without `dry_run`)
   also refuses, with a `CavernsError` and before it writes anything, a database that is a standby
   (`pg_is_in_recovery()`: "the database is a standby (in recovery): Caverns writes only to a primary") and a
@@ -941,7 +976,8 @@ also with `--format json`):
 - `install(connection) -> list[LedgerEntry]`: the rows written, one per own step not yet applied, `[]` when
   Caverns is already installed; an `accepted` row for an own step whose table exists without its row. Raises
   `CavernsError` for a `caverns` schema or relation owned by a role whose privileges the current
-  role does not inherit, or when the wait for Caverns' lock, held for the whole call, times out.
+  role does not inherit, for a ledger table without its firing triggers, or when the wait for Caverns' lock, held for
+  the whole call, times out.
 - The ledger, `caverns.ledger`, one row per recorded event:
 
   | Column | Holds |

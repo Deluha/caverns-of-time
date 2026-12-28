@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from caverns_of_time._connection import Cursor
-from caverns_of_time._sql import Statement, Token, split
+from caverns_of_time._sql import Statement, Token, split, without_bom
 from caverns_of_time.errors import BaselineRefused, ChangesetError
 
 __all__ = ["RESTRICT_LINE", "checksum", "load", "problems", "read", "record", "restorable"]
@@ -70,8 +70,8 @@ def record(cursor: Cursor, version: int, dump: str) -> None:
 
 
 def restorable(dump: str) -> str:
-    """The dump without its `\\restrict` and `\\unrestrict` lines: the text a restore runs."""
-    return RESTRICT_LINE.sub("", dump)
+    """The dump without a byte-order mark and its `\\restrict` and `\\unrestrict` lines: the text a restore runs."""
+    return RESTRICT_LINE.sub("", without_bom(dump))
 
 
 def problems(dump: str) -> list[str]:

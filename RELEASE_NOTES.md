@@ -6,6 +6,15 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
 
 ### Phase 10 — Ledger and concurrency
 
+- `install` now refuses, with nothing written, a `caverns.ledger` whose append-only triggers are missing, disabled or
+  enabled for replicas only. **Upgrade:** check the ledger's rows, then restore the triggers with the statements in the
+  package README ("The ledger's triggers").
+- A step file, check file or schema dump with a byte-order mark now runs; the checksum and the stored text keep the
+  mark, so recorded rows still match. A file holding only the mark is refused. **Upgrade:** Murozond now rates such a
+  file's first statement for what it is, not `unknown`, so a step still to run may become `safe`, and `apply` refuses
+  an `acknowledge` naming a safe step (`ChangesetError`): drop that label. A file baselined under v0.1.0 that holds only
+  the mark, or whose mark hid the `-- caverns:no-transaction` line over several statements, now stops its changeset
+  from being built: edit it and `accept` the step (package README, "Nozdormu, the model").
 - Waiting for Caverns' lock no longer deadlocks with a `CREATE INDEX CONCURRENTLY` that the lock's holder runs in a
   step outside a transaction. The wait is now polled (about every 0.1 s) and holds no snapshot; it is not first come,
   first served, and `statement_timeout` no longer bounds it. **Upgrade:** a v0.1.0 runner still waits the old way and

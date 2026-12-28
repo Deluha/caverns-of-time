@@ -38,6 +38,7 @@ from caverns_of_time._connection import (
     transaction,
 )
 from caverns_of_time._fingerprint import Difference, Fingerprint, differences_from, fingerprint_at
+from caverns_of_time._sql import without_bom
 from caverns_of_time.errors import (
     ChangesetError,
     TimewalkFailed,
@@ -377,10 +378,10 @@ def _replay(scratch: Connection, planned: list[tuple[Replayed, Step]]) -> None:
         with _failing(scratch, entry.version, entry.label):
             if step.transactional:
                 with transaction(scratch) as cursor:
-                    cursor.execute(step.sql)
+                    cursor.execute(without_bom(step.sql))
             else:
                 with autocommit(scratch, lock_timeout=None) as cursor:
-                    cursor.execute(step.sql)
+                    cursor.execute(without_bom(step.sql))
         _log.info(
             "replayed step %s of changeset %s: ledger version %d (from the %s)",
             entry.label,

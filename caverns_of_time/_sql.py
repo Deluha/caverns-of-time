@@ -14,7 +14,7 @@ import string
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-__all__ = ["ASCII_WHITESPACE", "Kind", "Statement", "Token", "split"]
+__all__ = ["ASCII_WHITESPACE", "Kind", "Statement", "Token", "split", "without_bom"]
 
 # The reasons a statement is broken; Murozond reports them as its findings' reasons.
 UNTERMINATED = "unterminated quote or comment"
@@ -82,10 +82,19 @@ class Statement:
     broken: str | None = None
 
 
+def without_bom(sql: str) -> str:
+    """The SQL without its one leading byte-order mark, as it is read and run; the stored text keeps the mark.
+
+    A U+FEFF anywhere else, a second leading one included, stays: PostgreSQL reads it as part of a name.
+    """
+    return sql.removeprefix("\ufeff")
+
+
 def split(sql: str) -> list[Statement]:
     """Split SQL on the `;` outside quotes, comments, parentheses and a `BEGIN ATOMIC ... END` body.
 
     A string literal split by a newline (`'a'` newline `'b'`) is one token. An empty statement (`;;`) is dropped.
+    A leading byte-order mark is ignored (`without_bom`).
     Text after an unterminated quote or comment belongs to the statement that opened it.
     A backslash outside a quote (a psql meta-command) marks its statement broken and lexing goes on.
     """
@@ -94,7 +103,7 @@ def split(sql: str) -> list[Statement]:
     broken: str | None = None
     parens = 0  # open parentheses
     atomic = False  # inside a BEGIN ATOMIC body
-    for kind, text in _lex(sql):
+    for kind, text in _lex(without_bom(sql)):
         if kind is Kind.BROKEN:
             broken = broken or text
             continue

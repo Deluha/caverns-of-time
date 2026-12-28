@@ -17,7 +17,7 @@ from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, Protocol
 
-from caverns_of_time._sql import split
+from caverns_of_time._sql import split, without_bom
 from caverns_of_time.errors import CavernsError, ChangesetError
 
 __all__ = [
@@ -515,12 +515,12 @@ def exists(cursor: Cursor, sql: str, params: Sequence[Any] | None = None) -> boo
 def run_check(cursor: Cursor, label: str, check: str) -> bool:
     """Run a step's check; it must be one statement returning one row with one boolean column.
 
-    The statements are counted first, and only then is the check executed, as written.
+    The statements are counted first, and only then is the check executed, as written (`without_bom`).
     """
     if (count := len(split(check))) != 1:
         raise ChangesetError(f"the check of step {label!r} must be one statement, not {count}")
     try:
-        cursor.execute(check)
+        cursor.execute(without_bom(check))
         rows = cursor.fetchall()
     except Exception as error:
         raise ChangesetError(f"the check of step {label!r} failed: {error}") from error

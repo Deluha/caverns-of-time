@@ -68,7 +68,7 @@ from caverns_of_time._fingerprint import (
     watched_schemas,
 )
 from caverns_of_time._fingerprint import latest as latest_fingerprint
-from caverns_of_time._sql import ASCII_WHITESPACE, Statement, split
+from caverns_of_time._sql import ASCII_WHITESPACE, Statement, split, without_bom
 from caverns_of_time.errors import (
     BaselineRefused,
     CavernsError,
@@ -139,6 +139,9 @@ class Step:
     A check is SQL returning exactly one row with one boolean column, true when the step's effect
     is already in the database. The checksum covers the SQL only.
 
+    One leading byte-order mark is ignored wherever the SQL or the check is read or run; the text kept, and so the
+    checksum, holds it.
+
     A step whose SQL starts with the line `-- caverns:no-transaction` (after leading whitespace, case-sensitive,
     trailing whitespace on that line ignored) is not `transactional`: `apply` runs it outside a transaction, for
     a statement PostgreSQL refuses inside one (`CREATE INDEX CONCURRENTLY`, `VACUUM`). It must hold exactly one
@@ -155,12 +158,12 @@ class Step:
         validate_name("step label", self.label)
         if not isinstance(self.sql, str):
             raise ChangesetError(f"step {self.label!r} has SQL that is not a string")
-        if not self.sql.strip():
+        if not without_bom(self.sql).strip():
             raise ChangesetError(f"step {self.label!r} has no SQL")
         if self.check is not None:
             if not isinstance(self.check, str):
                 raise ChangesetError(f"step {self.label!r} has a check that is not a string")
-            if not self.check.strip():
+            if not without_bom(self.check).strip():
                 raise ChangesetError(f"step {self.label!r} has an empty check")
         if not self.transactional and (count := len(split(self.sql))) != 1:
             raise ChangesetError(
@@ -181,7 +184,7 @@ class Step:
     @property
     def transactional(self) -> bool:
         """False when the SQL's first line is the `-- caverns:no-transaction` marker."""
-        first_line = _normalised(self.sql).split("\n", 1)[0]
+        first_line = _normalised(without_bom(self.sql)).split("\n", 1)[0]
         return first_line.rstrip(ASCII_WHITESPACE) != _NO_TRANSACTION_MARKER
 
 
@@ -425,6 +428,16 @@ SELECT description, owner, current_user::text FROM (
 WHERE NOT pg_has_role(current_user, owner_oid, 'USAGE')
 ORDER BY rank, description
 LIMIT 1
+"""
+# The ledger's append-only triggers that do not fire in an ordinary session, by name, each with what is wrong: missing,
+# disabled or enabled for replicas only (`tgenabled` 'O' and 'A' fire). No row while the ledger does not exist.
+_UNGUARDED_LEDGER_SQL = """
+SELECT required.name,
+       CASE t.tgenabled WHEN 'D' THEN 'is disabled' WHEN 'R' THEN 'fires for replicas only' ELSE 'is missing' END
+FROM unnest(ARRAY['ledger_no_truncate', 'ledger_no_update_delete']) AS required(name)
+LEFT JOIN pg_trigger t ON t.tgrelid = to_regclass('caverns.ledger') AND t.tgname = required.name
+WHERE to_regclass('caverns.ledger') IS NOT NULL AND (t.tgenabled IS NULL OR t.tgenabled NOT IN ('O', 'A'))
+ORDER BY required.name
 """
 # WARNING: this statement ships with the release: never edit it once released; its checksum is recorded
 # in every consumer's ledger. A change to the fingerprint table is a new step of the own changeset (hard rule 6).
@@ -1009,7 +1022,7 @@ def _write_step_outside_transaction(
     started = time.monotonic()
     try:
         with autocommit(connection, lock_timeout=lock_timeout) as cursor:
-            cursor.execute(step.sql)
+            cursor.execute(without_bom(step.sql))
             duration = _elapsed_ms(started)
         with transaction(connection) as cursor:
             set_lock_timeout(cursor, lock_timeout)
@@ -1058,9 +1071,9 @@ def _write_step(
 ) -> LedgerEntry:
     """Run or accept one step in one transaction, under the run's lock; *lock_timeout* bounds its lock waits.
 
-    The step runs its SQL as written. A step that runs and fails anywhere from there to the commit (its ledger row
-    and a deferred constraint included) is rolled back, recorded as `failed` and raised as `StepFailed` (see
-    `_record_failure` for a lost connection and for a row that cannot be written). An error of an accepted step,
+    The step runs its SQL as written (`without_bom`). A step that runs and fails anywhere from there to the commit
+    (its ledger row and a deferred constraint included) is rolled back, recorded as `failed` and raised as `StepFailed`
+    (see `_record_failure` for a lost connection and for a row that cannot be written). An error of an accepted step,
     which runs nothing, propagates as it is.
 
     With *consumer* a failure of the step records a fingerprint with its `failed` row, and, when the step is the
@@ -1091,7 +1104,7 @@ def _write_step(
             if outcome == OUTCOME_APPLIED:
                 _warn_acknowledged(changeset, step, acknowledgement)
                 started = time.monotonic()
-                cursor.execute(step.sql)
+                cursor.execute(without_bom(step.sql))
                 duration = _elapsed_ms(started)
             return _record_row(
                 cursor,
@@ -1181,11 +1194,24 @@ def _require_owned(cursor: Cursor) -> None:
         )
 
 
+def _require_append_only(cursor: Cursor) -> None:
+    """Refuse (`CavernsError`) a ledger table whose triggers do not keep it append-only; nothing is repaired."""
+    cursor.execute(_UNGUARDED_LEDGER_SQL)
+    if rows := cursor.fetchall():
+        found = ", ".join(f"trigger {name} {state}" for name, state in rows)
+        raise CavernsError(
+            f"caverns.ledger is not append-only ({found}), so its rows prove nothing and install refuses: check them, "
+            'then restore the triggers as described under "The ledger\'s triggers" in '
+            "https://github.com/deluha/caverns-of-time/blob/main/caverns_of_time/README.md"
+        )
+
+
 def install(connection: Connection) -> list[LedgerEntry]:
     """Create the ledger by applying Caverns' own changeset; the rows written ([] when installed).
 
     Refuses (`CavernsError`, nothing written) a standby or a read-only session, and a `caverns` schema or a
-    relation in it owned by a role the current role is not a member of that inherits its privileges. The run holds
+    relation in it owned by a role the current role is not a member of that inherits its privileges, and a
+    `caverns.ledger` with an append-only trigger missing or not firing (only `install` checks that). The run holds
     Caverns' session advisory lock throughout, as `apply` does; a wait for it longer than 5 seconds raises
     `CavernsError`, nothing written.
     """
@@ -1194,6 +1220,7 @@ def install(connection: Connection) -> list[LedgerEntry]:
         check_writable(connection)
         with read_only(connection) as cursor:
             _require_owned(cursor)
+            _require_append_only(cursor)
             statuses = _statuses(cursor, _OWN_CHANGESET)
         # An effect without its row (a schema-only restore) is recorded as accepted: re-running would only repeat it.
         unknown = frozenset(s.step.label for s in statuses if s.status is Status.UNKNOWN)

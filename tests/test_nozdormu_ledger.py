@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -182,6 +183,84 @@ def test_install_refuses_a_connection_with_uncommitted_work(ledger_conn: Any) ->
     ledger_conn.commit()
     assert _exists(ledger_conn, "nozdormu_test.caller_work")
     assert not _exists(ledger_conn, "caverns.ledger")
+
+
+# --- install and the ledger's triggers -----------------------------------------------------
+
+LEDGER_TRIGGERS = ("ledger_no_update_delete", "ledger_no_truncate")
+BROKEN_TRIGGERS = {
+    "missing": ("DROP TRIGGER {} ON caverns.ledger", "is missing"),
+    "disabled": ("ALTER TABLE caverns.ledger DISABLE TRIGGER {}", "is disabled"),
+    "replica": ("ALTER TABLE caverns.ledger ENABLE REPLICA TRIGGER {}", "fires for replicas only"),
+}
+
+
+def _refusal_of(states: str) -> str:
+    return (
+        f"caverns.ledger is not append-only ({states}), so its rows prove nothing and install refuses: check them, "
+        'then restore the triggers as described under "The ledger\'s triggers" in '
+        "https://github.com/deluha/caverns-of-time/blob/main/caverns_of_time/README.md"
+    )
+
+
+@pytest.mark.parametrize("trigger", LEDGER_TRIGGERS)
+@pytest.mark.parametrize("state", BROKEN_TRIGGERS)
+def test_install_refuses_a_ledger_without_a_firing_trigger_and_writes_nothing(
+    ledger_conn: Any, state: str, trigger: str
+) -> None:
+    statement, described = BROKEN_TRIGGERS[state]
+    _execute(ledger_conn, nozdormu._LEDGER_DDL_SQL)  # no row yet: `install` would write every own step
+    _execute(ledger_conn, statement.format(trigger))
+    with pytest.raises(CavernsError) as refused:
+        install(ledger_conn)
+    assert str(refused.value) == _refusal_of(f"trigger {trigger} {described}")
+    _assert_idle(ledger_conn)
+    assert _query(ledger_conn, "SELECT count(*) FROM caverns.ledger") == [(0,)]
+    assert not _exists(ledger_conn, "caverns.fingerprint")
+    assert _query(ledger_conn, HELD_ADVISORY_LOCKS) == [(0,)]
+
+
+def test_install_names_every_trigger_of_an_installed_ledger_that_does_not_fire(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    _execute(ledger_conn, "DROP FUNCTION caverns.ledger_append_only() CASCADE")
+    with pytest.raises(CavernsError) as refused:
+        install(ledger_conn)
+    assert str(refused.value) == _refusal_of(
+        "trigger ledger_no_truncate is missing, trigger ledger_no_update_delete is missing"
+    )
+
+
+def test_install_accepts_triggers_enabled_always(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    for trigger in LEDGER_TRIGGERS:
+        _execute(ledger_conn, f"ALTER TABLE caverns.ledger ENABLE ALWAYS TRIGGER {trigger}")
+    assert install(ledger_conn) == []
+
+
+def _documented_repair() -> str:
+    """The SQL the package README gives to restore the ledger's triggers."""
+    text = (Path(nozdormu.__file__).parent / "README.md").read_text(encoding="utf-8")
+    return text.split("**The ledger's triggers.**", 1)[1].split("```sql\n", 1)[1].split("```", 1)[0]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "DROP FUNCTION caverns.ledger_append_only() CASCADE",
+        "DROP TRIGGER ledger_no_truncate ON caverns.ledger",
+        "ALTER TABLE caverns.ledger DISABLE TRIGGER USER",
+        "ALTER TABLE caverns.ledger ENABLE REPLICA TRIGGER ledger_no_update_delete",
+    ],
+)
+def test_the_documented_statements_restore_the_ledgers_triggers(ledger_conn: Any, damage: str) -> None:
+    install(ledger_conn)
+    _execute(ledger_conn, damage)
+    _execute(ledger_conn, _documented_repair())
+    assert install(ledger_conn) == []
+    for statement in ("UPDATE caverns.ledger SET label = 'x'", "DELETE FROM caverns.ledger"):
+        _refused(ledger_conn, statement, "append-only")
+    _refused(ledger_conn, "TRUNCATE caverns.ledger CASCADE", "append-only")
+    assert _query(ledger_conn, PUBLIC_FUNCTIONS_SQL) == []
 
 
 # --- privileges, Caverns' fourth own step --------------------------------------------------
@@ -3510,6 +3589,38 @@ def test_a_second_install_waits_and_records_each_own_step_once(
     assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
 
 
+def test_a_first_install_arriving_during_another_writes_nothing(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first install is stopped after its first step, so the ledger exists and holds one row."""
+    refused = watch_refused_lock_tries(monkeypatch)
+    stopped, go = threading.Event(), threading.Event()
+    real = nozdormu._write_step
+
+    def write_then_stop(*args: Any, **kwargs: Any) -> Any:
+        entry = real(*args, **kwargs)
+        if not stopped.is_set():
+            stopped.set()
+            go.wait(WAIT_SECONDS)
+        return entry
+
+    monkeypatch.setattr(nozdormu, "_write_step", write_then_stop)
+    outcome: dict[str, Any] = {}
+    threads = [_start("first", lambda: install(ledger_conn), outcome)]
+    try:
+        assert stopped.wait(WAIT_SECONDS), outcome
+        threads.append(_start("second", lambda: install(second_conn), outcome))
+        wait_for_a_refused_try(refused)
+    finally:
+        go.set()
+        for thread in threads:
+            thread.join(WAIT_SECONDS)
+    assert not any(thread.is_alive() for thread in threads), outcome
+    assert [e.label for e in outcome["first"]] == [row[2] for row in OWN_ROWS], outcome
+    assert outcome["second"] == [], outcome
+    assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
+
+
 def test_preflight_reads_one_snapshot_while_another_runner_commits(
     ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3578,3 +3689,46 @@ def test_the_run_holds_the_lock_once_and_frees_it_however_it_ends(
             apply(ledger_conn, Changeset("app", steps))
     _assert_idle(ledger_conn)
     assert _query(ledger_conn, HELD_ADVISORY_LOCKS) == [(0,)]
+
+
+# --- a step file with a byte-order mark ----------------------------------------------------
+
+BOM = "\ufeff"
+
+
+def test_step_files_with_a_byte_order_mark_run_and_keep_it_in_the_record(ledger_conn: Any, tmp_path: Path) -> None:
+    files = {
+        "1.sql": f"{BOM}CREATE SCHEMA nozdormu_test;\r\nCREATE TABLE nozdormu_test.t (id int);\r\n",
+        "1.check.sql": f"{BOM}SELECT to_regnamespace('nozdormu_test') IS NOT NULL",
+        "2.sql": f"{BOM}-- caverns:no-transaction\nCREATE INDEX CONCURRENTLY t_bom ON nozdormu_test.t (id)",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_bytes(text.encode("utf-8"))
+    changeset = Changeset.from_directory("app", tmp_path)
+    install(ledger_conn)
+    assert _statuses(ledger_conn, changeset) == {"1": Status.PENDING, "2": Status.PENDING}
+    entries = apply(ledger_conn, changeset, acknowledge=[])
+    # What v0.1.0 computes too: the normalised text, byte-order mark included.
+    expected = [
+        f"{BOM}CREATE SCHEMA nozdormu_test;\nCREATE TABLE nozdormu_test.t (id int);",
+        files["2.sql"],
+    ]
+    assert [e.checksum for e in entries] == [hashlib.sha256(sql.encode("utf-8")).hexdigest() for sql in expected]
+    archived = "SELECT sql FROM caverns.step_archive WHERE checksum = %s"
+    assert [_query(ledger_conn, archived, (e.checksum,))[0][0] for e in entries] == [
+        step.sql for step in changeset.steps
+    ]
+    assert all(step.sql.startswith(BOM) for step in changeset.steps)
+    assert _exists(ledger_conn, "nozdormu_test.t_bom")
+
+
+def test_a_byte_order_mark_does_not_hide_a_destructive_statement_from_apply(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, FIRST_TWO)
+    drop = Step("drop", f"{BOM}DROP TABLE nozdormu_test.t")
+    changeset = Changeset("app", [*FIRST_TWO.steps, drop])
+    with pytest.raises(GuardRefused):
+        apply(ledger_conn, changeset)
+    assert _exists(ledger_conn, "nozdormu_test.t")
+    assert [e.label for e in apply(ledger_conn, changeset, acknowledge=["drop"])] == ["drop"]
+    assert not _exists(ledger_conn, "nozdormu_test.t")

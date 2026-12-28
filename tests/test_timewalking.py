@@ -919,3 +919,38 @@ def test_show_refuses_a_connection_with_autocommit_on(ledger_conn: Any) -> None:
     ledger_conn.autocommit = True
     with pytest.raises(CavernsError, match="autocommit"):
         show(ledger_conn, 1)
+
+
+# --- the byte-order mark -------------------------------------------------------------------
+
+
+def test_steps_with_a_byte_order_mark_replay_from_the_archive(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    timeline(ledger_conn, tmp_path)
+    marked = Changeset(
+        "app_bom",
+        [
+            Step("note", "\ufeffALTER TABLE nozdormu_test.users ADD COLUMN note text"),
+            Step(
+                "note_idx", f"\ufeff{NO_TRANSACTION}\nCREATE INDEX CONCURRENTLY by_note ON nozdormu_test.users (note)"
+            ),
+        ],
+    )
+    last = apply(ledger_conn, marked)[-1]
+
+    walked = timewalk(ledger_conn, scratch_conn, last.version)
+
+    assert [r.source for r in walked.replayed][-2:] == ["archive", "archive"]
+    assert (walked.fingerprint_version, walked.differences) == (last.version, ())
+
+
+def test_a_dump_with_a_byte_order_mark_is_stored_with_it_and_restores(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    install(ledger_conn)
+    execute(ledger_conn, SOURCE_SQL)
+    entry = baseline(ledger_conn, BASE, dump=write_dump(tmp_path, f"\ufeff{DUMP}"))
+    assert query(ledger_conn, "SELECT dump FROM caverns.schema_dump") == [(f"\ufeff{DUMP}",)]
+
+    assert timewalk(ledger_conn, scratch_conn, entry.version).differences == ()

@@ -899,3 +899,13 @@ def test_identifiers_fold_ascii_letters_only() -> None:
 @pytest.mark.parametrize("sql", ["ınsert INTO t VALUES (1)", "ſelect 1", "drıp table t"])
 def test_keywords_fold_ascii_letters_only(sql: str) -> None:
     assert found(sql) == [(U, 1, "unrecognised statement")]
+
+
+@pytest.mark.parametrize("sql", ["\ufeffDROP TABLE t", "\ufeff-- note\nDROP TABLE t"])
+def test_a_byte_order_mark_does_not_hide_a_destructive_statement(sql: str) -> None:
+    assert classify(sql).risk is Risk.DESTRUCTIVE
+
+
+@pytest.mark.parametrize("sql", ["\ufeff\ufeffDROP TABLE t", "SELECT 1; \ufeffDROP TABLE t"])
+def test_a_byte_order_mark_that_is_not_the_one_leading_stays_part_of_a_word(sql: str) -> None:
+    assert classify(sql).risk is not Risk.DESTRUCTIVE  # PostgreSQL reads it as part of the name, and refuses it
