@@ -4,6 +4,13 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
 
 ## v0.1.1 — in development
 
+### Phase 10 — Ledger and concurrency
+
+- Waiting for Caverns' lock no longer deadlocks with a `CREATE INDEX CONCURRENTLY` that the lock's holder runs in a
+  step outside a transaction. The wait is now polled (about every 0.1 s) and holds no snapshot; it is not first come,
+  first served, and `statement_timeout` no longer bounds it. **Upgrade:** a v0.1.0 runner still waits the old way and
+  can still deadlock, so upgrade every runner.
+
 ### Phase 9 — Guard and SQL reading
 
 Murozond now flags statements it missed or rated `safe`, although the documentation calls them risky.

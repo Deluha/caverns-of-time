@@ -3,15 +3,17 @@
 Not public: the components import it, a consumer imports `Connection` from `nozdormu`. Input: a DB-API 2.0
 connection (autocommit off). Output: cursors in transactions Caverns commits or rolls back itself (or, for a step
 that cannot run in one, in autocommit), the advisory lock every Caverns write takes (per transaction, or per session
-ahead of a REPEATABLE READ transaction or an autocommit statement), and the
+ahead of a REPEATABLE READ transaction or an autocommit statement; polled for, never waited for in the server), and the
 validation and catalog helpers the components share (names, limits, the pinned search path and settings), and the
 ledger's vocabulary they share (the own changeset's name, the outcomes, the checks that an own table exists).
 """
 
 from __future__ import annotations
 
+import math
 import reprlib
-from collections.abc import Collection, Iterator, Sequence
+import time
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from typing import Any, Protocol
 
@@ -85,14 +87,20 @@ class Connection(Protocol):
 _WRITABLE_SQL = "SELECT pg_is_in_recovery(), current_setting('transaction_read_only')"
 # False when the connection's open transaction has written something (it holds a transaction id).
 _CLEAN_TRANSACTION_SQL = "SELECT pg_current_xact_id_if_assigned() IS NULL"
-# Under REPEATABLE READ or SERIALIZABLE the lock statement would take the snapshot before it waits.
+# Under REPEATABLE READ or SERIALIZABLE the lock statement would take the snapshot before the lock is held.
 _READ_COMMITTED_SQL = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
 _REPEATABLE_READ_SQL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
 _READ_ONLY_SQL = "SET TRANSACTION READ ONLY"
 # One key for every Caverns write, whatever the component: Caverns' writers take turns.
 ADVISORY_LOCK_KEY = 0x43617665726E73  # "Caverns"
-_LOCK_SQL = "SELECT pg_advisory_xact_lock(%s::bigint)"
-_SESSION_LOCK_SQL = "SELECT pg_advisory_lock(%s::bigint)"
+# Tried, never waited for in the server: a blocked statement holds a snapshot, which a CREATE INDEX CONCURRENTLY of
+# the lock's holder waits for (a deadlock).
+_TRY_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(%s::bigint)"
+_TRY_SESSION_LOCK_SQL = "SELECT pg_try_advisory_lock(%s::bigint)"
+# Restarts the transaction, at the same isolation level, after a refused try: between READ COMMITTED statements a
+# session holds no snapshot, but psycopg 3 keeps the last one's (its unnamed portal) until the transaction ends.
+_RESTART_SQL = "ROLLBACK AND CHAIN"
+_LOCK_POLL_SECONDS = 0.1
 _SESSION_UNLOCK_SQL = "SELECT pg_advisory_unlock(%s::bigint)"
 # Seconds a Caverns write waits for any lock (its own advisory lock, and for a step the locks its SQL takes).
 DEFAULT_LOCK_TIMEOUT = 5.0
@@ -101,8 +109,8 @@ _LOCK_TIMEOUT_SQL = "SELECT set_config('lock_timeout', %s, true)"
 # Session-wide, for a statement run in autocommit (a transaction-local setting would end with the statement).
 _SESSION_LOCK_TIMEOUT_SQL = "SELECT set_config('lock_timeout', %s, false)"
 _CURRENT_LOCK_TIMEOUT_SQL = "SELECT current_setting('lock_timeout')"
-_NO_LOCK_TIMEOUT = "0"  # lock_timeout 0 waits for ever
-_LOCK_NOT_AVAILABLE = "55P03"  # SQLSTATE lock_not_available, what a lock_timeout raises
+# The same setting as a number of milliseconds; 0: no timeout.
+_LOCK_TIMEOUT_MS_SQL = "SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'"
 _LOCK_TIMEOUT_MAX_MS = 2**31 - 1  # an integer of milliseconds, what `lock_timeout` takes
 MILLISECONDS = 1000
 # Lets a catalog read name an object by its schema-qualified type regardless of the caller's search_path.
@@ -246,38 +254,36 @@ def _milliseconds(seconds: float) -> int:
     return round(seconds * MILLISECONDS)
 
 
-def _set_lock_timeout_setting(cursor: Cursor, value: str) -> None:
-    cursor.execute(_LOCK_TIMEOUT_SQL, (value,))
-
-
 def set_lock_timeout(cursor: Cursor, seconds: float | None) -> None:
     """Bound every lock wait of the transaction to *seconds*; None leaves the session's own setting."""
     if seconds is not None:
-        _set_lock_timeout_setting(cursor, f"{_milliseconds(seconds)}ms")
+        cursor.execute(_LOCK_TIMEOUT_SQL, (f"{_milliseconds(seconds)}ms",))
 
 
-def _take_advisory_lock(cursor: Cursor, sql: str, lock_timeout: float | None, *, unbounded_wait: bool = False) -> None:
-    """Run the advisory lock statement *sql* under *lock_timeout*; a wait that times out is a `CavernsError`.
+def _poll_advisory_lock(
+    cursor: Cursor, attempt: Callable[[], bool], lock_timeout: float | None, *, unbounded_wait: bool
+) -> None:
+    """Call *attempt*, at once and then about every `_LOCK_POLL_SECONDS`, until it takes Caverns' advisory lock.
 
-    With *unbounded_wait* (and a *lock_timeout*) the statement waits with no timeout and *lock_timeout* is set
-    after it, for the transaction's later lock waits.
+    Raises `CavernsError` when *lock_timeout* seconds have passed (None: the session's own `lock_timeout`, which
+    bounds nothing when 0) and the last attempt was refused; at least one attempt is made. With *unbounded_wait*
+    a *lock_timeout* bounds nothing.
     """
-    unbounded_wait = unbounded_wait and lock_timeout is not None
-    if unbounded_wait:
-        _set_lock_timeout_setting(cursor, _NO_LOCK_TIMEOUT)
+    if lock_timeout is None:
+        cursor.execute(_LOCK_TIMEOUT_MS_SQL)
+        row = cursor.fetchone()
+        seconds = row[0] / MILLISECONDS if row and row[0] else math.inf
     else:
-        set_lock_timeout(cursor, lock_timeout)
-    try:
-        cursor.execute(sql, (ADVISORY_LOCK_KEY,))
-    except Exception as error:
-        if sqlstate(error) != _LOCK_NOT_AVAILABLE:
-            raise
-        waited = "" if lock_timeout is None else f" after {_seconds_text(lock_timeout)}"
-        raise CavernsError(
-            f"another Caverns run holds Caverns' advisory lock: gave up waiting{waited} (lock_timeout)"
-        ) from error
-    if unbounded_wait:
-        set_lock_timeout(cursor, lock_timeout)
+        seconds = math.inf if unbounded_wait else lock_timeout
+    deadline = time.monotonic() + seconds
+    while not attempt():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            waited = "" if lock_timeout is None else f" after {_seconds_text(lock_timeout)}"
+            raise CavernsError(
+                f"another Caverns run holds Caverns' advisory lock: gave up waiting{waited} (lock_timeout)"
+            )
+        time.sleep(min(_LOCK_POLL_SECONDS, remaining))
 
 
 def _seconds_text(seconds: float) -> str:
@@ -288,12 +294,22 @@ def _seconds_text(seconds: float) -> str:
 def lock(cursor: Cursor, *, lock_timeout: float | None = DEFAULT_LOCK_TIMEOUT, unbounded_wait: bool = False) -> None:
     """Take Caverns' advisory lock until the transaction ends.
 
-    *lock_timeout* seconds (None: the session's own setting) bound the wait, and every later lock wait of the
-    transaction; a wait that times out raises `CavernsError`. With *unbounded_wait* the wait for Caverns' lock
-    has no timeout (for a run that has written already and must not stop before it is complete), and
-    *lock_timeout* bounds only the waits after it; with None the session's own setting governs both.
+    Call it before the transaction, which must be READ COMMITTED, has done anything: a refused try rolls it back
+    and starts it again (`_RESTART_SQL`). *lock_timeout* seconds (None: the session's own setting) bound the
+    wait, and every later lock wait of the transaction; a wait that times out raises `CavernsError`. With
+    *unbounded_wait* the wait for Caverns' lock has no timeout (for a run that has written already and must not
+    stop before it is complete), and *lock_timeout* bounds only the waits after it; with None the session's own
+    setting governs both.
     """
-    _take_advisory_lock(cursor, _LOCK_SQL, lock_timeout, unbounded_wait=unbounded_wait)
+
+    def attempt() -> bool:
+        if exists(cursor, _TRY_LOCK_SQL, (ADVISORY_LOCK_KEY,)):
+            return True
+        cursor.execute(_RESTART_SQL)
+        return False
+
+    _poll_advisory_lock(cursor, attempt, lock_timeout, unbounded_wait=unbounded_wait)
+    set_lock_timeout(cursor, lock_timeout)
 
 
 @contextmanager
@@ -306,20 +322,28 @@ def session_lock(
 ) -> Iterator[None]:
     """Hold Caverns' advisory lock for the session, taken and committed before the block begins.
 
-    For a block that runs a REPEATABLE READ `transaction`: the transaction-level `lock` statement would take
-    that transaction's snapshot before it waits (see `_READ_COMMITTED_SQL`), while this one commits first, so
-    the snapshot comes after the lock is held. Also for a block that runs a statement outside a transaction
-    (`autocommit`). *lock_timeout* and *unbounded_wait* bound the wait as for `lock`. The lock is
-    released when the block ends. A session lock survives a rollback, so a failure while taking it (the server
-    may have granted it) and a block that raised release it best-effort and let the error propagate (a lost
-    connection frees the lock). A release that fails after the block succeeded (an error, or `false` from
-    `pg_advisory_unlock`: the lock was not held, as behind a transaction-mode pooler) raises `CavernsError`
+    For a block that runs a REPEATABLE READ `transaction`: a `lock` inside it would take that transaction's
+    snapshot before the lock is held (see `_READ_COMMITTED_SQL`), while this one commits first, so the snapshot
+    comes after the lock is held. Also for a block that runs a statement outside a transaction (`autocommit`).
+    *lock_timeout* and *unbounded_wait* bound the wait as for `lock`; every try is committed, so no snapshot is
+    held between tries whatever the session's isolation level. The lock is released when the block ends. A session
+    lock survives a rollback, so a failure while taking it (the server may have granted it) and a block that raised
+    release it best-effort and let the error propagate (a lost connection frees the lock). A wait that times out
+    releases nothing: every try was refused. A release that fails after the block succeeded (an error, or `false`
+    from `pg_advisory_unlock`: the lock was not held, as behind a transaction-mode pooler) raises `CavernsError`
     that names *committed*, the block's work, which stands, and the cause.
     """
     try:
         with cursor(connection) as cur:
-            _take_advisory_lock(cur, _SESSION_LOCK_SQL, lock_timeout, unbounded_wait=unbounded_wait)
-        connection.commit()
+
+            def attempt() -> bool:
+                granted = exists(cur, _TRY_SESSION_LOCK_SQL, (ADVISORY_LOCK_KEY,))
+                connection.commit()
+                return granted
+
+            _poll_advisory_lock(cur, attempt, lock_timeout, unbounded_wait=unbounded_wait)
+    except CavernsError:
+        raise  # timed out: there is nothing to release
     except BaseException:
         _release_session_lock_quietly(connection)
         raise

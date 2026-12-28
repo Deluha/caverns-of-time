@@ -7,7 +7,8 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import psycopg
@@ -28,7 +29,13 @@ from caverns_of_time.errors import (
 )
 from caverns_of_time.infinite import fingerprint as take_fingerprint
 from caverns_of_time.nozdormu import Changeset, Status, Step, apply, baseline, history, install, preflight
-from tests.conftest import RUNNER_GRANTS, WAIT_SECONDS, throwaway_roles, wait_for_a_waiting_lock
+from tests.conftest import (
+    RUNNER_GRANTS,
+    WAIT_SECONDS,
+    throwaway_roles,
+    wait_for_a_refused_try,
+    watch_refused_lock_tries,
+)
 
 DRIVER_ERRORS = (psycopg.Error, psycopg2.Error)
 SCHEMA = Step("schema", "CREATE SCHEMA nozdormu_test", check="SELECT to_regnamespace('nozdormu_test') IS NOT NULL")
@@ -1064,7 +1071,10 @@ RACE_ROWS = "SELECT label, outcome FROM caverns.ledger WHERE changeset = 'race' 
 REPEATABLE_READ_SQL = "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
 
 
-def test_a_runner_waits_for_the_lock_and_reads_the_ledger_after_it(ledger_conn: Any, second_conn: Any) -> None:
+def test_a_runner_waits_for_the_lock_and_reads_the_ledger_after_it(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused = watch_refused_lock_tries(monkeypatch)
     install(ledger_conn)
     _execute(ledger_conn, SCHEMA.sql)
     _execute(ledger_conn, REPEATABLE_READ_SQL)  # a snapshot taken before the wait would miss the other runner
@@ -1081,7 +1091,7 @@ def test_a_runner_waits_for_the_lock_and_reads_the_ledger_after_it(ledger_conn: 
     runner = threading.Thread(target=run, daemon=True)
     runner.start()
     try:
-        wait_for_a_waiting_lock(second_conn)
+        wait_for_a_refused_try(refused)
         with second_conn.cursor() as cursor:  # the other runner's work, under the lock it holds
             cursor.execute(RACE_STEP.sql)
             nozdormu._insert(cursor, RACE.name, RACE_STEP, "applied")
@@ -1122,11 +1132,75 @@ def test_apply_gives_up_waiting_for_caverns_lock_with_a_caverns_error(ledger_con
     finally:
         _release_caverns_lock(second_conn)
     assert not isinstance(refused.value, StepFailed)
-    assert _connection.sqlstate(refused.value.__cause__) == "55P03"  # type: ignore[arg-type]
+    assert refused.value.__cause__ is None  # Caverns gave up itself: no driver error is behind it
+    assert refused.value.__context__ is None
     _assert_idle(ledger_conn)
     assert _query(ledger_conn, APP_ROWS) == []
     assert not _exists(ledger_conn, "nozdormu_test.t")
     assert [e.label for e in apply(ledger_conn, APP, lock_timeout=0.2)] == ["schema", "table", "index"]
+
+
+@contextmanager
+def _caverns_lock(conn: Any, level: str, lock_timeout: float | None) -> Iterator[None]:
+    """Caverns' advisory lock on *conn*, taken at the transaction or the session level."""
+    if level == "session":
+        with _connection.session_lock(conn, committed="the work is done", lock_timeout=lock_timeout):
+            yield
+    else:
+        with _connection.transaction(conn) as cursor:
+            _connection.lock(cursor, lock_timeout=lock_timeout)
+            yield
+
+
+@pytest.mark.parametrize("level", ["transaction", "session"])
+def test_with_no_lock_timeout_the_wait_ends_at_the_sessions_own(ledger_conn: Any, second_conn: Any, level: str) -> None:
+    _execute(ledger_conn, "SET lock_timeout = '200ms'")
+    _hold_caverns_lock(second_conn)
+    try:
+        started = time.monotonic()
+        with pytest.raises(CavernsError, match=r"advisory lock: gave up waiting \(lock_timeout\)"):
+            with _caverns_lock(ledger_conn, level, None):
+                pytest.fail("the block must not run")
+        assert 0.2 <= time.monotonic() - started < WAIT_SECONDS
+    finally:
+        _release_caverns_lock(second_conn)
+    _assert_idle(ledger_conn)
+    assert _query(ledger_conn, HELD_ADVISORY_LOCKS) == [(0,)]
+
+
+@pytest.mark.parametrize("level", ["transaction", "session"])
+@pytest.mark.parametrize(("lock_timeout", "setting", "seen"), [(None, "0", "0"), (5.0, "7s", "5s")])
+def test_a_waiter_takes_the_lock_once_it_is_free_and_keeps_its_settings(
+    ledger_conn: Any,
+    second_conn: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    level: str,
+    lock_timeout: float | None,
+    setting: str,
+    seen: str,
+) -> None:
+    """With no timeout anywhere the wait is unbounded; what the transaction was given survives the refused tries."""
+    _execute(ledger_conn, REPEATABLE_READ_SQL)
+    _execute(ledger_conn, f"SET lock_timeout = '{setting}'")
+    _hold_caverns_lock(second_conn)
+    outcome: dict[str, Any] = {}
+    releaser = _release_caverns_lock_when_a_runner_has_waited(
+        second_conn, outcome, watch_refused_lock_tries(monkeypatch)
+    )
+    try:
+        with _caverns_lock(ledger_conn, level, lock_timeout):
+            held = _query(ledger_conn, HELD_ADVISORY_LOCKS) if level == "session" else None
+            if level == "transaction":
+                with ledger_conn.cursor() as cursor:
+                    cursor.execute("SELECT current_setting('lock_timeout'), current_setting('transaction_isolation')")
+                    assert tuple(cursor.fetchone()) == (seen, "read committed")
+                    cursor.execute(HELD_ADVISORY_LOCKS)
+                    held = [tuple(cursor.fetchone())]
+    finally:
+        releaser.join(WAIT_SECONDS)
+    assert "error" not in outcome
+    assert held == [(1,)]
+    assert _query(ledger_conn, HELD_ADVISORY_LOCKS) == [(0,)]
 
 
 def test_the_lock_timeout_message_names_whole_seconds_without_a_decimal(ledger_conn: Any, second_conn: Any) -> None:
@@ -1187,17 +1261,19 @@ def test_a_step_that_waits_for_a_lock_fails_with_the_lock_error_recorded(ledger_
 HELD_SECONDS = 0.5
 
 
-def _release_caverns_lock_when_a_runner_has_waited(holder: Any, outcome: dict[str, Any]) -> threading.Thread:
+def _release_caverns_lock_when_a_runner_has_waited(
+    holder: Any, outcome: dict[str, Any], refused: threading.Event
+) -> threading.Thread:
     """Release the advisory lock *holder* has taken, but only after a runner is seen waiting for it for a while.
 
-    Deterministic: the thread polls `pg_locks` until a waiter is queued, then lets HELD_SECONDS pass (several
+    Deterministic: the thread waits until a runner was refused the lock, then lets HELD_SECONDS pass (several
     times any `lock_timeout` the tests use) before it unlocks, so a wait bounded by that timeout has certainly
     failed by then. The caller must not use *holder* until the thread has joined.
     """
 
     def release() -> None:
         try:
-            wait_for_a_waiting_lock(holder)
+            wait_for_a_refused_try(refused)
             time.sleep(HELD_SECONDS)
             _release_caverns_lock(holder)
         except BaseException as error:  # reported by the test
@@ -1216,7 +1292,9 @@ def _write_planned_step(conn: Any, label: str, *, first: bool, lock_timeout: flo
     )
 
 
-def test_a_later_step_waits_for_caverns_lock_without_a_timeout(ledger_conn: Any, second_conn: Any) -> None:
+def test_a_later_step_waits_for_caverns_lock_without_a_timeout(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """After an earlier step committed, the run's next wait for the lock outlasts `lock_timeout`, then goes on.
 
     The run is cut at the step: a second session cannot be made to take the lock between two steps of a real
@@ -1226,7 +1304,8 @@ def test_a_later_step_waits_for_caverns_lock_without_a_timeout(ledger_conn: Any,
     apply(ledger_conn, Changeset("app", [SCHEMA]))
     _hold_caverns_lock(second_conn)
     outcome: dict[str, Any] = {}
-    releaser = _release_caverns_lock_when_a_runner_has_waited(second_conn, outcome)
+    refused = watch_refused_lock_tries(monkeypatch)
+    releaser = _release_caverns_lock_when_a_runner_has_waited(second_conn, outcome, refused)
     try:
         entry = _write_planned_step(ledger_conn, "table", first=False, lock_timeout=0.1)
     finally:
@@ -1253,12 +1332,13 @@ def test_the_first_step_still_gives_up_waiting_for_caverns_lock(ledger_conn: Any
 
 
 def test_a_failure_is_recorded_after_waiting_for_caverns_lock_without_a_timeout(
-    ledger_conn: Any, second_conn: Any
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install(ledger_conn)
     _hold_caverns_lock(second_conn)
     outcome: dict[str, Any] = {}
-    releaser = _release_caverns_lock_when_a_runner_has_waited(second_conn, outcome)
+    refused = watch_refused_lock_tries(monkeypatch)
+    releaser = _release_caverns_lock_when_a_runner_has_waited(second_conn, outcome, refused)
     try:
         failed = nozdormu._record_failure(
             ledger_conn, APP, SCHEMA, ValueError("boom"), 1, consumer=False, lock_timeout=0.1
@@ -2225,6 +2305,79 @@ FREE_STEP = Step(
     "-- caverns:no-transaction\nCREATE SCHEMA nozdormu_test",
     check="SELECT to_regnamespace('nozdormu_test') IS NOT NULL",
 )
+
+
+CIC_WAITING = (
+    "SELECT count(*) FROM pg_stat_activity"
+    " WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE %s"
+)
+CIC = Changeset(
+    "app", [Step("cindex", "-- caverns:no-transaction\nCREATE INDEX CONCURRENTLY t_c ON nozdormu_test.t (id)")]
+)
+OTHER = Changeset("other", [NOOP])
+
+
+def _start(name: str, call: Callable[[], Any], outcome: dict[str, Any]) -> threading.Thread:
+    """Run *call* in a thread; its result, or its error, is *outcome*'s *name*."""
+
+    def run() -> None:
+        try:
+            outcome[name] = call()
+        except BaseException as error:  # reported by the test
+            outcome[name] = error
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+@pytest.mark.parametrize(
+    ("waiter", "written"),
+    [
+        # for the session lock; it then finds the holder's step applied
+        (lambda conn: [e.label for e in apply(conn, CIC, lock_timeout=WAIT_SECONDS)], []),
+        # for the transaction lock
+        (lambda conn: [baseline(conn, OTHER, schemas=["nozdormu_test"]).label], ["noop"]),
+    ],
+    ids=["session-waiter", "transaction-waiter"],
+)
+def test_a_waiting_runner_does_not_deadlock_with_create_index_concurrently(
+    ledger_conn: Any,
+    second_conn: Any,
+    db_conn: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    waiter: Callable[[Any], list[str]],
+    written: list[str],
+) -> None:
+    """A concurrent index build waits for every older snapshot, so a waiter for the lock must hold none.
+
+    `db_conn` writes to the table first, so the build is still running when the waiter starts, and ends after the
+    waiter has been refused the lock at least once.
+    """
+    install(ledger_conn)
+    _execute(ledger_conn, "CREATE SCHEMA nozdormu_test; CREATE TABLE nozdormu_test.t (id int)")
+    refused = watch_refused_lock_tries(monkeypatch)
+    outcome: dict[str, Any] = {}
+    threads: list[threading.Thread] = []
+    db_conn.execute("INSERT INTO nozdormu_test.t VALUES (1)")
+    try:
+        threads.append(_start("holder", lambda: apply(ledger_conn, CIC, lock_timeout=WAIT_SECONDS), outcome))
+        deadline = time.monotonic() + WAIT_SECONDS
+        while _query(second_conn, CIC_WAITING, ("%CREATE INDEX CONCURRENTLY%",)) != [(1,)]:
+            assert time.monotonic() < deadline, f"the index build never waited: {outcome}"
+            time.sleep(0.02)
+        threads.append(_start("waiter", lambda: waiter(second_conn), outcome))
+        refused.wait(2)  # asserted below, after the outcomes, which say more about a failure
+    finally:
+        db_conn.rollback()
+        for thread in threads:
+            thread.join(WAIT_SECONDS * 2)
+    assert not any(thread.is_alive() for thread in threads), outcome
+    assert not [value for value in outcome.values() if isinstance(value, BaseException)], outcome
+    assert refused.is_set()
+    assert [e.label for e in outcome["holder"]] == ["cindex"]
+    assert outcome["waiter"] == written
+    assert _query(ledger_conn, INDEX_VALID, ("nozdormu_test.t_c",)) == [(True,)]
 
 
 def test_a_non_transactional_first_step_gives_up_waiting_for_caverns_lock(ledger_conn: Any, second_conn: Any) -> None:
