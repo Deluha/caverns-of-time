@@ -10,6 +10,9 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   step outside a transaction. The wait is now polled (about every 0.1 s) and holds no snapshot; it is not first come,
   first served, and `statement_timeout` no longer bounds it. **Upgrade:** a v0.1.0 runner still waits the old way and
   can still deadlock, so upgrade every runner.
+- A comma inside `[ ]` no longer splits an `ALTER TABLE` action, so `ADD COLUMN ... DEFAULT ARRAY[x, y] UNIQUE` is
+  rated `lock_hazard`, as documented. **Upgrade:** a step still to run with such an action, which v0.1.0 accepted, is
+  refused until `apply` names its label in `acknowledge` (`chromie apply --acknowledge LABEL`).
 
 ### Phase 9 — Guard and SQL reading
 

@@ -287,6 +287,14 @@ def test_merge_without_delete_is_unknown() -> None:
         ("VACUUM (FULL, ANALYZE) t", "VACUUM FULL"),
         ("CLUSTER t USING i", "CLUSTER"),
         ("LOCK TABLE t IN ACCESS EXCLUSIVE MODE", "LOCK"),
+        ("ALTER TABLE t ADD COLUMN a int[] DEFAULT ARRAY[x, y] UNIQUE", "ADD COLUMN with UNIQUE"),
+        ("ALTER TABLE t ADD COLUMN a int[3] DEFAULT ARRAY[1, 2, 3] PRIMARY KEY", "ADD COLUMN with PRIMARY KEY"),
+        ("ALTER TABLE t ADD a int[][] DEFAULT ARRAY[ARRAY[1, 2], ARRAY[3, 4]] UNIQUE", "ADD COLUMN with UNIQUE"),
+        ("ALTER TABLE t ADD a int[][] DEFAULT ARRAY[[1, 2], [3, 4]] UNIQUE", "ADD COLUMN with UNIQUE"),
+        ("ALTER TABLE t ADD a int[] DEFAULT (ARRAY[(1), abs(2), 3]) UNIQUE", "ADD COLUMN with UNIQUE"),
+        ("ALTER TABLE t ADD a int DEFAULT coalesce((ARRAY[1, 2])[1], 0) UNIQUE", "ADD COLUMN with UNIQUE"),
+        ("ALTER TABLE t ALTER a TYPE int[] USING ARRAY[a[1], a[2]]", "ALTER COLUMN TYPE"),
+        ("ALTER TABLE t ADD CONSTRAINT c CHECK (a[1] = ANY (ARRAY[1, 2]))", "ADD CONSTRAINT without NOT VALID"),
     ],
 )
 def test_lock_hazards(sql: str, reason: str) -> None:
@@ -330,6 +338,8 @@ def test_lock_hazards(sql: str, reason: str) -> None:
         "REINDEX TABLE CONCURRENTLY off",
         "ALTER TABLE t ADD NOT NULL a NOT VALID",
         "ALTER TABLE t ADD COLUMN c int NOT NULL DEFAULT 0",
+        "ALTER TABLE t ADD CONSTRAINT c CHECK (a[1] = ANY (ARRAY[1, 2])) NOT VALID",
+        "ALTER TABLE t ADD COLUMN a int[3] DEFAULT ARRAY[1, 2, 3], ADD COLUMN b int[][]",
         "REFRESH MATERIALIZED VIEW CONCURRENTLY v",
         "ALTER TABLE ONLY (t) ADD COLUMN a int",
         "ALTER TABLE ONLY (",
@@ -406,6 +416,40 @@ def test_a_multi_action_alter_gives_one_finding_per_risky_action() -> None:
 def test_commas_inside_parentheses_do_not_split_actions() -> None:
     assert found("ALTER TABLE t ADD CONSTRAINT c FOREIGN KEY (a, b) REFERENCES u (a, b) NOT VALID") == []
     assert found("ALTER TABLE t ADD COLUMN a numeric(10, 2), ADD COLUMN b int") == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("ALTER TABLE t ADD COLUMN a int[] DEFAULT ARRAY[1,2], DROP COLUMN b", [(D, 1, "ALTER TABLE DROP COLUMN")]),
+        (
+            "ALTER TABLE t ADD a int[][] DEFAULT ARRAY[[1,2],[3,4]] UNIQUE, DROP COLUMN b",
+            [(L, 1, "ADD COLUMN with UNIQUE"), (D, 1, "ALTER TABLE DROP COLUMN")],
+        ),
+        (
+            "ALTER TABLE t ALTER a TYPE int USING a[1], ALTER b SET DEFAULT ARRAY[1, 2], DROP COLUMN c",
+            [(L, 1, "ALTER COLUMN TYPE"), (D, 1, "ALTER TABLE DROP COLUMN")],
+        ),
+    ],
+)
+def test_an_action_after_a_bracketed_one_is_read(sql: str, expected: list[tuple[Risk, int, str]]) -> None:
+    assert found(sql) == expected
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "ALTER TABLE t ADD a int[, DROP COLUMN b",
+        "ALTER TABLE t ADD a int], DROP COLUMN b",
+        "ALTER TABLE t ADD a int DEFAULT ], DROP COLUMN b, ADD c int[",
+        "ALTER TABLE t ADD a int DEFAULT (x[), DROP COLUMN b, ADD c int DEFAULT (y])",
+        "ALTER TABLE t ADD a int DEFAULT x[(1]), DROP COLUMN b",
+        "ALTER TABLE t ADD a text DEFAULT '[', DROP COLUMN b, ADD c text DEFAULT ']'",
+        'ALTER TABLE t ADD "[" int, DROP COLUMN b, ADD "]" int',
+    ],
+)
+def test_an_unpaired_bracket_hides_no_action(sql: str) -> None:
+    assert (D, 1, "ALTER TABLE DROP COLUMN") in found(sql)
 
 
 def test_an_other_object_with_several_actions() -> None:
