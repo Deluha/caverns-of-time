@@ -1042,36 +1042,99 @@ def test_snapshot_refuses_above_max_bytes_because_of_an_inheritance_child(ledger
     _nothing_written(ledger_conn)
 
 
+def test_snapshot_leaves_a_partition_pending_detach_out_of_the_estimate(
+    ledger_conn: Any, second_conn: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        f"CREATE TABLE {SCHEMA}.tree (id int PRIMARY KEY, filler text) PARTITION BY RANGE (id)",
+        f"CREATE TABLE {SCHEMA}.kept PARTITION OF {SCHEMA}.tree FOR VALUES FROM (0) TO (10)",
+        f"CREATE TABLE {SCHEMA}.leaving PARTITION OF {SCHEMA}.tree FOR VALUES FROM (10) TO (1000)",
+        f"INSERT INTO {SCHEMA}.tree VALUES (1, 'x')",
+        f"INSERT INTO {SCHEMA}.leaving SELECT i, repeat('x', 100) FROM generate_series(10, 999) i",
+    )
+    register(ledger_conn, SCHEMA, "tree")
+    with second_conn.cursor() as cursor:  # its open transaction is what the detach waits for, and gives up on
+        cursor.execute(f"SELECT count(*) FROM {SCHEMA}.tree")
+    ledger_conn.autocommit = True
+    try:
+        with ledger_conn.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '100ms'")
+            with pytest.raises(DRIVER_ERRORS, match="lock timeout"):
+                cursor.execute(f"ALTER TABLE {SCHEMA}.tree DETACH PARTITION {SCHEMA}.leaving CONCURRENTLY")
+            cursor.execute("RESET lock_timeout")
+    finally:
+        ledger_conn.autocommit = False
+    second_conn.rollback()
+    pending = f"SELECT inhdetachpending FROM pg_inherits WHERE inhrelid = '{SCHEMA}.leaving'::regclass"
+    assert _query(ledger_conn, pending) == [(True,)]
+    expected = _sizes(ledger_conn, "kept")
+    assert _sizes(ledger_conn, "leaving") > expected
+    with caplog.at_level(logging.INFO, logger=epochs.__name__):
+        taken = snapshot(ledger_conn, "pending", max_bytes=expected + 1)
+    assert f"snapshot pending: about {expected} bytes in 1 tables" in [r.getMessage() for r in caplog.records]
+    assert _stored(ledger_conn, taken.epoch, "tree") == [({"id": 1}, {"id": 1, "filler": "x"})]
+
+
+def test_snapshot_leaves_another_sessions_temporary_child_out_of_the_estimate(
+    ledger_conn: Any, second_conn: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        f"CREATE TABLE {SCHEMA}.tree (id int PRIMARY KEY, filler text)",
+        f"INSERT INTO {SCHEMA}.tree VALUES (1, 'x')",
+        f"CREATE TEMP TABLE own_kid () INHERITS ({SCHEMA}.tree)",
+        "INSERT INTO own_kid VALUES (2, 'y')",
+    )
+    register(ledger_conn, SCHEMA, "tree")
+    _execute(
+        second_conn,
+        f"CREATE TEMP TABLE other_kid () INHERITS ({SCHEMA}.tree)",
+        "INSERT INTO other_kid SELECT i, repeat('x', 100) FROM generate_series(10, 999) i",
+    )
+    try:
+        ((own,),) = _query(ledger_conn, "SELECT pg_table_size('own_kid')")
+        ((other,),) = _query(second_conn, "SELECT pg_table_size('other_kid')")
+        expected = _sizes(ledger_conn, "tree") + own
+        assert other > expected
+        with caplog.at_level(logging.INFO, logger=epochs.__name__):
+            taken = snapshot(ledger_conn, "temp", max_bytes=expected + 1)
+        assert f"snapshot temp: about {expected} bytes in 1 tables" in [r.getMessage() for r in caplog.records]
+        assert _by_row(_stored(ledger_conn, taken.epoch, "tree")) == _by_row(
+            [({"id": 1}, {"id": 1, "filler": "x"}), ({"id": 2}, {"id": 2, "filler": "y"})]
+        )
+    finally:
+        _execute(second_conn, "DROP TABLE other_kid")  # before the schema is dropped under its session
+
+
 # --- values jsonb cannot hold -----------------------------------------------------------------
 
 NUL_ESCAPE = r"""'"\u0000"'"""
 LONE_SURROGATE = r"""'{"a": "\ud800"}'"""
-NUL_MESSAGE = "22P05: unsupported Unicode escape sequence"
-SURROGATE_MESSAGE = "22P02: invalid input syntax for type json"
 # A column name that would break a statement composed by hand, as SQL writes it and as it is.
 HOSTILE_SQL = '"we""ird %s {0} \'x\'; --"'
 HOSTILE = "we\"ird %s {0} 'x'; --"
 
 
-def _unstorable(schema: str, table: str, column: str, server: str) -> str:
+def _unstorable(schema: str, table: str, column: str, code: str) -> str:
     return (
-        f"column {column!r} of {schema}.{table} has a value that to_jsonb cannot store ({server}): "
+        f"column {column!r} of {schema}.{table} has a value that cannot be read as jsonb (SQLSTATE {code}): "
         "correct the value, or unregister the table"
     )
 
 
 @pytest.mark.parametrize(
-    ("type_", "good", "bad", "server"),
+    ("type_", "good", "bad", "code"),
     [
-        pytest.param("json", "'1'", NUL_ESCAPE, NUL_MESSAGE, id="nul escape"),
-        pytest.param("json", "'1'", LONE_SURROGATE, SURROGATE_MESSAGE, id="lone surrogate"),
-        pytest.param("json", "'1'", "'1e1000000'", "22003: value overflows numeric format", id="huge number"),
-        pytest.param("json[]", "'{}'", f"ARRAY[{NUL_ESCAPE}::json]", NUL_MESSAGE, id="array"),
-        pytest.param(f"{SCHEMA}.pair", "NULL", f"ROW({NUL_ESCAPE})", NUL_MESSAGE, id="composite"),
+        pytest.param("json", "'1'", NUL_ESCAPE, "22P05", id="nul escape"),
+        pytest.param("json", "'1'", LONE_SURROGATE, "22P02", id="lone surrogate"),
+        pytest.param("json", "'1'", "'1e1000000'", "22003", id="huge number"),
+        pytest.param("json[]", "'{}'", f"ARRAY[{NUL_ESCAPE}::json]", "22P05", id="array"),
+        pytest.param(f"{SCHEMA}.pair", "NULL", f"ROW({NUL_ESCAPE})", "22P05", id="composite"),
     ],
 )
 def test_snapshot_names_the_table_and_column_of_a_value_jsonb_cannot_store(
-    ledger_conn: Any, type_: str, good: str, bad: str, server: str
+    ledger_conn: Any, type_: str, good: str, bad: str, code: str
 ) -> None:
     _installed_with_tables(
         ledger_conn,
@@ -1085,7 +1148,7 @@ def test_snapshot_names_the_table_and_column_of_a_value_jsonb_cannot_store(
     register(ledger_conn, SCHEMA, "two")
     with pytest.raises(EpochRefused) as refused:
         snapshot(ledger_conn, "bad")
-    assert str(refused.value) == _unstorable(SCHEMA, "two", HOSTILE, server)
+    assert str(refused.value) == _unstorable(SCHEMA, "two", HOSTILE, code)
     assert isinstance(refused.value.__cause__, DRIVER_ERRORS)
     _nothing_written(ledger_conn)
     _execute(ledger_conn, f"DELETE FROM {SCHEMA}.two WHERE id = 2")
@@ -1102,7 +1165,31 @@ def test_snapshot_names_a_key_column_of_hostile_names_that_jsonb_cannot_store(le
     register(ledger_conn, SCHEMA, table, key=["k"])
     with pytest.raises(EpochRefused) as refused:
         snapshot(ledger_conn, "bad")
-    assert str(refused.value) == _unstorable(SCHEMA, table, "k", NUL_MESSAGE)
+    assert str(refused.value) == _unstorable(SCHEMA, table, "k", "22P05")
+    _nothing_written(ledger_conn)
+
+
+@pytest.mark.parametrize(
+    ("type_", "expression", "bad", "code"),
+    [
+        pytest.param("int", "100 / v", "0", "22012", id="division by zero"),
+        pytest.param("text", "v::int", "'someone@example.com'", "22P02", id="text read as a number"),
+    ],
+)
+def test_snapshot_names_a_virtual_generated_column_that_fails_without_quoting_the_value(
+    ledger_conn: Any, type_: str, expression: str, bad: str, code: str
+) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        f"CREATE TABLE {SCHEMA}.two (id int PRIMARY KEY, v {type_}, g int GENERATED ALWAYS AS ({expression}) VIRTUAL)",
+        f"INSERT INTO {SCHEMA}.two (id, v) VALUES (1, {bad})",
+    )
+    register(ledger_conn, SCHEMA, "two")
+    with pytest.raises(EpochRefused) as refused:
+        snapshot(ledger_conn, "bad")
+    assert str(refused.value) == _unstorable(SCHEMA, "two", "g", code)
+    assert "someone@example.com" not in str(refused.value)
+    assert isinstance(refused.value.__cause__, DRIVER_ERRORS)
     _nothing_written(ledger_conn)
 
 

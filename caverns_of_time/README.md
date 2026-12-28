@@ -466,11 +466,15 @@ and policies with it). Not covered:
   its constructor functions); aggregates, operators, collations, text search objects and extended statistics;
 - grants, default privileges, ownership, comments, database and role settings;
 - partition keys and bounds, which tables are partitions, and inheritance;
+- a table's column order;
 - view options (`security_invoker`, `security_barrier`), rules and event triggers;
-- storage options, `UNLOGGED`, replica identity, clustering, and a column's storage, statistics and compression;
+- a table's storage options (an index's are covered by its definition), `UNLOGGED`, replica identity, clustering,
+  and a column's storage, statistics and compression;
+- the tablespace of a table or an index;
 - whether a `NOT NULL` constraint is validated or `NO INHERIT`, its name, and whether an index is valid;
 - extensions themselves, publications, foreign servers and foreign table options;
-- a schema itself: an empty one that is created or dropped shows no difference.
+- a schema itself: an empty one that is created or dropped shows no difference in `drift`, though without a baseline
+  it changes the `fingerprint()` hash.
 
 A fingerprint recorded by an earlier release holds fewer kinds
 (the last four above were added later): `compare` compares a schema the recorded document holds on the kinds that
@@ -596,8 +600,10 @@ table and the table has no `FORCE ROW LEVEL SECURITY`, because a copy would hold
 `row_security` is also set `off` in the snapshot's transaction, so PostgreSQL raises an error instead of filtering
 if a policy applies anyway. **Size:** the `pg_table_size` of the registered tables, each with its partitions and
 inheritance children at any depth, whose rows the copy reads too (a relation counts once per registered table, so a
-child registered beside its parent counts for both, as it is copied twice), is logged at INFO (`snapshot NAME: about
-N bytes in M tables`); above `max_bytes` (default 1 GiB, a positive integer, `None` for no limit; anything else is a `ChangesetError`) the snapshot is refused (`EpochRefused`).
+child registered beside its parent counts for both, as it is copied twice; a partition pending detach and another
+session's temporary child are not read, so they and what is below them are not counted), is logged at INFO
+(`snapshot NAME: about N bytes in M tables`); above `max_bytes` (default 1 GiB, a positive integer, `None` for no
+limit; anything else is a `ChangesetError`) the snapshot is refused (`EpochRefused`).
 The estimate is the tables' size on disk, not the size of the copy, which `jsonb` can make larger or smaller.
 **Key size:** the largest `epoch_row` primary-key entry a table would need (its key as stored, the schema and table
 names, the epoch, an index entry header and an alignment allowance) must fit the btree entry limit derived from the
@@ -606,11 +612,14 @@ otherwise fail with the driver's own error. The size is measured uncompressed, s
 but compressible key that an index could have stored compressed is refused too. Declare a shorter key. Checking it
 reads each table once more, streaming (it does not hold the rows). **Values:** `to_jsonb` cannot store every value a
 `json` column can hold, in the column itself or nested in an array or a composite: a `\u0000` escape, a lone surrogate
-or a number beyond `numeric`'s range. The same read finds it, and only then is each column of that table read alone
-to name the first that fails: `EpochRefused` with the table, the column and the server's primary message (correct the
-value, or unregister the table). If no column fails alone, the driver's error is raised. The `EpochRefused` is raised
-from the driver's error, whose DETAIL and CONTEXT can quote the row. The copy of a table is one statement PostgreSQL composes (hard rule 3):
-`format` quotes the schema and table names and the key as literals from a template bound as a value, never built in
+or a number beyond `numeric`'s range; and a virtual generated column whose expression fails on a row cannot be read.
+The same read finds it, and only then is each column of that table read alone to name the first that fails:
+`EpochRefused` with the table, the column and the SQLSTATE (correct the value, or unregister the table). The message
+leaves out the server's text, which can quote the value; it is in the driver's error, the `__cause__`, as are DETAIL
+and CONTEXT, which can quote the row. If no column fails alone, the driver's error is raised. A value whose JSON text
+would pass 256 MB (a `bytea` of about 128 MB, say) also raises the driver's error (`54000`). The copy of a table is one
+statement PostgreSQL composes (hard rule 3): `format` quotes the schema and table names and the key as literals from a
+template bound as a value, never built in
 Python. A value's type is not in the row: JSON holds numbers, strings, booleans, nulls, arrays and objects, so
 read a value's type from the epoch's `columns` (`Column.type`, printed by `format_type` with the search path
 pinned to `pg_catalog`, so a user type is schema-qualified). The values are printed under settings the snapshot
@@ -1140,9 +1149,10 @@ also with `--format json`):
 - `epochs.snapshot(connection, name, *, lock_timeout=5.0, max_bytes=1073741824) -> Epoch`: copies every registered table into a new epoch called *name* (a
   label-style name, unique for good). Raises `ChangesetError` for a bad name, `lock_timeout` or `max_bytes`, `CavernsError` when Caverns' lock times out, `LedgerNotInstalled` and `EpochRefused`
   (no registered table, a name taken, a registered table or key column that is gone, a table with row-level security
-  the role does not bypass, a size above `max_bytes`, a key too large for an index entry, a value `to_jsonb` cannot
-  store, a key with duplicates or nulls); a refusal writes nothing. The role needs table-level `SELECT` on each registered table: a role with
-  column-level grants only is refused (`42501`, the driver's error). Logs `snapshot NAME: about N bytes in M tables`, then `took epoch NAME at ledger version V: N rows in M tables`.
+  the role does not bypass, a size above `max_bytes`, a key too large for an index entry, a value that cannot be read
+  as jsonb, a key with duplicates or nulls); a refusal writes nothing. The role needs table-level `SELECT` on each
+  registered table: a role with column-level grants only is refused (`42501`, the driver's error). Logs `snapshot NAME:
+  about N bytes in M tables`, then `took epoch NAME at ledger version V: N rows in M tables`.
 - `epochs.catalog(connection, *, limit=None) -> list[Epoch]`: the epochs newest first, deleted ones included, at
   most *limit* (None: all) in one read-only transaction that writes nothing. Raises `ChangesetError` for a *limit*
   that is not a positive integer up to 9223372036854775807 and `LedgerNotInstalled`.
@@ -1219,13 +1229,16 @@ also with `--format json`):
   are not bounded). Neither streams.
 - An epoch stores every number exactly, but `as_of` and `diff` read it back with Python's `json`: a number printed
   with a fraction becomes a `float`, about 17 significant digits (`12345678901234567890.1` reads back as
-  `1.2345678901234567e+19`; beyond a float's range, as `inf`), one without becomes an `int`, exact at any size. `NaN`
-  and the infinities come back as strings. For exact digits, read `caverns.epoch_row` in SQL.
+  `1.2345678901234567e+19`; beyond a float's range, as `inf`), one without becomes an `int`. A whole number of more
+  than 4,300 digits is over Python's integer string limit: `as_of`, and `diff` on a changed row, raise Python's
+  `ValueError` (`sys.set_int_max_str_digits` raises the limit). `NaN` and the infinities come back as strings. For exact
+  digits, read `caverns.epoch_row` in SQL.
 - `diff` compares the stored JSON inside PostgreSQL, exactly, so two numbers that differ beyond a float's digits are
-  reported as changed with an old and a new value that print the same. It does not see what the JSON does not keep: a
-  `numeric`'s scale (`1.0` and `1.00`), the sign of a float zero, an array's lower bounds, a `json` column's spacing,
-  key order and repeated keys (the last one is kept), and an SQL null against a JSON `null`. Of a column it compares
-  the name and the type: not its order, default or constraints. A renamed column shows as one removed and one added.
+  reported as changed with an old and a new value that print the same. Numbers compare by value, so it does not see a
+  `numeric`'s scale (`1.0` and `1.00`), which the stored JSON keeps. Nor does it see what the JSON does not keep: the
+  sign of a float zero, an array's lower bounds, a `json` column's spacing, key order and repeated keys (the last one
+  is kept), and an SQL null against a JSON `null`. Of a column it compares the name and the type: not its order,
+  default or constraints. A renamed column shows as one removed and one added.
 - `ALTER TABLE ... ATTACH PARTITION` and `ALTER TABLE ... INHERIT` do not wait for a snapshot (an attach to a parent
   with a `DEFAULT` partition does): a child added while it runs is not locked with the others, and whether the epoch
   holds its rows depends on when it was added.

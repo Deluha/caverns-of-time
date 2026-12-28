@@ -29,7 +29,6 @@ from caverns_of_time._connection import (
     pin_output_settings,
     pin_search_path,
     read_only,
-    recorded_error,
     session_lock,
     set_lock_timeout,
     sqlstate,
@@ -176,14 +175,18 @@ _DATA_EXCEPTION_CLASS = "22"  # the SQLSTATE class of a value PostgreSQL cannot 
 _ENTRY_OVERHEAD = 8 + 8 + 16
 _BLOCK_SIZE_SQL = "SELECT current_setting('block_size')::int"
 # The bytes of every registered table with its partitions and inheritance children at any depth, whose rows the copy
-# reads too (`pg_inherits` lists both; a partitioned table has no storage of its own). UNION counts a relation once per
-# registered table, however many paths lead to it. `format` quotes the names.
+# reads too (`pg_inherits` lists both; a partitioned table has no storage of its own). A partition pending detach and
+# another session's temporary child are not read, so they and what is below them are left out. UNION counts a relation
+# once per registered table, however many paths lead to it. `format` quotes the names.
 _ESTIMATE_SQL = """
 WITH RECURSIVE copied (position, relid) AS (
     SELECT t.position, format('%%I.%%I', t.schema_name, t.table_name)::regclass::oid
     FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY AS t (schema_name, table_name, position)
     UNION
-    SELECT c.position, i.inhrelid FROM copied c JOIN pg_inherits i ON i.inhparent = c.relid
+    SELECT c.position, i.inhrelid FROM copied c
+    JOIN pg_inherits i ON i.inhparent = c.relid
+    JOIN pg_class k ON k.oid = i.inhrelid
+    WHERE NOT i.inhdetachpending AND NOT pg_is_other_temp_schema(k.relnamespace)
 )
 SELECT coalesce(sum(pg_table_size(relid)), 0)::bigint FROM copied
 """
@@ -609,15 +612,16 @@ def _refuse_unstorable(
 ) -> NoReturn:
     """Refuse, naming the first column that fails alone, the table whose read raised *failure*; else raise *failure*.
 
-    The message holds the server's primary message only: DETAIL and CONTEXT may quote the row.
+    The read fails on a value `to_jsonb` cannot store, or on a virtual generated column whose expression fails. The
+    message holds the SQLSTATE only, because the server's text can quote the value.
     """
     for column in columns:
         params = (_COLUMN_READ_TEMPLATE, schema, table, column.name)
         error = _try_composed(cursor, _COMPOSE_COLUMN_READ_SQL, params)
         if isinstance(error, Exception):
             raise EpochRefused(
-                f"column {column.name!r} of {schema}.{table} has a value that to_jsonb cannot store "
-                f"({recorded_error(error)}): correct the value, or unregister the table"
+                f"column {column.name!r} of {schema}.{table} has a value that cannot be read as jsonb "
+                f"(SQLSTATE {sqlstate(error)}): correct the value, or unregister the table"
             ) from failure
     raise failure
 
@@ -708,9 +712,9 @@ def snapshot(
     *name*, `LedgerNotInstalled` before `install()` and `EpochRefused` for a name that is taken (a deleted epoch's
     too), no registered table, a registered table or key column that no longer exists, a table with row-level security
     the current role does not bypass (it owns the table without `FORCE`, has `BYPASSRLS` or is a superuser), a key
-    with duplicates or nulls, a key too large for an index entry and a value `to_jsonb` cannot store (in `json`, a
-    `\\u0000` or a lone surrogate; the table and column are named). Nulls and duplicates are found by the copy, every
-    other refusal before any row is copied.
+    with duplicates or nulls, a key too large for an index entry and a value that cannot be read as jsonb (in `json`,
+    a `\\u0000` or a lone surrogate; a virtual generated column whose expression fails; the table and column are
+    named). Nulls and duplicates are found by the copy, every other refusal before any row is copied.
 
     *max_bytes* (None: no limit; else a positive integer) bounds the estimate of the registered tables' size
     (`pg_table_size`, partitions and inheritance children included, logged at INFO): a larger one raises
