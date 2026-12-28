@@ -439,9 +439,8 @@ def _replay(
 
     A row in *run_ends* ends a run, the skipped rows included: the CLI gives each run a session of its own and the
     replay assumes that, so the settings a step of this one changed are set back to *before*, in a transaction of
-    their own. `TimewalkFailed` from the
-    database's error at the first failure, naming the row; the earlier steps stay committed, and the session keeps
-    what they set.
+    their own. `TimewalkFailed` from the database's error at the first failure, naming the row; the earlier steps
+    stay committed, and the session keeps what they set.
     """
     steps = {replayed.entry.version: (replayed, step) for replayed, step in planned}
     ran = False  # whether a step ran since the settings were last put back

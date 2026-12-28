@@ -49,19 +49,19 @@ is merged. Kick-off prompt: "Implement Phase N of `ROADMAP.md` following its Run
 
 Each item was decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify.
 
-- P7, snapshot locks: `LOCK TABLE` needs table-level `SELECT` on each registered table, so a role with column-level
+- Snapshot locks: `LOCK TABLE` needs table-level `SELECT` on each registered table, so a role with column-level
   grants only, which v0.1.0 accepted, is now refused: an exception to the patch rule (a patch refuses what the previous
   release accepted only where the old result contradicts the documentation or could never work).
-- P7, snapshot locks: a schema rename and most `ATTACH PARTITION` do not wait for a snapshot; documented as
+- Snapshot locks: a schema rename and most `ATTACH PARTITION` do not wait for a snapshot; documented as
   limitations, no new refusal.
-- P9, rebuild settings: the session user and role are put back between runs, with the settings.
-- P9, rebuild settings: the reset assumes one session per run, as the CLI gives. A history of runs applied on one
+- Rebuild settings: the session user and role are put back between runs, with the settings.
+- Rebuild settings: the reset assumes one session per run, as the CLI gives. A history of runs applied on one
   connection, where a later run relied on an earlier run's `SET`, rebuilds differently unless the value is set on the
   scratch session first.
-- Phase 10: `COPY ... TO STDOUT` in a step is refused too, like `COPY ... FROM STDIN`.
-- Phase 12, baseline dump: besides `COMMIT`, a dump with `END`, `ROLLBACK`, `ABORT` or `PREPARE TRANSACTION` is refused
+- Steps: `COPY ... TO STDOUT` in a step is refused too, like `COPY ... FROM STDIN`.
+- Baseline dump: besides `COMMIT`, a dump with `END`, `ROLLBACK`, `ABORT` or `PREPARE TRANSACTION` is refused
   when it is loaded.
-- Phase 12, baseline dump: a dump v0.1.0 already stored cannot be replaced, so `timewalk` restores it as before
+- Baseline dump: a dump v0.1.0 already stored cannot be replaced, so `timewalk` restores it as before
   (documented).
 
 Open question for the owner: `README.md`, "Stability", says a patch release never breaks the public surface, while the

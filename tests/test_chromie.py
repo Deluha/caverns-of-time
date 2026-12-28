@@ -165,6 +165,39 @@ def test_interactive_follows_stdin_being_a_terminal(monkeypatch: pytest.MonkeyPa
     assert console.interactive() is False
 
 
+def _no_stdin(kind: str) -> io.StringIO | None:
+    """What `sys.stdin` is after `<&-` (None), or a stdin object the caller closed."""
+    if kind == "closed by the shell":
+        return None
+    closed = io.StringIO("y\n")
+    closed.close()
+    return closed
+
+
+@pytest.mark.parametrize("kind", ["closed by the shell", "closed object"])
+def test_without_a_stdin_nobody_can_be_asked(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "stdin", _no_stdin(kind))
+    assert console.interactive() is False
+    assert console.confirm("Go on?") is False
+
+
+@pytest.mark.parametrize("kind", ["closed by the shell", "closed object"])
+def test_baseline_without_a_stdin_needs_yes(
+    kind: str,
+    ledger_conn: Any,
+    db_dsn: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    nozdormu.install(ledger_conn)
+    ledger_conn.commit()
+    monkeypatch.setattr(sys, "stdin", _no_stdin(kind))
+    code, _, err = _run(capsys, "baseline", str(_changeset_directory(tmp_path)), "--dsn", db_dsn)
+    assert code == chromie.EXIT_USAGE
+    assert err == "❌ baseline needs --yes when not run interactively\n"
+
+
 # --- log and status ------------------------------------------------------------------------
 
 STEP_FILES = {
@@ -585,7 +618,7 @@ def test_status_of_a_missing_directory_is_a_usage_error(
     nozdormu.install(ledger_conn)
     code, out, err = _run(capsys, "status", str(tmp_path / "missing"), "--dsn", db_dsn)
     assert (code, out) == (chromie.EXIT_USAGE, "")
-    assert "missing" in err
+    assert "missing' is not a directory" in err
 
 
 def test_status_without_an_installed_ledger_is_a_usage_error(
@@ -2309,6 +2342,93 @@ def test_an_ordinary_connection_failure_keeps_the_drivers_message(dsn: str, caps
     assert "127.0.0.1" in err and "malformed" not in err and "cret" not in err
 
 
+# --- an argument mistake never quotes a connection string ----------------------------------
+
+_URI, _URI_SECRETS = MISREAD_DSNS[0]
+_PAIRS = ("host=h", "user=u", "password=s3cret")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("--dsn", _URI, "log"),
+        (f"--dsn={_URI}", "log"),
+        ("log", _URI),
+        ("log", "--dns", _URI),
+        ("log", "--scratch-dsn", _URI),
+        ("log", "--limit", _URI),
+        ("log", "--dsn", *_PAIRS),
+        ("--dsn", "PASSWORD=s3cret", "host=h", "log"),
+        ("log", "--dsn", "host=h", "Password", "=", "s3cret"),
+        ("log", "--password", "s3cret"),
+        ("log", "--dsn", "host=h", "password:s3cret"),
+        ("status", _URI),
+        ("status", "--dsn", "host=h", "password=s3cret"),
+        ("drift", _URI),
+        ("apply", _URI),
+        ("baseline", _URI),
+        ("baseline", "steps", "--dump", _URI),
+        ("timewalk", "3", "--changeset", _URI),
+    ],
+)
+def test_an_argument_mistake_never_quotes_a_connection_string(
+    argv: tuple[str, ...], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        chromie.main(list(argv))
+    captured = capsys.readouterr()
+    assert (stopped.value.code, captured.out) == (chromie.EXIT_USAGE, "")
+    _assert_not_quoted(captured.err, _URI, ("s3cret", *_URI_SECRETS))
+    assert captured.err.startswith("usage: chromie")
+    assert "may hold a connection string" in captured.err and "CAVERNS_DSN" in captured.err
+
+
+def test_an_unquoted_dsn_before_the_command_does_not_print_its_password(capsys: pytest.CaptureFixture[str]) -> None:
+    # argparse quotes only the first word here, so its own message stays.
+    with pytest.raises(SystemExit) as stopped:
+        chromie.main(["--dsn", *_PAIRS, "log"])
+    captured = capsys.readouterr()
+    assert stopped.value.code == chromie.EXIT_USAGE
+    _assert_not_quoted(captured.out + captured.err, " ".join(_PAIRS), ("s3cret",))
+
+
+@pytest.mark.parametrize("name", ["password notes", "password=x"])
+def test_an_existing_path_that_looks_like_a_connection_string_is_accepted(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / name).mkdir()
+    args = chromie.build_parser().parse_args(["baseline", name, "--dump", name])
+    assert (args.directory, args.dump) == (name, Path(name))
+
+
+@pytest.mark.parametrize("name", ["password=x", "password=" + "x" * 5000, "password=\0"])
+def test_a_missing_path_that_looks_like_a_connection_string_is_refused(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit):
+        chromie.build_parser().parse_args(["status", name])
+    assert "may hold a connection string" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (("log", "--nope"), "unrecognized arguments: --nope"),
+        (("log", "--limit", "password"), "argument --limit: 'password' is not an integer"),
+        (("no-such-command",), "invalid choice: 'no-such-command'"),
+    ],
+)
+def test_an_ordinary_argument_mistake_keeps_argparses_message(
+    argv: tuple[str, ...], message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        chromie.main(list(argv))
+    assert stopped.value.code == chromie.EXIT_USAGE
+    assert message in capsys.readouterr().err
+
+
 # --- output that cannot be written ---------------------------------------------------------
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -2648,3 +2768,16 @@ def test_a_lost_stream_that_keeps_failing_does_not_change_the_exit_code(monkeypa
         assert raised.value.code == 0
     finally:
         raw.gone = False  # so that closing the stream does not fail
+
+
+@pytest.mark.parametrize(("descriptor", "argv"), [(1, "['--version']"), (2, "['log']")], ids=["stdout", "stderr"])
+def test_a_descriptor_the_caller_closed_does_not_break_the_exit_code(descriptor: int, argv: str) -> None:
+    # `os.open` reuses the closed number for the null device, which must then stay open for the flush at shutdown.
+    # A stdout with an error handler of the user's own is not reconfigured, so its write is what fails.
+    code = (
+        f"import os, sys; from caverns_of_time import chromie; os.close({descriptor}); sys.exit(chromie.main({argv}))"
+    )
+    environ = {**os.environ, chromie.ENV_DSN: "", "PYTHONIOENCODING": "utf-8:replace", "PYTHONUNBUFFERED": ""}
+    run = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, env=environ, capture_output=True, timeout=60)
+    assert run.returncode == chromie.EXIT_USAGE
+    assert b"Exception ignored" not in run.stderr

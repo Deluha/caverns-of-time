@@ -11,13 +11,18 @@ To upgrade, replace the package on every runner together; `install()` has no new
 ### Phase 12 — CLI, Timewalking and release
 
 - When a connection fails and `--dsn`, `--scratch-dsn`, `CAVERNS_DSN` or `CAVERNS_SCRATCH_DSN` looks malformed,
-  `chromie` prints a fixed message instead of the driver's, which could quote the password. Not every misreading is
-  detected: see `caverns_of_time/README.md`.
+  `chromie` prints a fixed message instead of the driver's, which could quote the password. A `/`, `,`, `|` or space
+  in the user name counts as malformed. Not every misreading is detected: see `caverns_of_time/README.md`.
+- A mistake in the arguments (`chromie --dsn URI log`, the flag before the command) no longer prints most connection
+  strings: a fixed message says to pass `--dsn` after the command, or to set `CAVERNS_DSN`. Not all are caught: see
+  `caverns_of_time/README.md`. A directory or `--dump` argument that looks like one, and is no existing path, gets the
+  fixed message too.
+- With stdin closed (`<&-`), a command that would ask now refuses as any unattended run does (needs `--yes`, exit 2).
 - A stdout encoding without the icons (a non-UTF-8 terminal or redirect) or a closed pipe (`chromie log | head -1`) no
   longer stops a command or turns its exit code into 2 or 120. `chromie show` still writes nothing and exits 2 when
   stdout cannot encode the SQL, and now says what to set. An error handler you chose (`PYTHONIOENCODING`) is kept.
 - Output that cannot be written (a full disk) exits 2 when it is stdout; on stderr it is dropped and the command keeps
-  its exit code.
+  its exit code. That exit 2 does not mean nothing was done: the work may already be committed, so check `chromie log`.
 - `chromie baseline --dry-run` now loads the `--dump` file. **Upgrade:** a dry run with a missing or unusable dump,
   which exited 0, now exits 2 with the real run's message.
 - `timewalk` no longer lets a session setting of one run (`SET search_path`, `SET ROLE`, ...) reach the next: after each

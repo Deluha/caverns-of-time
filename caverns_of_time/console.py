@@ -41,6 +41,11 @@ _lost: WeakSet[TextIO] = WeakSet()  # streams that failed a write
 _escaping: WeakSet[TextIO] = WeakSet()  # streams whose error handler `guarded_output` switched to escaping
 
 
+def _present(stream: TextIO | None) -> TextIO | None:
+    """*stream*, or None when there is none (the shell closed it, `>&-` or `<&-`) or it is closed."""
+    return None if getattr(stream, "closed", False) else stream
+
+
 def _write(stream: TextIO | None, value: str, *, flush: bool = False) -> bool:
     """Write *value* to *stream*; False when nobody can read it (no stream, a closed or a lost one).
 
@@ -48,7 +53,8 @@ def _write(stream: TextIO | None, value: str, *, flush: bool = False) -> bool:
     module's "Note on SIGPIPE"), so that the flush at shutdown is silent. The failure is raised only for stdout and
     only when it is not a reader that is gone (`ConnectionError`).
     """
-    if stream is None or getattr(stream, "closed", False) or stream in _lost:  # None: the shell closed it (`>&-`)
+    stream = _present(stream)
+    if stream is None or stream in _lost:
         return False
     try:
         stream.write(value)
@@ -70,7 +76,8 @@ def _lose(stream: TextIO) -> None:
         return
     null = os.open(os.devnull, os.O_WRONLY)
     os.dup2(null, descriptor)
-    os.close(null)
+    if null != descriptor:  # equal when the caller had closed it: `os.open` reused the number
+        os.close(null)
 
 
 def _line(stream: TextIO | None, message: str) -> None:
@@ -150,19 +157,21 @@ def error(message: str) -> None:
 
 
 def interactive() -> bool:
-    """Whether stdin is a terminal, so a person can be asked."""
-    return sys.stdin.isatty()
+    """Whether stdin is a terminal, so a person can be asked; False without a stdin."""
+    stdin = _present(sys.stdin)
+    return stdin is not None and stdin.isatty()
 
 
 def confirm(question: str) -> bool:
     """Ask *question* on stderr and read one line from stdin; true only for `y` or `yes` (any case), else false.
 
-    End of input (no line), Ctrl-C and a question nobody can see (stderr closed) are refusals.
+    No stdin, end of input (no line), Ctrl-C and a question nobody can see (stderr closed) are refusals.
     """
-    if not _write(sys.stderr, f"{question} [y/N] ", flush=True):
+    stdin = _present(sys.stdin)
+    if stdin is None or not _write(sys.stderr, f"{question} [y/N] ", flush=True):
         return False
     try:
-        answer = sys.stdin.readline()
+        answer = stdin.readline()
     except KeyboardInterrupt:
         _line(sys.stderr, "")  # the answer's line was never ended
         return False

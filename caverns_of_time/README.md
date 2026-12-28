@@ -819,20 +819,30 @@ command exists to report, 2 a usage or environment error (bad arguments, no conn
 Caverns error); any other error, a driver or OS one included, is also exit 2, never a finding. When a connection fails
 and the driver's message may quote a misread connection string, a fixed message replaces it: libpq cannot parse the
 string or it holds a byte that is not UTF-8, an option other than `password` and `options` contains `=`, `@`, `;`, `&`
-or `://` (in `user`, which may be an email address, `:` counts and `@` does not), a URI has a raw `@` after a `/` or
-more than one, or a port is not a number up to 65535. Percent-encode special characters in a URI's user name or
-password, and quote a value with spaces in the key=value form. Not every misreading is detected:
-`postgresql://u:1234,s3cret/db`, or a password that itself contains ` key=` or `&key=` and so lands in another option,
-can still be quoted. A reader that is gone, a closed stream and stdout's encoding never decide the outcome: a
-character the encoding lacks (an icon, say) is written as a backslash escape unless you chose another error handler
+or `://` (in `user`, which may be an email address, `@` does not count, while `:`, `/`, `,`, `|` and a space do), a URI
+has a raw `@` after a `/` or more than one, or a port is not a number up to 65535. Percent-encode special characters in
+a URI's user name or password, and quote a value with spaces in the key=value form. Not every misreading is detected:
+`postgresql://u:1234,s3cret/db`, a password that itself contains ` key=` or `&key=` and so lands in another option, or
+one that lands in `dbname` or `host` without such a sign (a pgpass line, `h:1:db:u:PW`, given as the host), can still be
+quoted. A legitimate user name that holds one of the signs listed for `user` (`svc/host@REALM`) gets the fixed message
+too when the connection fails. An argument mistake (an unquoted value, an unknown flag) is reported in argparse's words,
+except when they hold `://` or `password` followed by `=`, `:` or a space: a fixed message then replaces them, so pass
+the connection string after the command as one quoted `--dsn` value, or in `CAVERNS_DSN`. The same signs in a directory
+or `--dump` argument are a usage error before connecting when no such path exists. Only what a message would hold is
+examined, so these are still printed: the rest of an unquoted password with a space (`--dsn password=my s3cret`), a
+password under another spelling (`-W PW`, `pwd=PW`, a URI without `://`) and a connection string given as a name
+(an epoch, changeset, step label, schema or table).
+A reader that is gone, a closed stream and stdout's encoding never decide the outcome: a character the encoding lacks
+(an icon, say) is written as a backslash escape unless you chose another error handler
 (`PYTHONIOENCODING=ascii:replace`); the one exception is `show`, whose output is data. Once the reader of a pipe is
 gone, or when the stream is closed, the command carries on silently and keeps its own exit code (a confirmation whose
-question cannot be written is answered no). Output that cannot be written for another reason (a full disk) exits 2
-when it is stdout, and is dropped when it is stderr. With stdout unbuffered (`PYTHONUNBUFFERED`), `--help` and
-`--version` are not covered: they exit 0 on a full disk. Every command only reads (`timewalk` writes the scratch
-database alone, `show` nothing) except `install`, which writes the ledger without asking, `apply`, which writes the
-ledger and runs a changeset's SQL after asking, `baseline`, which writes the ledger and runs nothing after asking, and
-`delete-epoch`, which deletes epochs' rows and asks first.
+question cannot be written is answered no). Output that cannot be written for another reason (a full disk) exits 2 when
+it is stdout, and is dropped when it is stderr. That exit 2 does not mean nothing was done: the command's work may
+already be committed (`apply` with a buffered stdout), so check `chromie log`. With stdout unbuffered
+(`PYTHONUNBUFFERED`), `--help` and `--version` are not covered: they exit 0 on a full disk. Every command only reads
+(`timewalk` writes the scratch database alone, `show` nothing) except `install`, which writes the ledger without asking,
+`apply`, which writes the ledger and runs a changeset's SQL after asking, `baseline`, which writes the ledger and runs
+nothing after asking, and `delete-epoch`, which deletes epochs' rows and asks first.
 
 `chromie install` creates or updates the ledger by applying Caverns' own changeset (`nozdormu.install`): it writes
 one ledger row per own step not yet applied, takes no argument beyond `--dsn` and `--format`, and asks nothing. It
@@ -989,14 +999,14 @@ EPOCH  NAME    LEDGER  TAKEN_AT (UTC)       BY        TABLES  ROWS  DELETED (UTC
 `chromie delete-epoch EPOCH [EPOCH ...] [--dry-run] [--yes]` deletes the named epochs and their rows (`epochs.delete`;
 the catalog rows and the names stay). An epoch that is unknown or already deleted is a usage error and nothing is
 deleted: the plan, for `--dry-run` and the confirmation alike, comes from `epochs.delete(..., dry_run=True)`, so the
-error is the library's. Without `--yes` it asks on stderr, `Delete 2 epochs (run-42, run-40) and their 1216 rows? [y/N]`, and
-only `y` or `yes` goes on: any other answer, the end of input or Ctrl-C prints `ℹ️ Aborted — no changes were made.` and exits 0; when stdin is
-not a terminal it refuses without `--yes` (exit 2), so an unattended run must pass `--yes`. `--dry-run` deletes
-nothing and asks nothing: it prints one line per epoch, newest first, and `ℹ️ Dry run — nothing deleted.`. A deletion prints one
-`✅ Deleted epoch NAME (N rows in M tables).` line per epoch, newest first. `--format json` prints `"epochs"`, the list of epochs
-in the shape of `chromie epochs` (those that would be deleted with `--dry-run`, with `deleted_at` null; those deleted
-otherwise, with `deleted_at` set) and no status lines. Exit 0; 2 for an unknown or an already deleted epoch, no
-confirmation possible, a ledger that is not installed:
+error is the library's. Without `--yes` it asks on stderr, `Delete 2 epochs (run-42, run-40) and their 1216 rows?
+[y/N]`, and only `y` or `yes` goes on: any other answer, the end of input or Ctrl-C prints `ℹ️ Aborted — no changes were
+made.` and exits 0; when stdin is not a terminal (or is closed, `<&-`) it refuses without `--yes` (exit 2), so an
+unattended run must pass `--yes`. `--dry-run` deletes nothing and asks nothing: it prints one line per epoch, newest
+first, and `ℹ️ Dry run — nothing deleted.`. A deletion prints one `✅ Deleted epoch NAME (N rows in M tables).` line per
+epoch, newest first. `--format json` prints `"epochs"`, the list of epochs in the shape of `chromie epochs` (those that
+would be deleted with `--dry-run`, with `deleted_at` null; those deleted otherwise, with `deleted_at` set) and no status
+lines. Exit 0; 2 for an unknown or an already deleted epoch, no confirmation possible, a ledger that is not installed:
 
 ```text
 ℹ️ Would delete epoch run-40 (12 rows in 1 table, taken 2026-11-20 17:06:45 UTC).
