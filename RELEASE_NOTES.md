@@ -4,6 +4,28 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
 
 ## v0.1.1 — in development
 
+### Phase 11 — Epochs and drift reads
+
+- `snapshot` now locks every registered table (`ACCESS SHARE`) before its first read, so a `TRUNCATE`, a table rename
+  or a column drop committed by another session during a snapshot can no longer leave a table empty, mixed or failing in
+  the epoch. **Upgrade:** a schema change on any registered table that needs `ACCESS EXCLUSIVE` (most `ALTER TABLE`
+  forms, a table rename, `DROP TABLE`, `TRUNCATE`) now waits from the start of a snapshot to its end (and later
+  queries on that table queue behind it), and a role needs table-level `SELECT` on each registered table: a role with
+  column-level grants only, which v0.1.0 accepted, is now refused (`42501`).
+- `as_of`, `diff`, the fingerprint, `drift` and `apply`'s drift check each read one consistent view (REPEATABLE READ),
+  so a change committed by another session during the read no longer mixes two states (the package README,
+  "Infinite, the fingerprint", states what catalog functions can still show).
+- `snapshot`'s `max_bytes` estimate now counts inheritance children at any depth, whose rows the snapshot copies (not
+  a partition pending detach or another session's temporary child, which it does not read).
+  **Upgrade:** a snapshot of a parent with large inheritance children that passed in v0.1.0 may now be refused: raise
+  `max_bytes`.
+- A `json` value that `to_jsonb` cannot store (a `\u0000` escape, a lone surrogate, a number beyond `numeric`'s
+  range), or a virtual generated column whose expression fails, now makes `snapshot` raise `EpochRefused` naming the
+  table, column and SQLSTATE, not the driver's error; nothing is written, as before. **Upgrade:** code that caught the
+  driver's error must catch `EpochRefused` (the error is its `__cause__`).
+- The package README now documents how numbers read back from an epoch, what `diff` does not see, the memory `as_of`
+  and `diff` take, what the fingerprint does not cover and a `TRUNCATE` or rewrite during `drift` or `preflight`.
+
 ### Phase 10 — Ledger and concurrency
 
 - `install` now refuses, with nothing written, a `caverns.ledger` whose append-only triggers are missing, disabled or

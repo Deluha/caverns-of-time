@@ -237,8 +237,9 @@ lost connection, say) stores none, and the next `drift` shows those steps' chang
 until the next fingerprint.
 Before its first step, and only when the run has a step to write (after the guard, so a run that writes nothing is
 never checked), `apply` compares the live database with the latest recorded fingerprint (the watched schemas plus
-those the fingerprint covers, as `drift` does) in a read-only transaction; it says nothing and records nothing when no
-fingerprint is recorded or nothing differs. What `apply` does with a difference is the `on_drift` argument:
+those the fingerprint covers, as `drift` does) in one read-only REPEATABLE READ transaction; it says nothing and records
+nothing when no fingerprint is recorded or nothing differs. What `apply` does with a difference is the `on_drift`
+argument:
 
 | `on_drift` | Effect |
 |---|---|
@@ -425,13 +426,23 @@ a runner role needs `SELECT, INSERT` on `caverns.schema_dump` (the grants above)
 (below) and `record_dump` attaches a dump to a baseline taken without one; nothing else reads it: query it.
 
 **Infinite, the fingerprint.** `infinite.fingerprint(connection, *, schemas=None)` reads the shape of a
-database's schemas from the system catalogs, in one read-only transaction that writes nothing and is always
-rolled back, with `search_path` pinned to `pg_catalog` so that type, default and definition texts print the same
-whatever the session's path, and with the settings that shape how a catalog prints a definition pinned for the
+database's schemas from the system catalogs, in one read-only REPEATABLE READ transaction that writes nothing and
+is always rolled back, with `search_path` pinned to `pg_catalog` so that type, default and definition texts print the
+same whatever the session's path, and with the settings that shape how a catalog prints a definition pinned for the
 transaction (the caller's session is untouched): `TimeZone` `UTC`, `IntervalStyle` `postgres`, `extra_float_digits` 1,
 `bytea_output` `hex`, `DateStyle` `ISO, MDY`, `lc_monetary` `C`, `quote_all_identifiers` `off` and
-`standard_conforming_strings` `on`. A hash does not depend on the session that took it, and a hash recorded under default
-settings is unchanged. The document is keyed by schema, then by kind, then by object name; every schema
+`standard_conforming_strings` `on`. A hash does not depend on the session that took it, and a hash recorded under
+default settings is unchanged.
+
+*One consistent view.* The rows that the fingerprint, `drift` and `apply`'s drift check select, the catalogs'
+included, come from one snapshot, so another session's commit does not mix two states. Two limits. PostgreSQL's catalog functions
+(`pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_viewdef`, `format_type`, `to_regclass` and their like) follow the
+newest catalogs, not the snapshot: a schema change that commits during the read can still show in a name or a
+definition, leave a definition empty, or fail the read with the driver's error. And a fingerprint captured inside a
+write transaction (`apply`'s run, `baseline`) stays READ COMMITTED: that transaction has already taken the advisory
+lock or run the step.
+
+The document is keyed by schema, then by kind, then by object name; every schema
 named appears with all ten kinds, empty when it holds none, so an empty or dropped schema is visible:
 
 | Kind | Key | Value |
@@ -448,8 +459,24 @@ named appears with all ten kinds, empty when it holds none, so an empty or dropp
 | `enum` | `<type>` | the type's labels, in sort order (a list) |
 
 An object that belongs to an extension is left out (an extension's table takes its indexes, constraints, triggers
-and policies with it). Not covered: sequences, types other than enums, grants, ownership, comments, extensions
-themselves, storage options and publications. A fingerprint recorded by an earlier release holds fewer kinds
+and policies with it). Not covered:
+
+- data: rows, sequence values and a materialized view's contents;
+- sequences; types other than enums (domains and their constraints, composite types; a new range type shows only by
+  its constructor functions); aggregates, operators, collations, text search objects and extended statistics;
+- grants, default privileges, ownership, comments, database and role settings;
+- partition keys and bounds, which tables are partitions, and inheritance;
+- a table's column order;
+- view options (`security_invoker`, `security_barrier`), rules and event triggers;
+- a table's storage options (an index's are covered by its definition), `UNLOGGED`, replica identity, clustering,
+  and a column's storage, statistics and compression;
+- the tablespace of a table or an index;
+- whether a `NOT NULL` constraint is validated or `NO INHERIT`, its name, and whether an index is valid;
+- extensions themselves, publications, foreign servers and foreign table options;
+- a schema itself: an empty one that is created or dropped shows no difference in `drift`, though without a baseline
+  it changes the `fingerprint()` hash.
+
+A fingerprint recorded by an earlier release holds fewer kinds
 (the last four above were added later): `compare` compares a schema the recorded document holds on the kinds that
 entry holds, so such a fingerprint reports no drift for the newer kinds, and the next fingerprint recorded covers all
 ten; a schema the recorded document lacks is compared on every kind. The hash is the
@@ -468,18 +495,20 @@ the latest fingerprint (below), so a schema dropped since shows as removed, with
 **Infinite, drift.** `infinite.drift(connection, changeset=None, *, schemas=None)` compares the live schemas with
 the latest row of `caverns.fingerprint` and writes nothing. It reads in read-only transactions: with a
 `changeset`, `preflight` runs first in its own, then one transaction reads the fingerprint, runs the checks and
-reads the catalogs. The reference is always the latest fingerprint, whatever baseline it came from. The compared
-schemas are the watched schemas plus those of the latest fingerprint, narrowed by `schemas` (one that is in
-neither is a `ChangesetError`; a dropped one is accepted and shows its objects as removed); the
-recorded document is restricted to them and the live document of them is read. Each object only in the live
-one is `added`, only in the recorded one `removed`, and in both with another value `changed`, one
-`Difference(kind, name, change)` each, sorted by schema, kind and key; `name` is `<schema>.<key>`, for example
-`public.users.nickname` or `public.touch_updated()`. A watched schema the fingerprint lacks (created since)
-shows all its objects as added; a dropped one, as removed, with or without a baseline. With a `changeset`, a step the ledger records as
-`applied` whose check is now false is a disagreement between the ledger and the database, returned as its
-`StepStatus`; a step without a check, or `unknown`, never is. The checks run before the catalogs are read, with
-the session's `search_path`. `drift` takes no lock, and a run records its fingerprint at its last row: during another
-runner's `apply`, the changes of the steps already committed show as drift.
+reads the catalogs, in REPEATABLE READ (one consistent view, above). The reference is always the latest fingerprint,
+whatever baseline it came from. The compared schemas are the watched schemas plus those of the latest fingerprint,
+narrowed by `schemas` (one that is in neither is a `ChangesetError`; a dropped one is accepted and shows its objects as
+removed); the recorded document is restricted to them and the live document of them is read. Each object only in the
+live one is `added`, only in the recorded one `removed`, and in both with another value `changed`, one `Difference(kind,
+name, change)` each, sorted by schema, kind and key; `name` is `<schema>.<key>`, for example `public.users.nickname` or
+`public.touch_updated()`. A watched schema the fingerprint lacks (created since) shows all its objects as added; a
+dropped one, as removed, with or without a baseline. With a `changeset`, a step the ledger records as `applied` whose
+check is now false is a disagreement between the ledger and the database, returned as its `StepStatus`; a step without a
+check, or `unknown`, never is. The checks run before the catalogs are read, with the session's `search_path`. `drift`
+takes no lock, and a run records its fingerprint at its last row: during another runner's `apply`, the changes of the
+steps already committed show as drift. Under PostgreSQL's MVCC rules, a `TRUNCATE` or a table rewrite that another
+session commits after the read started can make that table look empty to a step's check in `drift` and `preflight`, so
+the check's answer can be wrong for that call.
 
 **The fingerprint table.** `caverns.fingerprint`, created by the own step `fingerprint`, holds one row per
 apply run that writes ledger rows and per baseline:
@@ -551,29 +580,46 @@ already taken keep the table's rows. The registry is mutable configuration, so i
 `caverns.epoch` (the name, the latest ledger version, the time, the user, the Caverns version), a row of
 `epoch_source` per table (its key, its `columns` as a JSON list of name and type in column order, its row count) and
 a row of `epoch_row` per source row (the key as a JSON object of the key columns' values, the row as `to_jsonb`
-of it). It takes Caverns' advisory lock at session level and commits, then opens a REPEATABLE READ transaction, so
-the snapshot is taken after the lock is held (a lock statement inside that transaction would take the snapshot
-before the lock is held) and all tables are read in one consistent view; the lock is released when the call ends. The epoch name
+of it). It takes Caverns' advisory lock at session level and commits, reads the registry in a short read-only
+transaction, then opens a REPEATABLE READ transaction that first locks every registered table `ACCESS SHARE`
+(`LOCK TABLE`, ordered by schema and table; partitions and inheritance children with their parent) and only then
+reads. The transaction's snapshot is taken by its first ordinary statement (`SET TRANSACTION`, `SET LOCAL` and
+`LOCK TABLE` take none), so it is taken after every lock is held and all tables are read in one consistent view: a
+`TRUNCATE`, a table rename or a column drop that commits before the lock is granted is what the epoch holds, and one
+that comes later waits until the snapshot ends. A role needs `SELECT` on each registered table as a whole (and
+`USAGE` on its schema): a role with column-level grants only is refused (`42501`). The advisory lock is released when
+the call ends. The epoch name
 follows the label rules and is unique for good: a deleted epoch keeps its name. A refusal rolls everything back,
 so nothing is written: no registered table, a name taken, a registered table or key column that no longer exists,
 a key with duplicates or with nulls (nulls are checked first, so two rows with a null key report nulls, not duplicates;
-only a key column's own null counts: an array key holding a null element is a valid key). Three more refusals come
+only a key column's own null counts: an array key holding a null element is a valid key). Four more refusals come
 before any row is copied, after every registered table and key column is found (the epoch's catalog row is
 inserted first and rolled back with the rest). **Row-level security:** a table with row-level security is refused
 (`EpochRefused`, naming the table and the role) unless the current role is a superuser, has `BYPASSRLS`, or owns the
 table and the table has no `FORCE ROW LEVEL SECURITY`, because a copy would hold only the rows the role can see;
 `row_security` is also set `off` in the snapshot's transaction, so PostgreSQL raises an error instead of filtering
-if a policy applies anyway. **Size:** the `pg_table_size` of the registered tables (a partitioned table counts its
-partitions) is logged at INFO (`snapshot NAME: about N bytes in M tables`); above `max_bytes` (default 1 GiB, a
-positive integer, `None` for no limit; anything else is a `ChangesetError`) the snapshot is refused (`EpochRefused`).
+if a policy applies anyway. **Size:** the `pg_table_size` of the registered tables, each with its partitions and
+inheritance children at any depth, whose rows the copy reads too (a relation counts once per registered table, so a
+child registered beside its parent counts for both, as it is copied twice; a partition pending detach and another
+session's temporary child are not read, so they and what is below them are not counted), is logged at INFO
+(`snapshot NAME: about N bytes in M tables`); above `max_bytes` (default 1 GiB, a positive integer, `None` for no
+limit; anything else is a `ChangesetError`) the snapshot is refused (`EpochRefused`).
 The estimate is the tables' size on disk, not the size of the copy, which `jsonb` can make larger or smaller.
 **Key size:** the largest `epoch_row` primary-key entry a table would need (its key as stored, the schema and table
 names, the epoch, an index entry header and an alignment allowance) must fit the btree entry limit derived from the
 server's `block_size` (2,704 bytes on 8 kB pages); a longer key is refused with the table named, where the copy would
 otherwise fail with the driver's own error. The size is measured uncompressed, so the check is conservative: a long
 but compressible key that an index could have stored compressed is refused too. Declare a shorter key. Checking it
-reads each table once more, streaming (it does not hold the rows). The copy of a table is one statement PostgreSQL composes (hard rule 3):
-`format` quotes the schema and table names and the key as literals from a template bound as a value, never built in
+reads each table once more, streaming (it does not hold the rows). **Values:** `to_jsonb` cannot store every value a
+`json` column can hold, in the column itself or nested in an array or a composite: a `\u0000` escape, a lone surrogate
+or a number beyond `numeric`'s range; and a virtual generated column whose expression fails on a row cannot be read.
+The same read finds it, and only then is each column of that table read alone to name the first that fails:
+`EpochRefused` with the table, the column and the SQLSTATE (correct the value, or unregister the table). The message
+leaves out the server's text, which can quote the value; it is in the driver's error, the `__cause__`, as are DETAIL
+and CONTEXT, which can quote the row. If no column fails alone, the driver's error is raised. A value whose JSON text
+would pass 256 MB (a `bytea` of about 128 MB, say) also raises the driver's error (`54000`). The copy of a table is one
+statement PostgreSQL composes (hard rule 3): `format` quotes the schema and table names and the key as literals from a
+template bound as a value, never built in
 Python. A value's type is not in the row: JSON holds numbers, strings, booleans, nulls, arrays and objects, so
 read a value's type from the epoch's `columns` (`Column.type`, printed by `format_type` with the search path
 pinned to `pg_catalog`, so a user type is schema-qualified). The values are printed under settings the snapshot
@@ -586,19 +632,22 @@ advisory lock failed (<reason>): Caverns needs a direct connection or a session-
 one". The epoch is committed and stands. The session-level lock needs a connection that stays one session: connect
 directly or through a session-mode pooler. `lock_timeout` (as for `apply`: seconds, default `5.0`, `None` keeps the
 session's own) bounds the wait for Caverns' advisory lock, where a timeout raises `CavernsError`, and, set at the
-start of the REPEATABLE READ transaction, the wait for each source table's lock: a timeout there rolls the copy
-back and raises the driver's own error (SQLSTATE `55P03`), untranslated. **The cost of the long transaction:** the
+start of the REPEATABLE READ transaction, the wait for each source table's lock (each on its own, not their sum): a
+timeout there rolls the copy back and raises the driver's own error (SQLSTATE `55P03`), untranslated. A registered
+name that is no longer a table is refused as not existing. **The cost of the long transaction:** the
 copy is one REPEATABLE READ transaction for as long as the copy takes, so it holds back vacuum's horizon (dead rows
-the whole database produces meanwhile are not reclaimed) and holds an `AccessShare` lock on every registered table
-(blocking DDL that needs a stronger lock, such as `ALTER TABLE` or `TRUNCATE`, until it ends). Schedule a large
-snapshot for a quiet period; copying in batches is not supported yet. `catalog(connection, *, limit=None)` lists the epochs
+the whole database produces meanwhile are not reclaimed) and holds an `AccessShare` lock on every registered
+table, so a schema change on any of them that needs `ACCESS EXCLUSIVE` (most `ALTER TABLE` forms, a table rename,
+`DROP TABLE`, `TRUNCATE`) waits from the start of the snapshot to its end, and later queries on that table queue
+behind the waiting change. Schedule a large snapshot for a quiet period; copying in batches is not supported yet. `catalog(connection, *, limit=None)` lists the epochs
 newest first, deleted ones included, each with its tables.
 
 **Epochs, as of.** `as_of(connection, epoch, schema, table, *, limit=None)` reads one table of an epoch back: the
 epoch, the table's entry in it and its rows ordered by the key columns in their declared order (an integer key
 sorts as a number, so 2 comes before 10), at most `limit`. The columns are the epoch's own, in the order they had
 then, whatever the live table has become; each row is a dict of the values as JSON holds them (their SQL types are
-the epoch's `Column.type`). It reads in one read-only transaction and writes nothing. A deleted epoch is refused, and so is a table
+the epoch's `Column.type`). It reads in one read-only REPEATABLE READ transaction (one consistent view: a `delete`
+committed meanwhile does not show) and writes nothing. A deleted epoch is refused, and so is a table
 the epoch does not hold (one registered after it was taken included).
 
 **Epochs, diff.** `diff(connection, old, new, *, tables=None)` compares two epochs, by default every table either one
@@ -611,9 +660,9 @@ column whose type changed counts as changed in a row only when its JSON value di
 them) is reported as a column change, and a row that differs only in an added or a removed column is not a changed
 row. A table whose key differs between the epochs, in a column name or in a key column's type, is refused
 (`EpochRefused`, naming the table and both keys with their types, `(id integer)` and `(id text)`): leave it out with
-`tables`. A table that does not differ is left out of the result. It reads in one read-only transaction, writes
-nothing and ignores the live tables; a deleted epoch is refused. Rows come back ordered by the key columns in their
-declared order, as in `as_of`.
+`tables`. A table that does not differ is left out of the result. It reads in one read-only REPEATABLE READ
+transaction (one consistent view, as `as_of`), writes nothing and ignores the live tables; a deleted epoch is refused.
+Rows come back ordered by the key columns in their declared order, as in `as_of`.
 
 **Epochs, retention.** Nothing is pruned automatically: every epoch is kept until it is deleted by name, and a
 snapshot never deletes. `delete(connection, names)` deletes the epochs called *names*: for each it writes a tombstone
@@ -668,7 +717,7 @@ constants `SOURCE_ARCHIVE`, `SOURCE_CHANGESET`, `SKIPPED_FAILED`, `SKIPPED_ACCEP
 
 *The comparison.* The same read-only REPEATABLE READ transaction of the source also reads the fingerprint recorded at
 exactly `version` (only the last row of a run records one, so an intermediate row of a multi-step run has none). When there is one, then, after the replay, the scratch
-database is read over the schemas that fingerprint covers, in a read-only transaction under the settings
+database is read over the schemas that fingerprint covers, in a read-only REPEATABLE READ transaction under the settings
 `infinite.fingerprint` pins, and compared exactly as `infinite.drift` compares a live database (the same comparison,
 restricted to the kinds the recorded document holds): `Timewalk.fingerprint_version` is `version` and
 `Timewalk.differences` a tuple of `Difference(kind, name, change)` (`removed`: the recorded fingerprint holds it and
@@ -1076,9 +1125,9 @@ also with `--format json`):
   frozen dataclass of the sorted, unique schema names (a tuple), the document, its SHA-256 hex and the server's
   `server_version_num` read in the same transaction (`int | None`: None only for a row recorded before the
   `fingerprint_server` step; the hash covers the document alone); without
-  `schemas`, the watched ones. It runs in one read-only transaction and writes nothing. Raises `ChangesetError` for a bare string, a name that is not a string
-  or an empty collection for `schemas`, and for a named schema that does not exist; the connection is checked as
-  for every public function.
+  `schemas`, the watched ones. It runs in one read-only REPEATABLE READ transaction and writes nothing. Raises
+  `ChangesetError` for a bare string, a name that is not a string or an empty collection for `schemas`, and for a named
+  schema that does not exist; the connection is checked as for every public function.
 - `infinite.drift(connection, changeset=None, *, schemas=None) -> Drift`: `Drift(fingerprint_version, schemas,
   differences, disagreements)`, a frozen dataclass of the ledger version of the fingerprint compared with, the
   schemas compared (a tuple), the `Difference(kind, name, change)` values (`kind` one of the ten kinds, `change`
@@ -1100,8 +1149,10 @@ also with `--format json`):
 - `epochs.snapshot(connection, name, *, lock_timeout=5.0, max_bytes=1073741824) -> Epoch`: copies every registered table into a new epoch called *name* (a
   label-style name, unique for good). Raises `ChangesetError` for a bad name, `lock_timeout` or `max_bytes`, `CavernsError` when Caverns' lock times out, `LedgerNotInstalled` and `EpochRefused`
   (no registered table, a name taken, a registered table or key column that is gone, a table with row-level security
-  the role does not bypass, a size above `max_bytes`, a key too large for an index entry, a key with duplicates or
-  nulls); a refusal writes nothing. Logs `snapshot NAME: about N bytes in M tables`, then `took epoch NAME at ledger version V: N rows in M tables`.
+  the role does not bypass, a size above `max_bytes`, a key too large for an index entry, a value that cannot be read
+  as jsonb, a key with duplicates or nulls); a refusal writes nothing. The role needs table-level `SELECT` on each
+  registered table: a role with column-level grants only is refused (`42501`, the driver's error). Logs `snapshot NAME:
+  about N bytes in M tables`, then `took epoch NAME at ledger version V: N rows in M tables`.
 - `epochs.catalog(connection, *, limit=None) -> list[Epoch]`: the epochs newest first, deleted ones included, at
   most *limit* (None: all) in one read-only transaction that writes nothing. Raises `ChangesetError` for a *limit*
   that is not a positive integer up to 9223372036854775807 and `LedgerNotInstalled`.
@@ -1114,16 +1165,16 @@ also with `--format json`):
   `ChangesetError` for a bad *names*, `LedgerNotInstalled`, `EpochNotFound` (an unknown epoch) and `EpochRefused` (an
   already deleted epoch). Logs `deleted epoch NAME: N rows in M tables` per epoch.
 - `epochs.as_of(connection, epoch, schema, table, *, limit=None) -> TableAt`: the table as it was at the epoch named
-  *epoch*, rows ordered by key, at most *limit* (None: all) in one read-only transaction that writes nothing. Raises
-  `ChangesetError` for a bad argument (a *limit* that is not a positive integer up to 9223372036854775807 included),
-  `LedgerNotInstalled`, `EpochNotFound` (no such epoch, or the epoch lacks the table) and `EpochRefused` (a deleted
-  epoch).
+  *epoch*, rows ordered by key, at most *limit* (None: all) in one read-only REPEATABLE READ transaction that writes
+  nothing. Raises `ChangesetError` for a bad argument (a *limit* that is not a positive integer up to
+  9223372036854775807 included), `LedgerNotInstalled`, `EpochNotFound` (no such epoch, or the epoch lacks the table)
+  and `EpochRefused` (a deleted epoch).
 - `epochs.diff(connection, old, new, *, tables=None) -> EpochDiff`: the difference between the epochs named *old* and
-  *new* (the same name is allowed: no difference), in one read-only transaction that writes nothing. *tables* is None
-  (every table of either epoch) or a non-empty collection, never a bare string, of `(schema, table)` pairs of
-  non-empty strings; duplicates collapse. Raises `ChangesetError` for a bad argument, `LedgerNotInstalled`,
-  `EpochNotFound` (an unknown epoch, or a named table neither epoch has) and `EpochRefused` (a deleted epoch, or a
-  table whose key, a column name or a key column's type, differs between the epochs).
+  *new* (the same name is allowed: no difference), in one read-only REPEATABLE READ transaction that writes nothing.
+  *tables* is None (every table of either epoch) or a non-empty collection, never a bare string, of `(schema, table)`
+  pairs of non-empty strings; duplicates collapse. Raises `ChangesetError` for a bad argument, `LedgerNotInstalled`,
+  `EpochNotFound` (an unknown epoch, or a named table neither epoch has) and `EpochRefused` (a deleted epoch, or a table
+  whose key, a column name or a key column's type, differs between the epochs).
 - `EpochDiff(old, new, tables)`: a frozen dataclass of the two `Epoch` values and a tuple of the `TableDiff` values of
   the tables that differ, ordered by schema and table (empty: no difference). `TableDiff(schema, table, change, key,
   columns, added, removed, changed)`: `change` is `added` or `removed` (a table in one epoch only: `columns`, `added`,
@@ -1173,6 +1224,26 @@ also with `--format json`):
 - Steps and checks run under the session's `search_path`, not a pinned one: schema-qualify them.
 - A snapshot copies in one REPEATABLE READ transaction, so a very large table needs a quiet period and a
   `max_bytes` to match; copying in batches is not supported yet.
+- `as_of` and `diff` hold their whole result in client memory: every row of the table for `as_of` (bound it with
+  `limit`), every differing row of every compared table for `diff` (narrow it with `tables`; one table's differences
+  are not bounded). Neither streams.
+- An epoch stores every number exactly, but `as_of` and `diff` read it back with Python's `json`: a number printed
+  with a fraction becomes a `float`, about 17 significant digits (`12345678901234567890.1` reads back as
+  `1.2345678901234567e+19`; beyond a float's range, as `inf`), one without becomes an `int`. A whole number of more
+  than 4,300 digits is over Python's integer string limit: `as_of`, and `diff` on a changed row, raise Python's
+  `ValueError` (`sys.set_int_max_str_digits` raises the limit). `NaN` and the infinities come back as strings. For exact
+  digits, read `caverns.epoch_row` in SQL.
+- `diff` compares the stored JSON inside PostgreSQL, exactly, so two numbers that differ beyond a float's digits are
+  reported as changed with an old and a new value that print the same. Numbers compare by value, so it does not see a
+  `numeric`'s scale (`1.0` and `1.00`), which the stored JSON keeps. Nor does it see what the JSON does not keep: the
+  sign of a float zero, an array's lower bounds, a `json` column's spacing, key order and repeated keys (the last one
+  is kept), and an SQL null against a JSON `null`. Of a column it compares the name and the type: not its order,
+  default or constraints. A renamed column shows as one removed and one added.
+- `ALTER TABLE ... ATTACH PARTITION` and `ALTER TABLE ... INHERIT` do not wait for a snapshot (an attach to a parent
+  with a `DEFAULT` partition does): a child added while it runs is not locked with the others, and whether the epoch
+  holds its rows depends on when it was added.
+- `ALTER SCHEMA ... RENAME` does not wait for a snapshot: if another schema with the same table names takes its place
+  meanwhile, the epoch can hold the new tables' rows or none. Do not swap schemas during a snapshot.
 - Murozond reads keywords, not a parse tree, and guards against mistakes, not SQL written to hide a statement from it:
   a construct it does not model is read by its leading keywords, and a `DO` block, a function body and dynamic SQL
   are never read. Other statements that change name resolution (for example a `GRANT` on a schema earlier in the

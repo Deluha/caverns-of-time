@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -44,6 +45,8 @@ from caverns_of_time.nozdormu import Changeset, install, preflight
 from tests.conftest import (
     RUNNER_GRANTS,
     WAIT_SECONDS,
+    WatchedCursor,
+    change_before,
     throwaway_roles,
     wait_for_a_refused_try,
     watch_refused_lock_tries,
@@ -956,6 +959,255 @@ def test_snapshot_estimates_a_partitioned_table_by_its_partitions(
         snapshot(ledger_conn, "parts again", max_bytes=expected - 1)
 
 
+def _sizes(conn: Any, *tables: str) -> int:
+    """The summed `pg_table_size` of the tables of the test schema, a table named twice counted twice."""
+    sizes = [_query(conn, f"SELECT pg_table_size('{SCHEMA}.{table}')")[0][0] for table in tables]
+    return int(sum(sizes))
+
+
+@pytest.mark.parametrize(
+    ("statements", "registered", "counted"),
+    [
+        pytest.param(
+            (
+                f"CREATE TABLE {SCHEMA}.tree (id int, n int) PARTITION BY RANGE (id)",
+                f"CREATE TABLE {SCHEMA}.low PARTITION OF {SCHEMA}.tree FOR VALUES FROM (0) TO (10)",
+                f"CREATE TABLE {SCHEMA}.high PARTITION OF {SCHEMA}.tree FOR VALUES FROM (10) TO (30)"
+                " PARTITION BY RANGE (id)",
+                f"CREATE TABLE {SCHEMA}.leaf PARTITION OF {SCHEMA}.high FOR VALUES FROM (10) TO (30)",
+                f"INSERT INTO {SCHEMA}.tree VALUES (1, 1), (11, 2)",
+            ),
+            ("tree",),
+            ("low", "leaf"),
+            id="partition tree",
+        ),
+        pytest.param(
+            (
+                f"CREATE TABLE {SCHEMA}.tree (id int, n int)",
+                f"CREATE TABLE {SCHEMA}.low () INHERITS ({SCHEMA}.tree)",
+                f"CREATE TABLE {SCHEMA}.high () INHERITS ({SCHEMA}.tree)",
+                f"CREATE TABLE {SCHEMA}.leaf () INHERITS ({SCHEMA}.low, {SCHEMA}.high)",
+                f"CREATE TABLE {SCHEMA}.deeper () INHERITS ({SCHEMA}.leaf)",
+                *(
+                    f"INSERT INTO {SCHEMA}.{table} VALUES ({id_}, 0)"
+                    for id_, table in enumerate(("tree", "low", "high", "leaf", "deeper"))
+                ),
+            ),
+            ("tree",),
+            ("tree", "low", "high", "leaf", "deeper"),
+            id="inheritance at depth, two paths to one child",
+        ),
+        pytest.param(
+            (
+                f"CREATE TABLE {SCHEMA}.tree (id int, n int)",
+                f"CREATE TABLE {SCHEMA}.low () INHERITS ({SCHEMA}.tree)",
+                f"INSERT INTO {SCHEMA}.tree VALUES (1, 0)",
+                f"INSERT INTO {SCHEMA}.low VALUES (2, 0)",
+            ),
+            ("tree", "low"),
+            ("tree", "low", "low"),
+            id="child registered with its parent",
+        ),
+    ],
+)
+def test_snapshot_estimates_every_table_whose_rows_it_reads(
+    ledger_conn: Any,
+    caplog: pytest.LogCaptureFixture,
+    statements: tuple[str, ...],
+    registered: tuple[str, ...],
+    counted: tuple[str, ...],
+) -> None:
+    _installed_with_tables(ledger_conn, *statements)
+    for table in registered:
+        register(ledger_conn, SCHEMA, table, key=["id"])
+    expected = _sizes(ledger_conn, *counted)
+    with caplog.at_level(logging.INFO, logger=epochs.__name__):
+        snapshot(ledger_conn, "tree")
+    message = f"snapshot tree: about {expected} bytes in {len(registered)} tables"
+    assert message in [r.getMessage() for r in caplog.records]
+
+
+def test_snapshot_refuses_above_max_bytes_because_of_an_inheritance_child(ledger_conn: Any) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        f"CREATE TABLE {SCHEMA}.tree (id int PRIMARY KEY, filler text)",
+        f"CREATE TABLE {SCHEMA}.low () INHERITS ({SCHEMA}.tree)",
+        f"INSERT INTO {SCHEMA}.low SELECT i, repeat('x', 100) FROM generate_series(1, 500) i",
+    )
+    register(ledger_conn, SCHEMA, "tree")
+    alone, child = _sizes(ledger_conn, "tree"), _sizes(ledger_conn, "low")
+    assert child > alone
+    with pytest.raises(EpochRefused, match="above max_bytes"):
+        snapshot(ledger_conn, "small", max_bytes=alone + child // 2)
+    _nothing_written(ledger_conn)
+
+
+def test_snapshot_leaves_a_partition_pending_detach_out_of_the_estimate(
+    ledger_conn: Any, second_conn: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        f"CREATE TABLE {SCHEMA}.tree (id int PRIMARY KEY, filler text) PARTITION BY RANGE (id)",
+        f"CREATE TABLE {SCHEMA}.kept PARTITION OF {SCHEMA}.tree FOR VALUES FROM (0) TO (10)",
+        f"CREATE TABLE {SCHEMA}.leaving PARTITION OF {SCHEMA}.tree FOR VALUES FROM (10) TO (1000)",
+        f"INSERT INTO {SCHEMA}.tree VALUES (1, 'x')",
+        f"INSERT INTO {SCHEMA}.leaving SELECT i, repeat('x', 100) FROM generate_series(10, 999) i",
+    )
+    register(ledger_conn, SCHEMA, "tree")
+    with second_conn.cursor() as cursor:  # its open transaction is what the detach waits for, and gives up on
+        cursor.execute(f"SELECT count(*) FROM {SCHEMA}.tree")
+    ledger_conn.autocommit = True
+    try:
+        with ledger_conn.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '100ms'")
+            with pytest.raises(DRIVER_ERRORS, match="lock timeout"):
+                cursor.execute(f"ALTER TABLE {SCHEMA}.tree DETACH PARTITION {SCHEMA}.leaving CONCURRENTLY")
+            cursor.execute("RESET lock_timeout")
+    finally:
+        ledger_conn.autocommit = False
+    second_conn.rollback()
+    pending = f"SELECT inhdetachpending FROM pg_inherits WHERE inhrelid = '{SCHEMA}.leaving'::regclass"
+    assert _query(ledger_conn, pending) == [(True,)]
+    expected = _sizes(ledger_conn, "kept")
+    assert _sizes(ledger_conn, "leaving") > expected
+    with caplog.at_level(logging.INFO, logger=epochs.__name__):
+        taken = snapshot(ledger_conn, "pending", max_bytes=expected + 1)
+    assert f"snapshot pending: about {expected} bytes in 1 tables" in [r.getMessage() for r in caplog.records]
+    assert _stored(ledger_conn, taken.epoch, "tree") == [({"id": 1}, {"id": 1, "filler": "x"})]
+
+
+def test_snapshot_leaves_another_sessions_temporary_child_out_of_the_estimate(
+    ledger_conn: Any, second_conn: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        f"CREATE TABLE {SCHEMA}.tree (id int PRIMARY KEY, filler text)",
+        f"INSERT INTO {SCHEMA}.tree VALUES (1, 'x')",
+        f"CREATE TEMP TABLE own_kid () INHERITS ({SCHEMA}.tree)",
+        "INSERT INTO own_kid VALUES (2, 'y')",
+    )
+    register(ledger_conn, SCHEMA, "tree")
+    _execute(
+        second_conn,
+        f"CREATE TEMP TABLE other_kid () INHERITS ({SCHEMA}.tree)",
+        "INSERT INTO other_kid SELECT i, repeat('x', 100) FROM generate_series(10, 999) i",
+    )
+    try:
+        ((own,),) = _query(ledger_conn, "SELECT pg_table_size('own_kid')")
+        ((other,),) = _query(second_conn, "SELECT pg_table_size('other_kid')")
+        expected = _sizes(ledger_conn, "tree") + own
+        assert other > expected
+        with caplog.at_level(logging.INFO, logger=epochs.__name__):
+            taken = snapshot(ledger_conn, "temp", max_bytes=expected + 1)
+        assert f"snapshot temp: about {expected} bytes in 1 tables" in [r.getMessage() for r in caplog.records]
+        assert _by_row(_stored(ledger_conn, taken.epoch, "tree")) == _by_row(
+            [({"id": 1}, {"id": 1, "filler": "x"}), ({"id": 2}, {"id": 2, "filler": "y"})]
+        )
+    finally:
+        _execute(second_conn, "DROP TABLE other_kid")  # before the schema is dropped under its session
+
+
+# --- values jsonb cannot hold -----------------------------------------------------------------
+
+NUL_ESCAPE = r"""'"\u0000"'"""
+LONE_SURROGATE = r"""'{"a": "\ud800"}'"""
+# A column name that would break a statement composed by hand, as SQL writes it and as it is.
+HOSTILE_SQL = '"we""ird %s {0} \'x\'; --"'
+HOSTILE = "we\"ird %s {0} 'x'; --"
+
+
+def _unstorable(schema: str, table: str, column: str, code: str) -> str:
+    return (
+        f"column {column!r} of {schema}.{table} has a value that cannot be read as jsonb (SQLSTATE {code}): "
+        "correct the value, or unregister the table"
+    )
+
+
+@pytest.mark.parametrize(
+    ("type_", "good", "bad", "code"),
+    [
+        pytest.param("json", "'1'", NUL_ESCAPE, "22P05", id="nul escape"),
+        pytest.param("json", "'1'", LONE_SURROGATE, "22P02", id="lone surrogate"),
+        pytest.param("json", "'1'", "'1e1000000'", "22003", id="huge number"),
+        pytest.param("json[]", "'{}'", f"ARRAY[{NUL_ESCAPE}::json]", "22P05", id="array"),
+        pytest.param(f"{SCHEMA}.pair", "NULL", f"ROW({NUL_ESCAPE})", "22P05", id="composite"),
+    ],
+)
+def test_snapshot_names_the_table_and_column_of_a_value_jsonb_cannot_store(
+    ledger_conn: Any, type_: str, good: str, bad: str, code: str
+) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        ONE,
+        f"CREATE TYPE {SCHEMA}.pair AS (j json)",
+        f"CREATE TABLE {SCHEMA}.two (id int PRIMARY KEY, fine json, {HOSTILE_SQL} {type_})",
+        f"INSERT INTO {SCHEMA}.one VALUES (1, 'x')",
+        f"INSERT INTO {SCHEMA}.two VALUES (1, '{{}}', {good}), (2, NULL, {bad})",
+    )
+    register(ledger_conn, SCHEMA, "one")
+    register(ledger_conn, SCHEMA, "two")
+    with pytest.raises(EpochRefused) as refused:
+        snapshot(ledger_conn, "bad")
+    assert str(refused.value) == _unstorable(SCHEMA, "two", HOSTILE, code)
+    assert isinstance(refused.value.__cause__, DRIVER_ERRORS)
+    _nothing_written(ledger_conn)
+    _execute(ledger_conn, f"DELETE FROM {SCHEMA}.two WHERE id = 2")
+    assert [t.row_count for t in snapshot(ledger_conn, "bad").tables] == [1, 1]
+
+
+def test_snapshot_names_a_key_column_of_hostile_names_that_jsonb_cannot_store(ledger_conn: Any) -> None:
+    table = 'ta"ble %I'
+    _installed_with_tables(
+        ledger_conn,
+        f'CREATE TABLE {SCHEMA}."ta""ble %I" (k json, v int)',
+        f'INSERT INTO {SCHEMA}."ta""ble %I" VALUES ({NUL_ESCAPE}, 1)',
+    )
+    register(ledger_conn, SCHEMA, table, key=["k"])
+    with pytest.raises(EpochRefused) as refused:
+        snapshot(ledger_conn, "bad")
+    assert str(refused.value) == _unstorable(SCHEMA, table, "k", "22P05")
+    _nothing_written(ledger_conn)
+
+
+@pytest.mark.parametrize(
+    ("type_", "expression", "bad", "code"),
+    [
+        pytest.param("int", "100 / v", "0", "22012", id="division by zero"),
+        pytest.param("text", "v::int", "'someone@example.com'", "22P02", id="text read as a number"),
+    ],
+)
+def test_snapshot_names_a_virtual_generated_column_that_fails_without_quoting_the_value(
+    ledger_conn: Any, type_: str, expression: str, bad: str, code: str
+) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        f"CREATE TABLE {SCHEMA}.two (id int PRIMARY KEY, v {type_}, g int GENERATED ALWAYS AS ({expression}) VIRTUAL)",
+        f"INSERT INTO {SCHEMA}.two (id, v) VALUES (1, {bad})",
+    )
+    register(ledger_conn, SCHEMA, "two")
+    with pytest.raises(EpochRefused) as refused:
+        snapshot(ledger_conn, "bad")
+    assert str(refused.value) == _unstorable(SCHEMA, "two", "g", code)
+    assert "someone@example.com" not in str(refused.value)
+    assert isinstance(refused.value.__cause__, DRIVER_ERRORS)
+    _nothing_written(ledger_conn)
+
+
+def test_snapshot_keeps_the_drivers_error_when_no_column_fails_alone(
+    ledger_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        f"CREATE TABLE {SCHEMA}.two (id int PRIMARY KEY, j json)",
+        f"INSERT INTO {SCHEMA}.two VALUES (1, {NUL_ESCAPE})",
+    )
+    register(ledger_conn, SCHEMA, "two")
+    monkeypatch.setattr(epochs, "_COLUMN_READ_TEMPLATE", "SELECT length(%1$L || %2$L || %3$L)")
+    with pytest.raises(DRIVER_ERRORS, match="unsupported Unicode escape sequence"):
+        snapshot(ledger_conn, "bad")
+    _nothing_written(ledger_conn)
+
+
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "1"])
 def test_snapshot_refuses_a_max_bytes_that_is_not_valid(ledger_conn: Any, value: Any) -> None:
     _installed_with_tables(ledger_conn, ONE)
@@ -1106,16 +1358,19 @@ def test_snapshot_gives_up_waiting_for_caverns_lock_with_a_caverns_error(ledger_
     assert snapshot(ledger_conn, "late", lock_timeout=0.2).name == "late"
 
 
+@pytest.mark.parametrize("option", [0.2, None])
 def test_snapshot_gives_up_waiting_for_a_source_table_with_the_drivers_error(
-    ledger_conn: Any, second_conn: Any
+    ledger_conn: Any, second_conn: Any, option: float | None
 ) -> None:
     _installed_with_tables(ledger_conn, ONE)
     register(ledger_conn, SCHEMA, "one")
+    if option is None:  # the session's own bounds the wait
+        _execute(ledger_conn, "SET lock_timeout = '200ms'")
     with second_conn.cursor() as cursor:
         cursor.execute(f"LOCK TABLE {SCHEMA}.one IN ACCESS EXCLUSIVE MODE")
     try:
         with pytest.raises(DRIVER_ERRORS) as refused:
-            snapshot(ledger_conn, "blocked", lock_timeout=0.2)
+            snapshot(ledger_conn, "blocked", lock_timeout=option)
     finally:
         second_conn.rollback()
     assert _connection.sqlstate(refused.value) == "55P03"
@@ -1133,15 +1388,15 @@ def test_snapshot_sets_the_lock_timeout_in_its_transaction_only(
     _installed_with_tables(ledger_conn, ONE)
     register(ledger_conn, SCHEMA, "one")
     _execute(ledger_conn, "SET lock_timeout = '7s'")
-    original = _connection.set_lock_timeout
+    original = epochs._copy_rows
     observed: list[str] = []
 
-    def watch(cursor: Any, seconds: float | None) -> None:
-        original(cursor, seconds)
+    def watch(cursor: Any, epoch: int, tracked_table: Any) -> int:
         cursor.execute("SELECT current_setting('lock_timeout')")
         observed.append(cursor.fetchone()[0])
+        return original(cursor, epoch, tracked_table)
 
-    monkeypatch.setattr(epochs, "set_lock_timeout", watch)
+    monkeypatch.setattr(epochs, "_copy_rows", watch)
     if option == "default":
         snapshot(ledger_conn, "a")
     else:
@@ -1156,6 +1411,185 @@ def test_snapshot_refuses_a_lock_timeout_that_is_not_valid(ledger_conn: Any) -> 
         with pytest.raises(ChangesetError, match="lock_timeout"):
             snapshot(ledger_conn, "a", lock_timeout=value)  # type: ignore[arg-type]
     _assert_idle(ledger_conn)
+
+
+# --- the source tables' locks ----------------------------------------------------------------
+
+HELD = (
+    f"CREATE TABLE {SCHEMA}.held (id int PRIMARY KEY, name text)",
+    f"INSERT INTO {SCHEMA}.held VALUES (1, 'x'), (2, 'y')",
+)
+HELD_ROWS = ({"id": 1, "name": "x"}, {"id": 2, "name": "y"})
+RENAME = (
+    f"ALTER TABLE {SCHEMA}.held RENAME TO moved",
+    f"CREATE TABLE {SCHEMA}.held (id int PRIMARY KEY, name text)",
+)
+WAITING_FOR = "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = %s::regclass"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [(f"TRUNCATE {SCHEMA}.held",), RENAME, (f"ALTER TABLE {SCHEMA}.held DROP COLUMN name",)],
+    ids=["truncate", "rename", "drop_column"],
+)
+def test_a_change_during_the_snapshot_waits_and_the_epoch_holds_the_table(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch, change: tuple[str, ...]
+) -> None:
+    _installed_with_tables(ledger_conn, ONE, *HELD)
+    register(ledger_conn, SCHEMA, "held")
+    register(ledger_conn, SCHEMA, "one")
+    original = epochs._live_columns
+    outcomes: list[str | None] = []
+
+    def change_then_read(cursor: Any, schema: str, table: str) -> Any:
+        """At the first catalog read of the copying transaction, before any row is read, try the change."""
+        if not outcomes:
+            try:
+                _execute(second_conn, "SET LOCAL lock_timeout = '200ms'", *change)
+                outcomes.append(None)
+            except DRIVER_ERRORS as error:
+                second_conn.rollback()
+                outcomes.append(_connection.sqlstate(error))
+        return original(cursor, schema, table)
+
+    monkeypatch.setattr(epochs, "_live_columns", change_then_read)
+    snapshot(ledger_conn, "during")
+    assert as_of(ledger_conn, "during", SCHEMA, "held").rows == HELD_ROWS
+    assert outcomes == ["55P03"]  # the change could not take its lock
+    _execute(second_conn, *change)  # it can once the snapshot is committed
+
+
+@pytest.mark.parametrize(
+    ("change", "rows"),
+    [
+        (
+            (f"TRUNCATE {SCHEMA}.held", f"INSERT INTO {SCHEMA}.held VALUES (3, 'z')"),
+            ({"id": 3, "name": "z"},),
+        ),
+        ((f"ALTER TABLE {SCHEMA}.held DROP COLUMN name",), ({"id": 1}, {"id": 2})),
+        ((*RENAME, f"INSERT INTO {SCHEMA}.held VALUES (4, 'new')"), ({"id": 4, "name": "new"},)),
+    ],
+    ids=["truncate", "drop_column", "rename"],
+)
+def test_a_change_committed_before_the_lock_is_granted_is_what_the_epoch_holds(
+    ledger_conn: Any, second_conn: Any, change: tuple[str, ...], rows: tuple[dict[str, Any], ...]
+) -> None:
+    _installed_with_tables(ledger_conn, *HELD)
+    register(ledger_conn, SCHEMA, "held")
+    result: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            result["epoch"] = snapshot(ledger_conn, "after", lock_timeout=WAIT_SECONDS)
+        except BaseException as error:  # reported by the assertions below
+            result["error"] = error
+
+    runner = threading.Thread(target=run, daemon=True)
+    try:
+        with second_conn.cursor() as cursor:
+            cursor.execute(f"LOCK TABLE {SCHEMA}.held IN ACCESS EXCLUSIVE MODE")
+            runner.start()
+            deadline = time.monotonic() + WAIT_SECONDS
+            while True:  # pg_locks is read live, also inside this transaction
+                cursor.execute(WAITING_FOR, (f"{SCHEMA}.held",))
+                if cursor.fetchone()[0]:
+                    break
+                assert runner.is_alive() and time.monotonic() < deadline, result
+                time.sleep(0.01)
+            for statement in change:
+                cursor.execute(statement)
+        second_conn.commit()
+    finally:
+        second_conn.rollback()
+        runner.join(WAIT_SECONDS)
+    assert not runner.is_alive()
+    assert "error" not in result, result
+    assert as_of(ledger_conn, "after", SCHEMA, "held").rows == rows
+    (table,) = result["epoch"].tables
+    assert [column.name for column in table.columns] == list(rows[0])
+    assert table.row_count == len(rows)
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+HOSTILE_SCHEMA = 'Ho"st; %s %I'
+HOSTILE_TABLES = ['a"; DROP TABLE x; --', "100% %L", "Sp ace", "zz_last"]
+GRANTED_LOCKS = (
+    "SELECT count(*) FROM pg_locks WHERE pid = %s AND granted AND mode = 'AccessShareLock'"
+    " AND relation = format('%%I.%%I', %s::text, %s::text)::regclass"
+)
+
+
+def test_every_registered_table_is_locked_before_the_first_read(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = [(HOSTILE_SCHEMA, table) for table in HOSTILE_TABLES] + [(SCHEMA, "parts")]
+    try:
+        _installed_with_tables(
+            ledger_conn,
+            f"CREATE SCHEMA {_quoted(HOSTILE_SCHEMA)}",
+            *(f"CREATE TABLE {_quoted(HOSTILE_SCHEMA)}.{_quoted(t)} (id int PRIMARY KEY)" for t in HOSTILE_TABLES),
+            f"CREATE TABLE {SCHEMA}.parts (id int PRIMARY KEY) PARTITION BY RANGE (id)",
+            f"CREATE TABLE {SCHEMA}.parts_low PARTITION OF {SCHEMA}.parts FOR VALUES FROM (0) TO (10)",
+        )
+        for schema, table in names:
+            register(ledger_conn, schema, table)
+        ((pid,),) = _query(ledger_conn, "SELECT pg_backend_pid()")
+        original = epochs.transaction
+        before_first_read: list[str] = []
+        held: list[tuple[str, int]] = []
+
+        def at_the_first_read(statement: str) -> None:
+            if held:
+                return
+            if statement.startswith(("SET LOCAL ", "LOCK TABLE ")):  # neither takes the snapshot
+                before_first_read.append(statement)
+                return
+            for schema, table in [*names, (SCHEMA, "parts_low")]:
+                ((count,),) = _query(second_conn, GRANTED_LOCKS, (pid, schema, table))
+                held.append((table, count))
+
+        @contextmanager
+        def watched(connection: Any, **options: Any) -> Iterator[Any]:
+            with original(connection, **options) as cursor:
+                yield WatchedCursor(cursor, at_the_first_read)
+
+        monkeypatch.setattr(epochs, "transaction", watched)
+        taken = snapshot(ledger_conn, "locked")
+        assert held == [(table, 1) for _, table in [*names, (SCHEMA, "parts_low")]]
+        assert [s.split()[0] for s in before_first_read] == ["SET"] + ["LOCK"] * len(names)
+        assert len(taken.tables) == len(names)
+    finally:
+        ledger_conn.rollback()
+        _execute(ledger_conn, f"DROP SCHEMA IF EXISTS {_quoted(HOSTILE_SCHEMA)} CASCADE")
+
+
+@pytest.mark.parametrize(
+    ("change", "missing"),
+    [
+        ((f"DROP TABLE {SCHEMA}.zz",), "zz"),
+        ((f"DROP SCHEMA {SCHEMA} CASCADE",), "one"),
+        ((f"DROP TABLE {SCHEMA}.zz", f"CREATE VIEW {SCHEMA}.zz AS SELECT 1 AS id"), "zz"),
+        ((f"DROP TABLE {SCHEMA}.zz", f"CREATE MATERIALIZED VIEW {SCHEMA}.zz AS SELECT 1 AS id"), "zz"),
+        ((f"DROP TABLE {SCHEMA}.zz", f"CREATE SEQUENCE {SCHEMA}.zz"), "zz"),
+        ((f"DROP TABLE {SCHEMA}.zz", f"CREATE INDEX zz ON {SCHEMA}.one (id)"), "zz"),
+    ],
+    ids=["table", "schema", "view", "materialized_view", "sequence", "index"],
+)
+def test_snapshot_refuses_a_registered_name_that_is_no_longer_a_table(
+    ledger_conn: Any, second_conn: Any, change: tuple[str, ...], missing: str
+) -> None:
+    _installed_with_tables(ledger_conn, ONE, f"CREATE TABLE {SCHEMA}.zz (id int PRIMARY KEY)")
+    register(ledger_conn, SCHEMA, "one")
+    register(ledger_conn, SCHEMA, "zz")
+    _execute(ledger_conn, *change)
+    with pytest.raises(EpochRefused, match=rf"^{SCHEMA}\.{missing} is registered but does not exist$"):
+        snapshot(ledger_conn, "gone")
+    _nothing_written(ledger_conn)
+    if missing == "zz":  # the lock taken on `one` before the refusal is gone
+        _execute(second_conn, "SET LOCAL lock_timeout = '200ms'", f"TRUNCATE {SCHEMA}.one")
 
 
 def test_session_lock_is_held_in_the_block_and_released_after_it(ledger_conn: Any) -> None:
@@ -1465,6 +1899,18 @@ def test_as_of_refuses_a_table_the_epoch_lacks(ledger_conn: Any) -> None:
             as_of(ledger_conn, "first", schema, table)
         _assert_idle(ledger_conn)
     assert as_of(ledger_conn, "first", SCHEMA, "one").rows == ()
+
+
+def test_as_of_holds_the_rows_of_an_epoch_deleted_during_the_read(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _taken_one(ledger_conn)
+    expected = as_of(ledger_conn, "first", SCHEMA, "one")
+    ran = change_before(monkeypatch, epochs, epochs._SELECT_AT_SQL, lambda: delete(second_conn, ["first"]))
+    assert as_of(ledger_conn, "first", SCHEMA, "one") == expected and expected.rows
+    assert ran  # the epoch was deleted between finding it and reading its rows
+    with pytest.raises(EpochRefused, match="was deleted"):
+        as_of(ledger_conn, "first", SCHEMA, "one")
 
 
 def test_as_of_refuses_a_deleted_epoch(ledger_conn: Any) -> None:
@@ -1798,6 +2244,17 @@ def test_diff_refuses_an_unknown_epoch(ledger_conn: Any) -> None:
         with pytest.raises(EpochNotFound, match=f"no epoch is named '{name}'"):
             diff(ledger_conn, old, new)
         _assert_idle(ledger_conn)
+
+
+@pytest.mark.parametrize("deleted", ["a", "b"])
+def test_diff_compares_the_rows_of_an_epoch_deleted_during_the_read(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch, deleted: str
+) -> None:
+    _one_changed(ledger_conn)
+    expected = diff(ledger_conn, "a", "b")
+    ran = change_before(monkeypatch, epochs, epochs._SELECT_DIFF_SQL, lambda: delete(second_conn, [deleted]))
+    assert diff(ledger_conn, "a", "b") == expected and expected.tables
+    assert ran  # the epoch was deleted between finding both and comparing their rows
 
 
 def test_diff_refuses_a_deleted_epoch(ledger_conn: Any) -> None:

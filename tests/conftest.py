@@ -12,10 +12,10 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import psycopg
@@ -258,6 +258,43 @@ def wait_for_a_refused_try(refused: threading.Event) -> None:
     """Block until the event of `watch_refused_lock_tries` is set, or fail after WAIT_SECONDS."""
     if not refused.wait(WAIT_SECONDS):
         pytest.fail(f"no runner was refused the advisory lock within {WAIT_SECONDS} s")
+
+
+class WatchedCursor:
+    """A cursor that calls *before* with each statement it is about to run."""
+
+    def __init__(self, cursor: Any, before: Callable[[str], None]) -> None:
+        self._cursor = cursor
+        self._before = before
+
+    def execute(self, query: str, params: Any = None) -> Any:
+        self._before(query)
+        return self._cursor.execute(query, params)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+
+def change_before(
+    monkeypatch: pytest.MonkeyPatch, module: ModuleType, statement: str, change: Callable[[], object]
+) -> list[str]:
+    """Call *change* once, just before a `read_only` transaction of *module* runs *statement*: another session's
+    commit between two statements of one read. The list returned holds *statement* once that happened."""
+    original = module.read_only
+    ran: list[str] = []
+
+    def before(query: str) -> None:
+        if query == statement and not ran:
+            ran.append(query)
+            change()
+
+    @contextmanager
+    def watched(connection: Any, **options: Any) -> Iterator[Any]:
+        with original(connection, **options) as cursor:
+            yield WatchedCursor(cursor, before)
+
+    monkeypatch.setattr(module, "read_only", watched)
+    return ran
 
 
 def _execute_each(conn: Any, statements: tuple[str, ...]) -> list[Exception]:

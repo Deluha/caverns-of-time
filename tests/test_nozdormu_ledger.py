@@ -34,6 +34,7 @@ from caverns_of_time.nozdormu import Changeset, Status, Step, apply, baseline, h
 from tests.conftest import (
     RUNNER_GRANTS,
     WAIT_SECONDS,
+    change_before,
     throwaway_roles,
     wait_for_a_refused_try,
     watch_refused_lock_tries,
@@ -2943,6 +2944,16 @@ def test_apply_refuses_drift_by_default_and_writes_nothing(ledger_conn: Any) -> 
         ("table", "applied"),
         ("schema", "applied"),
     ]
+
+
+def test_the_drift_check_sees_no_change_committed_while_it_reads(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _applied_prefix(ledger_conn)
+    ran = change_before(monkeypatch, nozdormu, fingerprint_store._COLUMNS_SQL, lambda: _execute(second_conn, ADD_NOTE))
+    assert [e.label for e in apply(ledger_conn, APP)] == ["index"]
+    assert ran  # the column was added after the check read the tables and before it read their columns
+    assert _query(ledger_conn, DRIFT_COUNT) == [(0,)]
 
 
 def test_on_drift_refuse_is_the_default_spelled_out(ledger_conn: Any) -> None:

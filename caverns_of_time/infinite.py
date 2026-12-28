@@ -49,13 +49,13 @@ def fingerprint(connection: Connection, *, schemas: Collection[str] | None = Non
     every schema but `pg_*`, `information_schema` and `caverns`, read now).
 
     Reads the tables, columns, indexes, constraints, views, functions, triggers, row-level security, policies
-    and enum labels in one read-only transaction and
-    writes nothing. Raises `ChangesetError` for a bare string, a non-string name or an empty collection for
-    *schemas*, and for a named schema that does not exist.
+    and enum labels in one read-only REPEATABLE READ transaction (one consistent view; catalog functions follow the
+    newest catalogs, see the README) and writes nothing. Raises `ChangesetError` for a bare string, a non-string name or
+    an empty collection for *schemas*, and for a named schema that does not exist.
     """
     check_connection(connection)
     named = named_schemas(schemas)
-    with read_only(connection) as cursor:
+    with read_only(connection, repeatable_read=True) as cursor:
         return capture(cursor, resolve_schemas(cursor, named, ChangesetError, watched_schemas))
 
 
@@ -67,8 +67,8 @@ def drift(
     The schemas compared are the watched schemas plus those the fingerprint covers: a watched schema the
     fingerprint lacks shows its objects as added, a covered schema since dropped shows them as removed, with or
     without a baseline. With a *changeset*, `preflight` runs first in a read-only transaction of its own; then one
-    read-only transaction reads the fingerprint, runs the checks and reads the catalogs. *schemas* narrows the
-    report to some of the compared schemas (`Drift.schemas` holds the narrowed set). With a
+    read-only REPEATABLE READ transaction reads the fingerprint, runs the checks and reads the catalogs. *schemas*
+    narrows the report to some of the compared schemas (`Drift.schemas` holds the narrowed set). With a
     *changeset*, a step recorded as applied whose check is now false is a disagreement. Raises
     `LedgerNotInstalled` before `install()` (or before the `install()` that adds the fingerprint table's
     `server_version` column), `NoFingerprint` when none is recorded yet, `ChangesetError` for an
@@ -77,7 +77,7 @@ def drift(
     check_connection(connection)
     named = named_schemas(schemas)
     statuses = nozdormu.preflight(connection, changeset) if changeset is not None else []
-    with read_only(connection) as cursor:
+    with read_only(connection, repeatable_read=True) as cursor:
         if not fingerprint_table_exists(cursor):
             raise LedgerNotInstalled(
                 "the fingerprint table is not installed (caverns.fingerprint does not exist): call install()"

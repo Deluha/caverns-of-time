@@ -13,6 +13,7 @@ from caverns_of_time import _fingerprint, infinite
 from caverns_of_time.errors import CavernsError, ChangesetError, LedgerNotInstalled, NoFingerprint
 from caverns_of_time.infinite import Difference, Drift, Fingerprint, drift, fingerprint
 from caverns_of_time.nozdormu import Changeset, Status, Step, apply, baseline, history, install
+from tests.conftest import change_before
 
 SCHEMA = "infinite_test"
 EXT_SCHEMA = "infinite_ext"
@@ -880,3 +881,34 @@ def test_drift_writes_nothing_and_leaves_no_open_transaction(conn: Any) -> None:
     _assert_idle(conn)
     assert _query(conn, LEDGER_AND_FINGERPRINTS) == before
     assert _query(conn, "SELECT pg_current_xact_id_if_assigned() IS NULL") == [(True,)]
+
+
+# --- one consistent view -------------------------------------------------------------------
+
+# Another session's schema change, committed after the tables were read and before the columns are.
+MIDWAY = (
+    "SET LOCAL lock_timeout = '2s'",
+    f"CREATE TABLE {SCHEMA}.late (id integer)",
+    f"ALTER TABLE {SCHEMA}.t ADD COLUMN late integer",
+)
+
+
+def test_a_fingerprint_shows_no_change_committed_while_it_is_read(
+    conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _created(conn, TABLE)
+    start = _fp(conn)
+    ran = change_before(monkeypatch, infinite, _fingerprint._COLUMNS_SQL, lambda: _run(second_conn, *MIDWAY))
+    assert _fp(conn) == start
+    assert ran and _fp(conn).hash != start.hash
+
+
+def test_drift_shows_no_change_committed_while_it_is_read(
+    conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _created(conn, TABLE)
+    install(conn)
+    apply(conn, Changeset("app", [Step("noop", NOOP)]))
+    ran = change_before(monkeypatch, infinite, _fingerprint._COLUMNS_SQL, lambda: _run(second_conn, *MIDWAY))
+    assert drift(conn).differences == ()
+    assert ran and drift(conn).differences
