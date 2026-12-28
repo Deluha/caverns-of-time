@@ -13,7 +13,7 @@ import logging
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NoReturn
 
 from caverns_of_time import __version__, _connection
 from caverns_of_time._connection import (
@@ -29,6 +29,7 @@ from caverns_of_time._connection import (
     pin_output_settings,
     pin_search_path,
     read_only,
+    recorded_error,
     session_lock,
     set_lock_timeout,
     sqlstate,
@@ -162,19 +163,29 @@ SELECT max(pg_column_size(s.key)) + pg_column_size(%1$L::text) + pg_column_size(
 """
 )
 _COMPOSE_KEY_SIZE_SQL = "SELECT format(%s::text, %s::text, %s::text, %s::text[])"
+# Reads one column alone as the key-size read reads it: 1 schema, 2 table, 3 column.
+_COLUMN_READ_TEMPLATE = "SELECT max(pg_column_size(to_jsonb(t.%3$I))) FROM %1$I.%2$I t"
+_COMPOSE_COLUMN_READ_SQL = "SELECT format(%s::text, %s::text, %s::text, %s::text)"
+# A read that may fail on a value runs under a savepoint, so that the transaction can go on to find the column.
+_SAVEPOINT_SQL = "SAVEPOINT caverns_read"
+_ROLLBACK_TO_SAVEPOINT_SQL = "ROLLBACK TO SAVEPOINT caverns_read"
+_RELEASE_SAVEPOINT_SQL = "RELEASE SAVEPOINT caverns_read"
+_DATA_EXCEPTION_CLASS = "22"  # the SQLSTATE class of a value PostgreSQL cannot take
 # Beside the key and the names an index entry holds the epoch (a bigint, 8), a tuple header (8) and alignment padding
 # (an allowance, 16).
 _ENTRY_OVERHEAD = 8 + 8 + 16
 _BLOCK_SIZE_SQL = "SELECT current_setting('block_size')::int"
-# A partitioned table has no storage of its own (`pg_table_size` is 0): its partitions are summed; a table that is
-# not partitioned has no partition tree. `format` quotes the names.
+# The bytes of every registered table with its partitions and inheritance children at any depth, whose rows the copy
+# reads too (`pg_inherits` lists both; a partitioned table has no storage of its own). UNION counts a relation once per
+# registered table, however many paths lead to it. `format` quotes the names.
 _ESTIMATE_SQL = """
-SELECT coalesce(sum(pg_table_size(p.relid)), 0)::bigint
-FROM unnest(%s::text[], %s::text[]) AS t (schema_name, table_name)
-CROSS JOIN LATERAL (SELECT format('%%I.%%I', t.schema_name, t.table_name)::regclass AS oid) c
-CROSS JOIN LATERAL (
-    SELECT c.oid AS relid UNION ALL SELECT relid FROM pg_partition_tree(c.oid) WHERE relid <> c.oid
-) p
+WITH RECURSIVE copied (position, relid) AS (
+    SELECT t.position, format('%%I.%%I', t.schema_name, t.table_name)::regclass::oid
+    FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY AS t (schema_name, table_name, position)
+    UNION
+    SELECT c.position, i.inhrelid FROM copied c JOIN pg_inherits i ON i.inhparent = c.relid
+)
+SELECT coalesce(sum(pg_table_size(relid)), 0)::bigint FROM copied
 """
 # True when a snapshot of the table would copy only the rows the role can see: the table has row-level security and
 # the role neither is a superuser, has BYPASSRLS, nor owns it without FORCE (an owner is subject to it when forced).
@@ -514,16 +525,21 @@ def _read_epochs(cursor: Cursor, rows: Sequence[Sequence[Any]]) -> list[Epoch]:
     ]
 
 
-def _copy_rows(cursor: Cursor, epoch: int, tracked_table: TrackedTable) -> int:
-    """Copy the table's rows into `caverns.epoch_row` under *epoch*; the number of rows, or `EpochRefused`."""
-    schema, table, key = tracked_table.schema, tracked_table.table, list(tracked_table.key)
-    cursor.execute(_COMPOSE_COPY_SQL, (_COPY_TEMPLATE, schema, table, key, epoch))
+def _run_composed(cursor: Cursor, compose_sql: str, params: Sequence[Any]) -> Sequence[Any]:
+    """Have PostgreSQL compose a statement with *compose_sql*, run it and return its one row."""
+    cursor.execute(compose_sql, params)
     composed = cursor.fetchone()
     assert composed is not None  # a SELECT without FROM returns its row
     cursor.execute(composed[0])
-    counts = cursor.fetchone()
-    assert counts is not None  # an aggregate returns its row
-    read, inserted, nulls = counts
+    found = cursor.fetchone()
+    assert found is not None  # an aggregate returns its row
+    return found
+
+
+def _copy_rows(cursor: Cursor, epoch: int, tracked_table: TrackedTable) -> int:
+    """Copy the table's rows into `caverns.epoch_row` under *epoch*; the number of rows, or `EpochRefused`."""
+    schema, table, key = tracked_table.schema, tracked_table.table, list(tracked_table.key)
+    read, inserted, nulls = _run_composed(cursor, _COMPOSE_COPY_SQL, (_COPY_TEMPLATE, schema, table, key, epoch))
     columns = ", ".join(key)
     if nulls:  # first: a repeated null key is a null key, not a duplicate
         raise EpochRefused(f"the key ({columns}) of {schema}.{table} has nulls")
@@ -574,15 +590,48 @@ def _btree_entry_limit(cursor: Cursor) -> int:
     return int((found[0] - 56) // 3 // 8 * 8 - 8)
 
 
-def _check_key_size(cursor: Cursor, tracked_table: TrackedTable, limit: int) -> None:
-    """Refuse a table whose largest key would not fit in the index entry of `epoch_row`'s primary key."""
+def _try_composed(cursor: Cursor, compose_sql: str, params: Sequence[Any]) -> Sequence[Any] | Exception:
+    """`_run_composed` under a savepoint: a data exception is rolled back and returned, any other error raised."""
+    cursor.execute(_SAVEPOINT_SQL)
+    try:
+        found = _run_composed(cursor, compose_sql, params)
+    except Exception as error:
+        if not (sqlstate(error) or "").startswith(_DATA_EXCEPTION_CLASS):
+            raise
+        cursor.execute(_ROLLBACK_TO_SAVEPOINT_SQL)
+        return error
+    cursor.execute(_RELEASE_SAVEPOINT_SQL)
+    return found
+
+
+def _refuse_unstorable(
+    cursor: Cursor, schema: str, table: str, columns: Sequence[Column], failure: Exception
+) -> NoReturn:
+    """Refuse, naming the first column that fails alone, the table whose read raised *failure*; else raise *failure*.
+
+    The message holds the server's primary message only: DETAIL and CONTEXT may quote the row.
+    """
+    for column in columns:
+        params = (_COLUMN_READ_TEMPLATE, schema, table, column.name)
+        error = _try_composed(cursor, _COMPOSE_COLUMN_READ_SQL, params)
+        if isinstance(error, Exception):
+            raise EpochRefused(
+                f"column {column.name!r} of {schema}.{table} has a value that to_jsonb cannot store "
+                f"({recorded_error(error)}): correct the value, or unregister the table"
+            ) from failure
+    raise failure
+
+
+def _check_key_size(cursor: Cursor, tracked_table: TrackedTable, columns: Sequence[Column], limit: int) -> None:
+    """Refuse a table whose largest key would not fit in the index entry of `epoch_row`'s primary key.
+
+    This is the first read of the rows, each turned into jsonb whole, so a value that cannot be is refused here.
+    """
     schema, table = tracked_table.schema, tracked_table.table
-    cursor.execute(_COMPOSE_KEY_SIZE_SQL, (_KEY_SIZE_TEMPLATE, schema, table, list(tracked_table.key)))
-    composed = cursor.fetchone()
-    assert composed is not None  # a SELECT without FROM returns its row
-    cursor.execute(composed[0])
-    found = cursor.fetchone()
-    assert found is not None  # an aggregate returns its row
+    params = (_KEY_SIZE_TEMPLATE, schema, table, list(tracked_table.key))
+    found = _try_composed(cursor, _COMPOSE_KEY_SIZE_SQL, params)
+    if isinstance(found, Exception):
+        _refuse_unstorable(cursor, schema, table, columns, found)
     if found[0] is None:  # no rows
         return
     size = int(found[0]) + _ENTRY_OVERHEAD
@@ -659,10 +708,13 @@ def snapshot(
     *name*, `LedgerNotInstalled` before `install()` and `EpochRefused` for a name that is taken (a deleted epoch's
     too), no registered table, a registered table or key column that no longer exists, a table with row-level security
     the current role does not bypass (it owns the table without `FORCE`, has `BYPASSRLS` or is a superuser), a key
-    with duplicates or nulls and a key too large for an index entry; each refusal comes before any row is copied.
+    with duplicates or nulls, a key too large for an index entry and a value `to_jsonb` cannot store (in `json`, a
+    `\\u0000` or a lone surrogate; the table and column are named). Nulls and duplicates are found by the copy, every
+    other refusal before any row is copied.
 
     *max_bytes* (None: no limit; else a positive integer) bounds the estimate of the registered tables' size
-    (`pg_table_size`, logged at INFO): a larger one raises `EpochRefused`. `ChangesetError` for a bad one.
+    (`pg_table_size`, partitions and inheritance children included, logged at INFO): a larger one raises
+    `EpochRefused`. `ChangesetError` for a bad one.
 
     *lock_timeout* is the seconds the call waits for Caverns' advisory lock (a timeout raises `CavernsError`) and,
     in the copying transaction, for each lock on a source table (a timeout there raises the driver's error, after
@@ -704,7 +756,8 @@ def snapshot(
             _check_size(cursor, name, registered, max_bytes)
             entry_limit = _btree_entry_limit(cursor)
             for tracked_table in registered:
-                _check_key_size(cursor, tracked_table, entry_limit)
+                live = columns_of[(tracked_table.schema, tracked_table.table)]
+                _check_key_size(cursor, tracked_table, live, entry_limit)
             for tracked_table in registered:
                 schema, table, key = tracked_table.schema, tracked_table.table, tracked_table.key
                 row_count = _copy_rows(cursor, created[0], tracked_table)

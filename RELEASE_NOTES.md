@@ -15,6 +15,13 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
 - `as_of`, `diff`, the fingerprint, `drift` and `apply`'s drift check each read one consistent view (REPEATABLE READ),
   so a change committed by another session during the read no longer mixes two states (the package README,
   "Infinite, the fingerprint", states what catalog functions can still show).
+- `snapshot`'s `max_bytes` estimate now counts inheritance children at any depth, whose rows the snapshot copies.
+  **Upgrade:** a snapshot of a parent with large inheritance children that passed in v0.1.0 may now be refused: raise
+  `max_bytes`.
+- A `json` value that `to_jsonb` cannot store (a `\u0000` escape, a lone surrogate, a number beyond `numeric`'s range)
+  now makes `snapshot` raise `EpochRefused` naming the table and column, not the driver's error; nothing is written,
+  as before. **Upgrade:** code that caught the driver's error must catch `EpochRefused` (the error is its
+  `__cause__`).
 
 ### Phase 10 — Ledger and concurrency
 

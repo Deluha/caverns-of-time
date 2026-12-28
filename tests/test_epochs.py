@@ -959,6 +959,168 @@ def test_snapshot_estimates_a_partitioned_table_by_its_partitions(
         snapshot(ledger_conn, "parts again", max_bytes=expected - 1)
 
 
+def _sizes(conn: Any, *tables: str) -> int:
+    """The summed `pg_table_size` of the tables of the test schema, a table named twice counted twice."""
+    sizes = [_query(conn, f"SELECT pg_table_size('{SCHEMA}.{table}')")[0][0] for table in tables]
+    return int(sum(sizes))
+
+
+@pytest.mark.parametrize(
+    ("statements", "registered", "counted"),
+    [
+        pytest.param(
+            (
+                f"CREATE TABLE {SCHEMA}.tree (id int, n int) PARTITION BY RANGE (id)",
+                f"CREATE TABLE {SCHEMA}.low PARTITION OF {SCHEMA}.tree FOR VALUES FROM (0) TO (10)",
+                f"CREATE TABLE {SCHEMA}.high PARTITION OF {SCHEMA}.tree FOR VALUES FROM (10) TO (30)"
+                " PARTITION BY RANGE (id)",
+                f"CREATE TABLE {SCHEMA}.leaf PARTITION OF {SCHEMA}.high FOR VALUES FROM (10) TO (30)",
+                f"INSERT INTO {SCHEMA}.tree VALUES (1, 1), (11, 2)",
+            ),
+            ("tree",),
+            ("low", "leaf"),
+            id="partition tree",
+        ),
+        pytest.param(
+            (
+                f"CREATE TABLE {SCHEMA}.tree (id int, n int)",
+                f"CREATE TABLE {SCHEMA}.low () INHERITS ({SCHEMA}.tree)",
+                f"CREATE TABLE {SCHEMA}.high () INHERITS ({SCHEMA}.tree)",
+                f"CREATE TABLE {SCHEMA}.leaf () INHERITS ({SCHEMA}.low, {SCHEMA}.high)",
+                f"CREATE TABLE {SCHEMA}.deeper () INHERITS ({SCHEMA}.leaf)",
+                *(
+                    f"INSERT INTO {SCHEMA}.{table} VALUES ({id_}, 0)"
+                    for id_, table in enumerate(("tree", "low", "high", "leaf", "deeper"))
+                ),
+            ),
+            ("tree",),
+            ("tree", "low", "high", "leaf", "deeper"),
+            id="inheritance at depth, two paths to one child",
+        ),
+        pytest.param(
+            (
+                f"CREATE TABLE {SCHEMA}.tree (id int, n int)",
+                f"CREATE TABLE {SCHEMA}.low () INHERITS ({SCHEMA}.tree)",
+                f"INSERT INTO {SCHEMA}.tree VALUES (1, 0)",
+                f"INSERT INTO {SCHEMA}.low VALUES (2, 0)",
+            ),
+            ("tree", "low"),
+            ("tree", "low", "low"),
+            id="child registered with its parent",
+        ),
+    ],
+)
+def test_snapshot_estimates_every_table_whose_rows_it_reads(
+    ledger_conn: Any,
+    caplog: pytest.LogCaptureFixture,
+    statements: tuple[str, ...],
+    registered: tuple[str, ...],
+    counted: tuple[str, ...],
+) -> None:
+    _installed_with_tables(ledger_conn, *statements)
+    for table in registered:
+        register(ledger_conn, SCHEMA, table, key=["id"])
+    expected = _sizes(ledger_conn, *counted)
+    with caplog.at_level(logging.INFO, logger=epochs.__name__):
+        snapshot(ledger_conn, "tree")
+    message = f"snapshot tree: about {expected} bytes in {len(registered)} tables"
+    assert message in [r.getMessage() for r in caplog.records]
+
+
+def test_snapshot_refuses_above_max_bytes_because_of_an_inheritance_child(ledger_conn: Any) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        f"CREATE TABLE {SCHEMA}.tree (id int PRIMARY KEY, filler text)",
+        f"CREATE TABLE {SCHEMA}.low () INHERITS ({SCHEMA}.tree)",
+        f"INSERT INTO {SCHEMA}.low SELECT i, repeat('x', 100) FROM generate_series(1, 500) i",
+    )
+    register(ledger_conn, SCHEMA, "tree")
+    alone, child = _sizes(ledger_conn, "tree"), _sizes(ledger_conn, "low")
+    assert child > alone
+    with pytest.raises(EpochRefused, match="above max_bytes"):
+        snapshot(ledger_conn, "small", max_bytes=alone + child // 2)
+    _nothing_written(ledger_conn)
+
+
+# --- values jsonb cannot hold -----------------------------------------------------------------
+
+NUL_ESCAPE = r"""'"\u0000"'"""
+LONE_SURROGATE = r"""'{"a": "\ud800"}'"""
+NUL_MESSAGE = "22P05: unsupported Unicode escape sequence"
+SURROGATE_MESSAGE = "22P02: invalid input syntax for type json"
+# A column name that would break a statement composed by hand, as SQL writes it and as it is.
+HOSTILE_SQL = '"we""ird %s {0} \'x\'; --"'
+HOSTILE = "we\"ird %s {0} 'x'; --"
+
+
+def _unstorable(schema: str, table: str, column: str, server: str) -> str:
+    return (
+        f"column {column!r} of {schema}.{table} has a value that to_jsonb cannot store ({server}): "
+        "correct the value, or unregister the table"
+    )
+
+
+@pytest.mark.parametrize(
+    ("type_", "good", "bad", "server"),
+    [
+        pytest.param("json", "'1'", NUL_ESCAPE, NUL_MESSAGE, id="nul escape"),
+        pytest.param("json", "'1'", LONE_SURROGATE, SURROGATE_MESSAGE, id="lone surrogate"),
+        pytest.param("json", "'1'", "'1e1000000'", "22003: value overflows numeric format", id="huge number"),
+        pytest.param("json[]", "'{}'", f"ARRAY[{NUL_ESCAPE}::json]", NUL_MESSAGE, id="array"),
+        pytest.param(f"{SCHEMA}.pair", "NULL", f"ROW({NUL_ESCAPE})", NUL_MESSAGE, id="composite"),
+    ],
+)
+def test_snapshot_names_the_table_and_column_of_a_value_jsonb_cannot_store(
+    ledger_conn: Any, type_: str, good: str, bad: str, server: str
+) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        ONE,
+        f"CREATE TYPE {SCHEMA}.pair AS (j json)",
+        f"CREATE TABLE {SCHEMA}.two (id int PRIMARY KEY, fine json, {HOSTILE_SQL} {type_})",
+        f"INSERT INTO {SCHEMA}.one VALUES (1, 'x')",
+        f"INSERT INTO {SCHEMA}.two VALUES (1, '{{}}', {good}), (2, NULL, {bad})",
+    )
+    register(ledger_conn, SCHEMA, "one")
+    register(ledger_conn, SCHEMA, "two")
+    with pytest.raises(EpochRefused) as refused:
+        snapshot(ledger_conn, "bad")
+    assert str(refused.value) == _unstorable(SCHEMA, "two", HOSTILE, server)
+    assert isinstance(refused.value.__cause__, DRIVER_ERRORS)
+    _nothing_written(ledger_conn)
+    _execute(ledger_conn, f"DELETE FROM {SCHEMA}.two WHERE id = 2")
+    assert [t.row_count for t in snapshot(ledger_conn, "bad").tables] == [1, 1]
+
+
+def test_snapshot_names_a_key_column_of_hostile_names_that_jsonb_cannot_store(ledger_conn: Any) -> None:
+    table = 'ta"ble %I'
+    _installed_with_tables(
+        ledger_conn,
+        f'CREATE TABLE {SCHEMA}."ta""ble %I" (k json, v int)',
+        f'INSERT INTO {SCHEMA}."ta""ble %I" VALUES ({NUL_ESCAPE}, 1)',
+    )
+    register(ledger_conn, SCHEMA, table, key=["k"])
+    with pytest.raises(EpochRefused) as refused:
+        snapshot(ledger_conn, "bad")
+    assert str(refused.value) == _unstorable(SCHEMA, table, "k", NUL_MESSAGE)
+    _nothing_written(ledger_conn)
+
+
+def test_snapshot_keeps_the_drivers_error_when_no_column_fails_alone(
+    ledger_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _installed_with_tables(
+        ledger_conn,
+        f"CREATE TABLE {SCHEMA}.two (id int PRIMARY KEY, j json)",
+        f"INSERT INTO {SCHEMA}.two VALUES (1, {NUL_ESCAPE})",
+    )
+    register(ledger_conn, SCHEMA, "two")
+    monkeypatch.setattr(epochs, "_COLUMN_READ_TEMPLATE", "SELECT length(%1$L || %2$L || %3$L)")
+    with pytest.raises(DRIVER_ERRORS, match="unsupported Unicode escape sequence"):
+        snapshot(ledger_conn, "bad")
+    _nothing_written(ledger_conn)
+
+
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "1"])
 def test_snapshot_refuses_a_max_bytes_that_is_not_valid(ledger_conn: Any, value: Any) -> None:
     _installed_with_tables(ledger_conn, ONE)

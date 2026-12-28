@@ -574,14 +574,15 @@ the call ends. The epoch name
 follows the label rules and is unique for good: a deleted epoch keeps its name. A refusal rolls everything back,
 so nothing is written: no registered table, a name taken, a registered table or key column that no longer exists,
 a key with duplicates or with nulls (nulls are checked first, so two rows with a null key report nulls, not duplicates;
-only a key column's own null counts: an array key holding a null element is a valid key). Three more refusals come
+only a key column's own null counts: an array key holding a null element is a valid key). Four more refusals come
 before any row is copied, after every registered table and key column is found (the epoch's catalog row is
 inserted first and rolled back with the rest). **Row-level security:** a table with row-level security is refused
 (`EpochRefused`, naming the table and the role) unless the current role is a superuser, has `BYPASSRLS`, or owns the
 table and the table has no `FORCE ROW LEVEL SECURITY`, because a copy would hold only the rows the role can see;
 `row_security` is also set `off` in the snapshot's transaction, so PostgreSQL raises an error instead of filtering
-if a policy applies anyway. **Size:** the `pg_table_size` of the registered tables (a partitioned table counts its
-partitions) is logged at INFO (`snapshot NAME: about N bytes in M tables`); above `max_bytes` (default 1 GiB, a
+if a policy applies anyway. **Size:** the `pg_table_size` of the registered tables, each with its partitions and
+inheritance children at any depth, whose rows the copy reads too (a relation counts once per registered table, so a
+child registered beside its parent counts for both, as it is copied twice), is logged at INFO (`snapshot NAME: about N bytes in M tables`); above `max_bytes` (default 1 GiB, a
 positive integer, `None` for no limit; anything else is a `ChangesetError`) the snapshot is refused (`EpochRefused`).
 The estimate is the tables' size on disk, not the size of the copy, which `jsonb` can make larger or smaller.
 **Key size:** the largest `epoch_row` primary-key entry a table would need (its key as stored, the schema and table
@@ -589,7 +590,12 @@ names, the epoch, an index entry header and an alignment allowance) must fit the
 server's `block_size` (2,704 bytes on 8 kB pages); a longer key is refused with the table named, where the copy would
 otherwise fail with the driver's own error. The size is measured uncompressed, so the check is conservative: a long
 but compressible key that an index could have stored compressed is refused too. Declare a shorter key. Checking it
-reads each table once more, streaming (it does not hold the rows). The copy of a table is one statement PostgreSQL composes (hard rule 3):
+reads each table once more, streaming (it does not hold the rows). **Values:** `to_jsonb` cannot store every value a
+`json` column can hold, in the column itself or nested in an array or a composite: a `\u0000` escape, a lone surrogate
+or a number beyond `numeric`'s range. The same read finds it, and only then is each column of that table read alone
+to name the first that fails: `EpochRefused` with the table, the column and the server's primary message (correct the
+value, or unregister the table). If no column fails alone, the driver's error is raised. The `EpochRefused` is raised
+from the driver's error, whose DETAIL and CONTEXT can quote the row. The copy of a table is one statement PostgreSQL composes (hard rule 3):
 `format` quotes the schema and table names and the key as literals from a template bound as a value, never built in
 Python. A value's type is not in the row: JSON holds numbers, strings, booleans, nulls, arrays and objects, so
 read a value's type from the epoch's `columns` (`Column.type`, printed by `format_type` with the search path
@@ -1120,8 +1126,8 @@ also with `--format json`):
 - `epochs.snapshot(connection, name, *, lock_timeout=5.0, max_bytes=1073741824) -> Epoch`: copies every registered table into a new epoch called *name* (a
   label-style name, unique for good). Raises `ChangesetError` for a bad name, `lock_timeout` or `max_bytes`, `CavernsError` when Caverns' lock times out, `LedgerNotInstalled` and `EpochRefused`
   (no registered table, a name taken, a registered table or key column that is gone, a table with row-level security
-  the role does not bypass, a size above `max_bytes`, a key too large for an index entry, a key with duplicates or
-  nulls); a refusal writes nothing. The role needs table-level `SELECT` on each registered table: a role with
+  the role does not bypass, a size above `max_bytes`, a key too large for an index entry, a value `to_jsonb` cannot
+  store, a key with duplicates or nulls); a refusal writes nothing. The role needs table-level `SELECT` on each registered table: a role with
   column-level grants only is refused (`42501`, the driver's error). Logs `snapshot NAME: about N bytes in M tables`, then `took epoch NAME at ledger version V: N rows in M tables`.
 - `epochs.catalog(connection, *, limit=None) -> list[Epoch]`: the epochs newest first, deleted ones included, at
   most *limit* (None: all) in one read-only transaction that writes nothing. Raises `ChangesetError` for a *limit*
