@@ -3,7 +3,7 @@
 The planned scope of the next release. `RELEASE_NOTES.md` records what shipped; this file records
 what is planned. A release's section leaves this file in the release's last phase. Owner decisions are dated.
 
-v0.1.0 shipped on 2026-12-09 and v0.1.1 is prepared (`RELEASE_NOTES.md`); their decisions are in the git history of
+v0.1.0 shipped on 2026-12-09 and v0.2.0 is prepared (`RELEASE_NOTES.md`); their decisions are in the git history of
 this file. No next release scope is approved yet: the candidates are below.
 
 ## Scope rules (owner decisions, 2026-11-22)
@@ -45,13 +45,12 @@ is merged. Kick-off prompt: "Implement Phase N of `ROADMAP.md` following its Run
 6. **Stay in scope.** The scope rules bind every phase. A phase that finds an agreed item infeasible, or
    needs something not listed here, stops and asks the owner; it never narrows or widens scope itself.
 
-## v0.1.1 — for the owner to ratify
+## v0.2.0 — for the owner to ratify
 
 Each item was decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify.
 
 - Snapshot locks: `LOCK TABLE` needs table-level `SELECT` on each registered table, so a role with column-level
-  grants only, which v0.1.0 accepted, is now refused: an exception to the patch rule (a patch refuses what the previous
-  release accepted only where the old result contradicts the documentation or could never work).
+  grants only, which v0.1.0 accepted, is now refused.
 - Snapshot locks: a schema rename and most `ATTACH PARTITION` do not wait for a snapshot; documented as
   limitations, no new refusal.
 - Rebuild settings: the session user and role are put back between runs, with the settings.
@@ -64,10 +63,11 @@ Each item was decided by the session under the owner's delegation, 2026-12-28; f
 - Baseline dump: a dump v0.1.0 already stored cannot be replaced, so `timewalk` restores it as before
   (documented).
 
-Open question for the owner: `README.md`, "Stability", says a patch release never breaks the public surface, while the
-patch rule let v0.1.1 refuse some things v0.1.0 accepted. The promise is unchanged; its wording is the owner's call.
+Numbering the release v0.2.0 keeps the promise of `README.md`, "Stability", that a patch release never breaks the
+public surface. Open question for the owner: the same table promises a deprecation warning for one minor release first,
+and these refusals had none.
 
-## v0.2 — Candidates (scope not approved)
+## Next release — candidates (scope not approved)
 
 - Fingerprint: a new format covering partitions, `NO INHERIT`, security-related view options and dotted names,
   with an upgrade path.

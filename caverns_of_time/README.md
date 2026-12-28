@@ -277,7 +277,7 @@ then), `apply` reads the SQL of each step it is about to run (pending or reappli
 An `accept`ed or already applied step is not checked, so a changeset holding one still loads, preflights and applies.
 `chromie apply` reports the refusal and exits 2.
 
-**`COMMIT` in a step.** `COMMIT`, `END`, `COMMIT AND CHAIN` and `BEGIN` in a transactional step are accepted in v0.1.x
+**`COMMIT` in a step.** `COMMIT`, `END`, `COMMIT AND CHAIN` and `BEGIN` in a transactional step are accepted
 and not recommended. Murozond rates them `unknown` (transaction control), so `apply` runs such a step only when
 `acknowledge` names it. `BEGIN` alone changes nothing: the step already runs in a transaction, and PostgreSQL only
 warns. `COMMIT` (or `END`) ends that transaction, so the step is no longer one unit with its ledger row:
@@ -1338,9 +1338,9 @@ also with `--format json`):
   setting, and with it off a backslash in a plain string can hide a statement from the classifier, and from the count
   of a check's statements and the refusal of those a step cannot run. A `SET
   standard_conforming_strings = off` in one step also makes a later step's plain strings read differently from how
-  Murozond reads them. Not tightened in v0.1.
+  Murozond reads them. Not tightened yet.
 - `ALTER DOMAIN ... ADD CONSTRAINT` without `NOT VALID` and `ALTER DOMAIN ... SET NOT NULL` scan every column of the
-  domain but are not flagged. Not tightened in v0.1.
+  domain but are not flagged. Not tightened yet.
 - A run stopped after its first row but before its last (killed, connection lost) leaves the latest fingerprint older than
   the ledger; the next `apply` then reads the run's own effect as drift and refuses by default: check `chromie
   drift`, then apply once with `on_drift="warn"`.
