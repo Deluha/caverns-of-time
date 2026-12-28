@@ -7,7 +7,10 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import psycopg
@@ -28,7 +31,13 @@ from caverns_of_time.errors import (
 )
 from caverns_of_time.infinite import fingerprint as take_fingerprint
 from caverns_of_time.nozdormu import Changeset, Status, Step, apply, baseline, history, install, preflight
-from tests.conftest import RUNNER_GRANTS, WAIT_SECONDS, throwaway_roles, wait_for_a_waiting_lock
+from tests.conftest import (
+    RUNNER_GRANTS,
+    WAIT_SECONDS,
+    throwaway_roles,
+    wait_for_a_refused_try,
+    watch_refused_lock_tries,
+)
 
 DRIVER_ERRORS = (psycopg.Error, psycopg2.Error)
 SCHEMA = Step("schema", "CREATE SCHEMA nozdormu_test", check="SELECT to_regnamespace('nozdormu_test') IS NOT NULL")
@@ -57,6 +66,8 @@ FIRST_TWO = Changeset("app", [SCHEMA, TABLE])
 # Steps Murozond calls safe: one that changes nothing, and one that waits for a lock on `t` but writes no row.
 NOOP = Step("noop", "SET LOCAL application_name = 'noop'")
 TOUCH = Step("touch", "INSERT INTO nozdormu_test.t SELECT 1 WHERE false")
+HELD_ADVISORY_LOCKS = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+PROBE_LOCK = 424242  # an advisory lock only a check under test would take
 
 
 def _query(conn: Any, sql: str, params: tuple[Any, ...] | None = None) -> list[tuple[Any, ...]]:
@@ -172,6 +183,84 @@ def test_install_refuses_a_connection_with_uncommitted_work(ledger_conn: Any) ->
     ledger_conn.commit()
     assert _exists(ledger_conn, "nozdormu_test.caller_work")
     assert not _exists(ledger_conn, "caverns.ledger")
+
+
+# --- install and the ledger's triggers -----------------------------------------------------
+
+LEDGER_TRIGGERS = ("ledger_no_update_delete", "ledger_no_truncate")
+BROKEN_TRIGGERS = {
+    "missing": ("DROP TRIGGER {} ON caverns.ledger", "is missing"),
+    "disabled": ("ALTER TABLE caverns.ledger DISABLE TRIGGER {}", "is disabled"),
+    "replica": ("ALTER TABLE caverns.ledger ENABLE REPLICA TRIGGER {}", "fires for replicas only"),
+}
+
+
+def _refusal_of(states: str) -> str:
+    return (
+        f"caverns.ledger is not append-only ({states}), so its rows prove nothing and install refuses: check them, "
+        'then restore the triggers as described under "The ledger\'s triggers" in '
+        "https://github.com/deluha/caverns-of-time/blob/main/caverns_of_time/README.md"
+    )
+
+
+@pytest.mark.parametrize("trigger", LEDGER_TRIGGERS)
+@pytest.mark.parametrize("state", BROKEN_TRIGGERS)
+def test_install_refuses_a_ledger_without_a_firing_trigger_and_writes_nothing(
+    ledger_conn: Any, state: str, trigger: str
+) -> None:
+    statement, described = BROKEN_TRIGGERS[state]
+    _execute(ledger_conn, nozdormu._LEDGER_DDL_SQL)  # no row yet: `install` would write every own step
+    _execute(ledger_conn, statement.format(trigger))
+    with pytest.raises(CavernsError) as refused:
+        install(ledger_conn)
+    assert str(refused.value) == _refusal_of(f"trigger {trigger} {described}")
+    _assert_idle(ledger_conn)
+    assert _query(ledger_conn, "SELECT count(*) FROM caverns.ledger") == [(0,)]
+    assert not _exists(ledger_conn, "caverns.fingerprint")
+    assert _query(ledger_conn, HELD_ADVISORY_LOCKS) == [(0,)]
+
+
+def test_install_names_every_trigger_of_an_installed_ledger_that_does_not_fire(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    _execute(ledger_conn, "DROP FUNCTION caverns.ledger_append_only() CASCADE")
+    with pytest.raises(CavernsError) as refused:
+        install(ledger_conn)
+    assert str(refused.value) == _refusal_of(
+        "trigger ledger_no_truncate is missing, trigger ledger_no_update_delete is missing"
+    )
+
+
+def test_install_accepts_triggers_enabled_always(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    for trigger in LEDGER_TRIGGERS:
+        _execute(ledger_conn, f"ALTER TABLE caverns.ledger ENABLE ALWAYS TRIGGER {trigger}")
+    assert install(ledger_conn) == []
+
+
+def _documented_repair() -> str:
+    """The SQL the package README gives to restore the ledger's triggers."""
+    text = (Path(nozdormu.__file__).parent / "README.md").read_text(encoding="utf-8")
+    return text.split("**The ledger's triggers.**", 1)[1].split("```sql\n", 1)[1].split("```", 1)[0]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "DROP FUNCTION caverns.ledger_append_only() CASCADE",
+        "DROP TRIGGER ledger_no_truncate ON caverns.ledger",
+        "ALTER TABLE caverns.ledger DISABLE TRIGGER USER",
+        "ALTER TABLE caverns.ledger ENABLE REPLICA TRIGGER ledger_no_update_delete",
+    ],
+)
+def test_the_documented_statements_restore_the_ledgers_triggers(ledger_conn: Any, damage: str) -> None:
+    install(ledger_conn)
+    _execute(ledger_conn, damage)
+    _execute(ledger_conn, _documented_repair())
+    assert install(ledger_conn) == []
+    for statement in ("UPDATE caverns.ledger SET label = 'x'", "DELETE FROM caverns.ledger"):
+        _refused(ledger_conn, statement, "append-only")
+    _refused(ledger_conn, "TRUNCATE caverns.ledger CASCADE", "append-only")
+    assert _query(ledger_conn, PUBLIC_FUNCTIONS_SQL) == []
 
 
 # --- privileges, Caverns' fourth own step --------------------------------------------------
@@ -718,17 +807,66 @@ def test_preflight_names_the_step_of_a_broken_check(ledger_conn: Any, check: str
     assert _query(ledger_conn, "SELECT count(*) FROM nozdormu_test.t") == [(0,)]
 
 
-def test_a_check_is_one_statement_where_the_driver_reports_a_second(ledger_conn: Any, request: Any) -> None:
+def _preflight_path(conn: Any, changeset: Changeset) -> None:
+    preflight(conn, changeset)
+
+
+def test_a_check_through_to_regclass_runs_before_its_table_exists(ledger_conn: Any) -> None:
     install(ledger_conn)
-    one = Changeset("app", [Step("one", "SELECT 1", "SELECT false")])
-    assert [s.status for s in preflight(ledger_conn, one)] == [Status.PENDING]
-    two = Changeset("app", [Step("two", "SELECT 1", "SELECT false; SELECT true")])
-    if request.node.callspec.params["ledger_conn"] == "psycopg":
-        with pytest.raises(ChangesetError, match="'two'.*one statement"):
-            preflight(ledger_conn, two)
-        _assert_idle(ledger_conn)
-    else:  # psycopg2 cannot report a further result set: the rule is documented there, not detected
-        assert len(preflight(ledger_conn, two)) == 1
+    add = "ALTER TABLE nozdormu_test.t ADD COLUMN email text"
+    named = Step("email", add, check="SELECT EXISTS (SELECT 1 FROM nozdormu_test.t WHERE email IS NOT NULL)")
+    with pytest.raises(ChangesetError, match="the check of step 'email' failed"):
+        apply(ledger_conn, Changeset("app", [SCHEMA, TABLE, named]))
+    assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS  # nothing ran
+    catalog = Step(
+        "email",
+        add,
+        check="SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('nozdormu_test.t')"
+        " AND attname = 'email' AND NOT attisdropped)",
+    )
+    changeset = Changeset("app", [SCHEMA, TABLE, catalog])
+    assert _statuses(ledger_conn, changeset)["email"] is Status.PENDING
+    apply(ledger_conn, changeset)
+    assert _statuses(ledger_conn, changeset)["email"] is Status.APPLIED
+
+
+def _apply_path(conn: Any, changeset: Changeset) -> None:
+    apply(conn, changeset)
+
+
+def _drift_path(conn: Any, changeset: Changeset) -> None:
+    """`drift`'s own check run: the step is recorded as applied, so its preflight does not run the check."""
+    _record(conn, changeset.steps[-1])
+    infinite.drift(conn, changeset)
+
+
+@pytest.mark.parametrize("path", [_preflight_path, _apply_path, _drift_path], ids=["preflight", "apply", "drift"])
+@pytest.mark.parametrize(
+    ("check", "count"),
+    [
+        (f"SELECT pg_advisory_lock({PROBE_LOCK}) IS NULL; SELECT true", 2),
+        (f"SELECT true; SELECT pg_advisory_lock({PROBE_LOCK}) IS NULL;", 2),
+        ("-- nothing but a comment", 0),
+    ],
+)
+def test_a_check_that_is_not_one_statement_is_refused_before_it_runs(
+    ledger_conn: Any, path: Callable[[Any, Changeset], None], check: str, count: int
+) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, FIRST_TWO)
+    changeset = Changeset("app", [SCHEMA, TABLE, Step("two", "CREATE TABLE nozdormu_test.two ()", check)])
+    with pytest.raises(ChangesetError) as refused:
+        path(ledger_conn, changeset)
+    assert str(refused.value) == f"the check of step 'two' must be one statement, not {count}"
+    _assert_idle(ledger_conn)
+    assert _query(ledger_conn, HELD_ADVISORY_LOCKS) == [(0,)]  # a session lock would outlive a rollback
+    assert not _exists(ledger_conn, "nozdormu_test.two")
+
+
+def test_a_check_with_a_trailing_semicolon_and_comments_runs(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    step = Step("one", "SELECT 1", "-- is it there; SELECT 1\nSELECT false; /* no; */ -- end")
+    assert [s.status for s in preflight(ledger_conn, Changeset("app", [step]))] == [Status.PENDING]
 
 
 def test_preflight_refuses_a_connection_that_was_lost(second_conn: Any) -> None:
@@ -743,6 +881,204 @@ def test_preflight_is_read_only_and_leaves_the_connection_clean(ledger_conn: Any
     preflight(ledger_conn, APP)
     assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
     _assert_idle(ledger_conn)
+
+
+# --- statements a step cannot run ----------------------------------------------------------
+
+ROLLS_BACK = (
+    "would end the step's transaction and undo what the step did in it, while the ledger recorded the step as "
+    "applied: remove it (ROLLBACK TO SAVEPOINT is allowed)"
+)
+CLIENT_COPY = (
+    "needs the client to send or receive the data, which a step cannot do: load the rows with INSERT, or use COPY "
+    "with a server-side file"
+)
+
+
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        ("ROLLBACK", f"ROLLBACK {ROLLS_BACK}"),
+        ("rollback work;", f"ROLLBACK {ROLLS_BACK}"),
+        ("ROLLBACK TRANSACTION", f"ROLLBACK {ROLLS_BACK}"),
+        ("ROLLBACK AND CHAIN", f"ROLLBACK {ROLLS_BACK}"),
+        ("ROLLBACK WORK AND NO CHAIN", f"ROLLBACK {ROLLS_BACK}"),
+        ("ABORT", f"ABORT {ROLLS_BACK}"),
+        ("ABORT TRANSACTION", f"ABORT {ROLLS_BACK}"),
+        ("CREATE TABLE nozdormu_test.x (); /* undo */ ROLLBACK", f"statement 2: ROLLBACK {ROLLS_BACK}"),
+        ("COPY nozdormu_test.t FROM STDIN", f"COPY ... FROM STDIN {CLIENT_COPY}"),
+        ("copy nozdormu_test.t (id) from stdin WITH (FORMAT csv)", f"COPY ... FROM STDIN {CLIENT_COPY}"),
+        ("COPY nozdormu_test.t FROM STDOUT", f"COPY ... FROM STDOUT {CLIENT_COPY}"),
+        ("COPY nozdormu_test.t TO STDOUT", f"COPY ... TO STDOUT {CLIENT_COPY}"),
+        ("COPY nozdormu_test.t TO STDIN", f"COPY ... TO STDIN {CLIENT_COPY}"),
+        ("COPY nozdormu_test.from TO STDOUT", f"COPY ... TO STDOUT {CLIENT_COPY}"),
+        ("COPY (SELECT id FROM nozdormu_test.t) TO STDOUT", f"COPY ... TO STDOUT {CLIENT_COPY}"),
+        ("COPY nozdormu_test.t FROM stdin;\n1\n\\.\n", f"statement 1: COPY ... FROM STDIN {CLIENT_COPY}"),
+        ("-- caverns:no-transaction\nCOPY nozdormu_test.t FROM STDIN", f"COPY ... FROM STDIN {CLIENT_COPY}"),
+    ],
+)
+def test_apply_refuses_a_statement_a_step_cannot_run_before_anything_runs(
+    ledger_conn: Any, sql: str, message: str
+) -> None:
+    install(ledger_conn)
+    with pytest.raises(ChangesetError) as refused:
+        apply(ledger_conn, Changeset("app", [SCHEMA, TABLE, Step("bad", sql)]))
+    assert str(refused.value) == f"step 'bad' cannot run: {message}"
+    _assert_idle(ledger_conn)
+    assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
+    assert _query(ledger_conn, "SELECT to_regnamespace('nozdormu_test') IS NULL") == [(True,)]
+    assert [e.label for e in apply(ledger_conn, FIRST_TWO)] == ["schema", "table"]  # the connection is usable
+
+
+@pytest.mark.parametrize(
+    ("control", "survives"),
+    [("COMMIT", True), ("END", True), ("COMMIT AND CHAIN", True), ("BEGIN", False)],
+)
+def test_a_commit_in_a_step_keeps_what_ran_before_it(ledger_conn: Any, control: str, survives: bool) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, FIRST_TWO)
+    sql = f"CREATE TABLE nozdormu_test.a (); {control}; CREATE TABLE nozdormu_test.b (); SELECT 1/0"
+    with pytest.raises(StepFailed):
+        apply(ledger_conn, Changeset("app", [SCHEMA, TABLE, Step("split", sql)]), acknowledge=["split"])
+    # `BEGIN` alone ends nothing, so the step is still one unit.
+    assert _exists(ledger_conn, "nozdormu_test.a") is survives
+    assert not _exists(ledger_conn, "nozdormu_test.b")
+    assert _query(ledger_conn, APP_ROWS)[-1] == ("split", "failed")
+
+
+def test_a_plain_commit_in_the_last_step_is_false_drift_on_psycopg2_only(ledger_conn: Any) -> None:
+    """psycopg2 sends no new BEGIN after it, so the fingerprint is read without its pinned `search_path`."""
+    install(ledger_conn)
+    apply(ledger_conn, Changeset("app", [SCHEMA]))
+    _execute(ledger_conn, "SET search_path = nozdormu_test")  # an unpinned reading now drops the schema's name
+    split = Step("split", "CREATE TABLE nozdormu_test.users (id serial); COMMIT")
+    apply(ledger_conn, Changeset("app", [SCHEMA, split]), acknowledge=["split"])
+    later = Changeset("app", [SCHEMA, split, NOOP])
+    if isinstance(ledger_conn, psycopg2.extensions.connection):
+        with pytest.raises(DriftRefused) as refused:
+            apply(ledger_conn, later)
+        assert [(d.change, d.kind, d.name) for d in refused.value.differences] == [
+            ("changed", "column", "nozdormu_test.users.id")
+        ]
+        assert [e.label for e in apply(ledger_conn, later, on_drift="warn")] == ["noop"]
+    else:
+        assert [e.label for e in apply(ledger_conn, later)] == ["noop"]
+    # Either way, the fingerprint stored by now is a correct one.
+    assert [e.label for e in apply(ledger_conn, Changeset("app", [SCHEMA, split, NOOP, TABLE]))] == ["table"]
+
+
+# Fails the write that follows an `applied` row, the acknowledgement, and lets a `failed` row's through.
+REJECT_AN_APPLIED_ACKNOWLEDGEMENT_SQL = """
+    CREATE SCHEMA nozdormu_test;
+    CREATE FUNCTION nozdormu_test.reject() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF EXISTS (SELECT FROM caverns.ledger WHERE version = NEW.version AND outcome = 'applied') THEN
+            RAISE EXCEPTION 'rejected';
+        END IF;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER reject BEFORE INSERT ON caverns.acknowledgement
+        FOR EACH ROW EXECUTE FUNCTION nozdormu_test.reject();
+"""
+
+
+def test_a_plain_commit_keeps_the_applied_row_of_a_failed_recording_on_psycopg2_only(ledger_conn: Any) -> None:
+    """psycopg2 sends no new BEGIN after it, so the ledger row commits before the write that fails."""
+    install(ledger_conn)
+    _execute(ledger_conn, REJECT_AN_APPLIED_ACKNOWLEDGEMENT_SQL)
+    split = Step("split", "CREATE TABLE nozdormu_test.a (); COMMIT")
+    changeset = Changeset("app", [split])
+    with pytest.raises(StepFailed) as failed:
+        apply(ledger_conn, changeset, acknowledge=["split"])
+    _assert_idle(ledger_conn)
+    assert "rejected" in str(failed.value.__cause__)
+    assert _exists(ledger_conn, "nozdormu_test.a")
+    if isinstance(ledger_conn, psycopg2.extensions.connection):
+        assert _query(ledger_conn, APP_ROWS) == [("split", "applied"), ("split", "failed")]
+        assert _statuses(ledger_conn, changeset) == {"split": Status.APPLIED}
+        assert apply(ledger_conn, changeset) == []
+    else:
+        assert _query(ledger_conn, APP_ROWS) == [("split", "failed")]
+        assert _statuses(ledger_conn, changeset) == {"split": Status.PENDING}
+
+
+def test_apply_refuses_to_reapply_a_recorded_step_it_cannot_run(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    step = Step("bad", "ROLLBACK")
+    _record(ledger_conn, step, checksum="0" * 64)
+    with pytest.raises(ChangesetError, match="step 'bad' cannot run"):
+        apply(ledger_conn, Changeset("app", [step]), reapply=["bad"])
+    assert _query(ledger_conn, APP_ROWS) == [("bad", "applied")]
+
+
+def test_a_recorded_step_that_could_not_run_does_not_block_a_run(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    applied = Step("applied", "ROLLBACK")
+    accepted = Step("accepted", "COPY nozdormu_test.t FROM STDIN", check="SELECT true")
+    changeset = Changeset("app", [applied, accepted, SCHEMA])
+    _record(ledger_conn, applied)
+    entries = apply(ledger_conn, changeset, accept=["accepted"])
+    assert [(e.label, e.outcome) for e in entries] == [("accepted", "accepted"), ("schema", "applied")]
+    assert set(_statuses(ledger_conn, changeset).values()) == {Status.APPLIED}
+    assert apply(ledger_conn, changeset) == []
+
+
+def test_apply_leaves_rollback_prepared_to_the_server(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    step = Step("prepared", "ROLLBACK PREPARED 'x'")
+    acknowledge = [] if murozond.classify(step.sql).risk is murozond.Risk.SAFE else ["prepared"]
+    with pytest.raises(StepFailed):  # the server refuses it inside a transaction
+        apply(ledger_conn, Changeset("app", [step]), acknowledge=acknowledge)
+    assert _query(ledger_conn, APP_ROWS) == [("prepared", "failed")]
+
+
+@pytest.mark.parametrize(
+    "rollback",
+    [
+        "ROLLBACK TO s",
+        "ROLLBACK TO SAVEPOINT s",
+        "rollback work to s",
+        "ROLLBACK TRANSACTION TO SAVEPOINT s",
+    ],
+)
+def test_apply_runs_a_rollback_to_a_savepoint(ledger_conn: Any, rollback: str) -> None:
+    install(ledger_conn)
+    step = Step(
+        "saved",
+        f"CREATE TABLE nozdormu_test.kept (); SAVEPOINT s; CREATE TABLE nozdormu_test.gone (); {rollback}",
+    )
+    apply(ledger_conn, Changeset("app", [SCHEMA, step]), acknowledge=["saved"])
+    assert _query(ledger_conn, APP_ROWS) == [("schema", "applied"), ("saved", "applied")]
+    assert _exists(ledger_conn, "nozdormu_test.kept") and not _exists(ledger_conn, "nozdormu_test.gone")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "-- caverns:no-transaction\nROLLBACK",
+        "COPY (SELECT stdin FROM nozdormu_test.stdin) TO '/dev/null'",
+        "SET LOCAL search_path = nozdormu_test; COPY stdin FROM '/dev/null'",
+        "COPY nozdormu_test.stdin TO '/dev/null'",
+        "COPY nozdormu_test.stdin FROM '/dev/null' WHERE stdin IS DISTINCT FROM stdin",
+        "COPY nozdormu_test.stdin FROM PROGRAM 'true'",
+        "COPY nozdormu_test.\"from\" TO '/dev/null'",
+        "SELECT 'ROLLBACK; COPY t FROM STDIN'",
+        "-- ROLLBACK\n/* ; ROLLBACK; COPY t FROM STDIN */ SELECT 1",
+        'SELECT 1 AS "; ROLLBACK; COPY t FROM STDIN"',
+        "DO $$ BEGIN IF false THEN ROLLBACK; END IF; PERFORM 'COPY t FROM STDIN'; END $$",
+    ],
+)
+def test_apply_runs_sql_that_only_reads_like_a_refused_statement(ledger_conn: Any, sql: str) -> None:
+    install(ledger_conn)
+    _execute(
+        ledger_conn,
+        "CREATE SCHEMA nozdormu_test; CREATE TABLE nozdormu_test.stdin (stdin int);"
+        ' CREATE TABLE nozdormu_test."from" ()',
+    )
+    step = Step("allowed", sql)
+    acknowledge = [] if murozond.classify(sql).risk is murozond.Risk.SAFE else ["allowed"]
+    entries = apply(ledger_conn, Changeset("app", [step]), acknowledge=acknowledge)
+    assert [(e.label, e.outcome) for e in entries] == [("allowed", "applied")]
 
 
 @pytest.mark.parametrize(
@@ -957,6 +1293,8 @@ BAD = Step(
     check="SELECT to_regclass('nozdormu_test.bad') IS NOT NULL",
 )
 LATER = Step("later", "CREATE TABLE nozdormu_test.later (id int)")
+
+
 FAILING = Changeset("app", [SCHEMA, BAD, LATER])
 
 
@@ -1038,24 +1376,150 @@ def test_a_failure_that_cannot_be_recorded_raises_a_caverns_error(
     assert _query(ledger_conn, APP_ROWS) == []
 
 
-def test_apply_skips_a_step_another_runner_applied_after_preflight(ledger_conn: Any) -> None:
-    install(ledger_conn)
-    stale = preflight(ledger_conn, APP)
-    _execute(ledger_conn, SCHEMA.sql)  # the other runner's work; running it again would fail
-    _record(ledger_conn, SCHEMA)
-    entries = nozdormu._apply_statuses(ledger_conn, APP, stale, frozenset(), frozenset(), consumer=False)
-    assert [e.label for e in entries] == ["table", "index"]
-    assert _query(ledger_conn, APP_ROWS) == [("schema", "applied"), ("table", "applied"), ("index", "applied")]
+DEFERRED = Step(
+    "deferred",
+    "CREATE TABLE nozdormu_test.d (id int); "
+    "ALTER TABLE nozdormu_test.d ADD CONSTRAINT d_uniq UNIQUE (id) DEFERRABLE INITIALLY DEFERRED; "
+    "INSERT INTO nozdormu_test.d VALUES (1), (1)",
+)
+DEFERRED_ERROR = '23505: duplicate key value violates unique constraint "d_uniq"'
+FAILED_ROWS = "SELECT version, error, duration_ms FROM caverns.ledger WHERE outcome = 'failed'"
 
 
-def test_apply_refuses_a_step_that_changed_after_preflight(ledger_conn: Any) -> None:
+def test_a_step_that_fails_at_commit_is_rolled_back_recorded_and_raised(ledger_conn: Any) -> None:
     install(ledger_conn)
-    stale = preflight(ledger_conn, APP)
-    _record(ledger_conn, SCHEMA, checksum="0" * 64)  # another runner applied another version
-    with pytest.raises(PreflightRefused, match=r"schema \(conflict\)"):
-        nozdormu._apply_statuses(ledger_conn, APP, stale, frozenset(), frozenset(), consumer=False)
+    changeset = Changeset("app", [SCHEMA, DEFERRED, LATER])
+    with pytest.raises(StepFailed) as failed:
+        apply(ledger_conn, changeset)
     _assert_idle(ledger_conn)
+    assert failed.value.label == "deferred"
+    assert isinstance(failed.value.__cause__, DRIVER_ERRORS)
+    assert _query(ledger_conn, APP_ROWS) == [("schema", "applied"), ("deferred", "failed")]
+    ((version, error, duration),) = _query(ledger_conn, FAILED_ROWS)
+    assert (version, error) == (failed.value.version, DEFERRED_ERROR) and duration >= 0
+    assert not _exists(ledger_conn, "nozdormu_test.d")
+    assert not _exists(ledger_conn, "nozdormu_test.later")
+    assert _statuses(ledger_conn, changeset) == {
+        "schema": Status.APPLIED,
+        "deferred": Status.PENDING,
+        "later": Status.PENDING,
+    }
+
+
+def test_a_last_step_that_fails_at_commit_keeps_its_acknowledgement_drift_and_fingerprint(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, Changeset("app", [SCHEMA, TABLE]))
+    _execute(ledger_conn, "CREATE TABLE nozdormu_test.oob ()")
+    risky = Step("risky", f"{DEFERRED.sql}; DELETE FROM nozdormu_test.t")
+    with pytest.raises(StepFailed) as failed:
+        apply(ledger_conn, Changeset("app", [SCHEMA, TABLE, risky]), acknowledge=["risky"], on_drift="warn")
+    version = failed.value.version
+    assert [row[:2] for row in _query(ledger_conn, FAILED_ROWS)] == [(version, DEFERRED_ERROR)]
+    assert [row[:2] for row in _query(ledger_conn, ACKNOWLEDGEMENTS)] == [(version, "destructive")]
+    assert [row[0] for row in _query(ledger_conn, DRIFT_ROWS)] == [version]
+    assert _query(ledger_conn, FINGERPRINT_ROWS)[-1][0] == version
+
+
+def test_a_step_that_leaves_a_role_without_rights_on_caverns_is_recorded_as_failed(
+    ledger_conn: Any, roles: tuple[str, str, str]
+) -> None:
+    install(ledger_conn)
+    before = _query(ledger_conn, "SELECT current_user, session_user")
+    switch = Step("switch", f"SET ROLE {roles[1]}")
+    with pytest.raises(StepFailed) as failed:
+        apply(ledger_conn, Changeset("app", [switch, LATER]))
+    _assert_idle(ledger_conn)
+    assert failed.value.label == "switch"
+    assert _query(ledger_conn, "SELECT current_user, session_user") == before
+    ((version, error, _),) = _query(ledger_conn, FAILED_ROWS)
+    assert version == failed.value.version and error.startswith("42501: ")
+    assert _query(ledger_conn, APP_ROWS) == [("switch", "failed")]
+
+
+def test_an_accepted_step_whose_row_cannot_be_written_raises_the_drivers_error(
+    ledger_conn: Any, roles: tuple[str, str, str]
+) -> None:
+    _as_a_role_that_cannot_write_the_ledger(ledger_conn, roles[2])
+    with pytest.raises(DRIVER_ERRORS):
+        apply(ledger_conn, Changeset("app", [Step("present", "SELECT 1", check="SELECT true")]), accept=["present"])
+    _run(ledger_conn, "RESET ROLE")
+    assert _query(ledger_conn, APP_ROWS) == []
+
+
+# What a terminated backend's statement or commit raises: psycopg 3 reports the server's message, psycopg2 the closed
+# socket; the clean-up after it would report a connection that is already lost or closed.
+TERMINATED = "terminating connection due to administrator command|server closed the connection unexpectedly"
+TERMINATE_SQL = "SELECT pg_terminate_backend(pg_backend_pid())"
+TERMINATE_AT_COMMIT_SQL = """
+CREATE TABLE nozdormu_test.gone (id int);
+CREATE FUNCTION nozdormu_test.terminate() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_terminate_backend(pg_backend_pid());
+    PERFORM pg_sleep(10);
+    RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER terminate AFTER INSERT ON nozdormu_test.gone DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION nozdormu_test.terminate();
+INSERT INTO nozdormu_test.gone VALUES (1)
+"""
+
+
+@pytest.mark.parametrize(
+    ("sql", "acknowledge"),
+    [
+        (f"CREATE TABLE nozdormu_test.gone (); {TERMINATE_SQL}", ["lost"]),
+        (f"-- caverns:no-transaction\n{TERMINATE_SQL}", ["lost"]),
+        (TERMINATE_AT_COMMIT_SQL, []),  # Murozond calls it safe
+    ],
+    ids=["in-a-transaction", "outside-a-transaction", "at-commit"],
+)
+def test_a_connection_lost_during_a_step_raises_the_drivers_error_and_records_nothing(
+    ledger_conn: Any, second_conn: Any, sql: str, acknowledge: list[str]
+) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, Changeset("app", [SCHEMA]))
+    lost = Step("lost", sql)
+    with pytest.raises(DRIVER_ERRORS, match=TERMINATED):
+        apply(second_conn, Changeset("app", [SCHEMA, lost, LATER]), acknowledge=acknowledge)
+    assert second_conn.closed
     assert _query(ledger_conn, APP_ROWS) == [("schema", "applied")]
+    assert not _exists(ledger_conn, "nozdormu_test.gone")
+    assert not _exists(ledger_conn, "nozdormu_test.later")
+
+
+class _Boom(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        _connection.transaction,
+        _connection.read_only,
+        lambda conn: _connection.autocommit(conn, lock_timeout=1.0),
+    ],
+    ids=["transaction", "read_only", "autocommit"],
+)
+def test_a_failing_clean_up_does_not_replace_the_blocks_error(second_conn: Any, block: Any) -> None:
+    with pytest.raises(_Boom):
+        with block(second_conn):
+            second_conn.close()  # the rollback, or switching autocommit off, fails from here on
+            raise _Boom
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        _connection.transaction,
+        _connection.read_only,
+        lambda conn: _connection.autocommit(conn, lock_timeout=None),
+    ],
+    ids=["transaction", "read_only", "autocommit"],
+)
+def test_a_clean_up_that_fails_after_the_block_succeeded_raises(second_conn: Any, block: Any) -> None:
+    with pytest.raises(DRIVER_ERRORS):
+        with block(second_conn):
+            second_conn.close()
 
 
 RACE_STEP = Step("race", "CREATE TABLE nozdormu_test.race_t ()")
@@ -1064,7 +1528,10 @@ RACE_ROWS = "SELECT label, outcome FROM caverns.ledger WHERE changeset = 'race' 
 REPEATABLE_READ_SQL = "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
 
 
-def test_a_runner_waits_for_the_lock_and_reads_the_ledger_after_it(ledger_conn: Any, second_conn: Any) -> None:
+def test_a_runner_waits_for_the_lock_and_reads_the_ledger_after_it(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused = watch_refused_lock_tries(monkeypatch)
     install(ledger_conn)
     _execute(ledger_conn, SCHEMA.sql)
     _execute(ledger_conn, REPEATABLE_READ_SQL)  # a snapshot taken before the wait would miss the other runner
@@ -1081,7 +1548,7 @@ def test_a_runner_waits_for_the_lock_and_reads_the_ledger_after_it(ledger_conn: 
     runner = threading.Thread(target=run, daemon=True)
     runner.start()
     try:
-        wait_for_a_waiting_lock(second_conn)
+        wait_for_a_refused_try(refused)
         with second_conn.cursor() as cursor:  # the other runner's work, under the lock it holds
             cursor.execute(RACE_STEP.sql)
             nozdormu._insert(cursor, RACE.name, RACE_STEP, "applied")
@@ -1122,11 +1589,75 @@ def test_apply_gives_up_waiting_for_caverns_lock_with_a_caverns_error(ledger_con
     finally:
         _release_caverns_lock(second_conn)
     assert not isinstance(refused.value, StepFailed)
-    assert _connection.sqlstate(refused.value.__cause__) == "55P03"  # type: ignore[arg-type]
+    assert refused.value.__cause__ is None  # Caverns gave up itself: no driver error is behind it
+    assert refused.value.__context__ is None
     _assert_idle(ledger_conn)
     assert _query(ledger_conn, APP_ROWS) == []
     assert not _exists(ledger_conn, "nozdormu_test.t")
     assert [e.label for e in apply(ledger_conn, APP, lock_timeout=0.2)] == ["schema", "table", "index"]
+
+
+@contextmanager
+def _caverns_lock(conn: Any, level: str, lock_timeout: float | None) -> Iterator[None]:
+    """Caverns' advisory lock on *conn*, taken at the transaction or the session level."""
+    if level == "session":
+        with _connection.session_lock(conn, committed="the work is done", lock_timeout=lock_timeout):
+            yield
+    else:
+        with _connection.transaction(conn) as cursor:
+            _connection.lock(cursor, lock_timeout=lock_timeout)
+            yield
+
+
+@pytest.mark.parametrize("level", ["transaction", "session"])
+def test_with_no_lock_timeout_the_wait_ends_at_the_sessions_own(ledger_conn: Any, second_conn: Any, level: str) -> None:
+    _execute(ledger_conn, "SET lock_timeout = '200ms'")
+    _hold_caverns_lock(second_conn)
+    try:
+        started = time.monotonic()
+        with pytest.raises(CavernsError, match=r"advisory lock: gave up waiting \(lock_timeout\)"):
+            with _caverns_lock(ledger_conn, level, None):
+                pytest.fail("the block must not run")
+        assert 0.2 <= time.monotonic() - started < WAIT_SECONDS
+    finally:
+        _release_caverns_lock(second_conn)
+    _assert_idle(ledger_conn)
+    assert _query(ledger_conn, HELD_ADVISORY_LOCKS) == [(0,)]
+
+
+@pytest.mark.parametrize("level", ["transaction", "session"])
+@pytest.mark.parametrize(("lock_timeout", "setting", "seen"), [(None, "0", "0"), (5.0, "7s", "5s")])
+def test_a_waiter_takes_the_lock_once_it_is_free_and_keeps_its_settings(
+    ledger_conn: Any,
+    second_conn: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    level: str,
+    lock_timeout: float | None,
+    setting: str,
+    seen: str,
+) -> None:
+    """With no timeout anywhere the wait is unbounded; what the transaction was given survives the refused tries."""
+    _execute(ledger_conn, REPEATABLE_READ_SQL)
+    _execute(ledger_conn, f"SET lock_timeout = '{setting}'")
+    _hold_caverns_lock(second_conn)
+    outcome: dict[str, Any] = {}
+    releaser = _release_caverns_lock_when_a_runner_has_waited(
+        second_conn, outcome, watch_refused_lock_tries(monkeypatch)
+    )
+    try:
+        with _caverns_lock(ledger_conn, level, lock_timeout):
+            held = _query(ledger_conn, HELD_ADVISORY_LOCKS) if level == "session" else None
+            if level == "transaction":
+                with ledger_conn.cursor() as cursor:
+                    cursor.execute("SELECT current_setting('lock_timeout'), current_setting('transaction_isolation')")
+                    assert tuple(cursor.fetchone()) == (seen, "read committed")
+                    cursor.execute(HELD_ADVISORY_LOCKS)
+                    held = [tuple(cursor.fetchone())]
+    finally:
+        releaser.join(WAIT_SECONDS)
+    assert "error" not in outcome
+    assert held == [(1,)]
+    assert _query(ledger_conn, HELD_ADVISORY_LOCKS) == [(0,)]
 
 
 def test_the_lock_timeout_message_names_whole_seconds_without_a_decimal(ledger_conn: Any, second_conn: Any) -> None:
@@ -1187,17 +1718,19 @@ def test_a_step_that_waits_for_a_lock_fails_with_the_lock_error_recorded(ledger_
 HELD_SECONDS = 0.5
 
 
-def _release_caverns_lock_when_a_runner_has_waited(holder: Any, outcome: dict[str, Any]) -> threading.Thread:
+def _release_caverns_lock_when_a_runner_has_waited(
+    holder: Any, outcome: dict[str, Any], refused: threading.Event
+) -> threading.Thread:
     """Release the advisory lock *holder* has taken, but only after a runner is seen waiting for it for a while.
 
-    Deterministic: the thread polls `pg_locks` until a waiter is queued, then lets HELD_SECONDS pass (several
+    Deterministic: the thread waits until a runner was refused the lock, then lets HELD_SECONDS pass (several
     times any `lock_timeout` the tests use) before it unlocks, so a wait bounded by that timeout has certainly
     failed by then. The caller must not use *holder* until the thread has joined.
     """
 
     def release() -> None:
         try:
-            wait_for_a_waiting_lock(holder)
+            wait_for_a_refused_try(refused)
             time.sleep(HELD_SECONDS)
             _release_caverns_lock(holder)
         except BaseException as error:  # reported by the test
@@ -1206,70 +1739,6 @@ def _release_caverns_lock_when_a_runner_has_waited(holder: Any, outcome: dict[st
     thread = threading.Thread(target=release, daemon=True)
     thread.start()
     return thread
-
-
-def _write_planned_step(conn: Any, label: str, *, first: bool, lock_timeout: float | None) -> Any:
-    """What `apply` does for one planned, pending step of APP: `_write_step` in the step's own transaction."""
-    status = next(s for s in preflight(conn, APP) if s.step.label == label)
-    return nozdormu._write_step(
-        conn, APP, status, "applied", consumer=True, first=first, last=True, lock_timeout=lock_timeout
-    )
-
-
-def test_a_later_step_waits_for_caverns_lock_without_a_timeout(ledger_conn: Any, second_conn: Any) -> None:
-    """After an earlier step committed, the run's next wait for the lock outlasts `lock_timeout`, then goes on.
-
-    The run is cut at the step: a second session cannot be made to take the lock between two steps of a real
-    `apply`, so the per-step writer is called as `apply` calls it for its second step.
-    """
-    install(ledger_conn)
-    apply(ledger_conn, Changeset("app", [SCHEMA]))
-    _hold_caverns_lock(second_conn)
-    outcome: dict[str, Any] = {}
-    releaser = _release_caverns_lock_when_a_runner_has_waited(second_conn, outcome)
-    try:
-        entry = _write_planned_step(ledger_conn, "table", first=False, lock_timeout=0.1)
-    finally:
-        releaser.join(WAIT_SECONDS)
-    assert "error" not in outcome
-    assert (entry.label, entry.outcome) == ("table", "applied")
-    assert _query(ledger_conn, APP_ROWS) == [("schema", "applied"), ("table", "applied")]
-    assert _exists(ledger_conn, "nozdormu_test.t")
-    stored = _query(ledger_conn, "SELECT count(*) FROM caverns.fingerprint WHERE version = %s", (entry.version,))
-    assert stored == [(1,)]
-
-
-def test_the_first_step_still_gives_up_waiting_for_caverns_lock(ledger_conn: Any, second_conn: Any) -> None:
-    install(ledger_conn)
-    _hold_caverns_lock(second_conn)
-    try:
-        with pytest.raises(CavernsError, match=r"advisory lock: gave up waiting after 0\.2 seconds"):
-            _write_planned_step(ledger_conn, "schema", first=True, lock_timeout=0.2)
-    finally:
-        _release_caverns_lock(second_conn)
-    _assert_idle(ledger_conn)
-    assert _query(ledger_conn, APP_ROWS) == []
-    assert not _exists(ledger_conn, "nozdormu_test")
-
-
-def test_a_failure_is_recorded_after_waiting_for_caverns_lock_without_a_timeout(
-    ledger_conn: Any, second_conn: Any
-) -> None:
-    install(ledger_conn)
-    _hold_caverns_lock(second_conn)
-    outcome: dict[str, Any] = {}
-    releaser = _release_caverns_lock_when_a_runner_has_waited(second_conn, outcome)
-    try:
-        failed = nozdormu._record_failure(
-            ledger_conn, APP, SCHEMA, ValueError("boom"), 1, consumer=False, lock_timeout=0.1
-        )
-    finally:
-        releaser.join(WAIT_SECONDS)
-    assert "error" not in outcome
-    assert failed.label == "schema"
-    assert _query(ledger_conn, "SELECT label, outcome, error FROM caverns.ledger WHERE changeset = 'app'") == [
-        ("schema", "failed", "boom")
-    ]
 
 
 def test_a_later_steps_own_lock_wait_is_still_bounded(ledger_conn: Any, second_conn: Any) -> None:
@@ -1300,36 +1769,6 @@ def test_a_later_steps_own_lock_wait_is_still_bounded(ledger_conn: Any, second_c
     assert _connection.sqlstate(failed.__cause__) == "55P03"  # type: ignore[arg-type]
     rows = _query(ledger_conn, "SELECT label, outcome FROM caverns.ledger WHERE changeset = 'app' ORDER BY version")
     assert rows[-2:] == [("noop", "applied"), ("touch", "failed")]  # `touch` is the run's second step
-
-
-def test_the_wait_after_a_skipped_first_step_is_still_bounded(
-    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A first planned step already applied by the time it is written writes no row: the next wait is bounded."""
-    install(ledger_conn)
-    statuses = preflight(ledger_conn, APP)
-    apply(ledger_conn, Changeset("app", [SCHEMA]))  # another runner got there first
-    real = nozdormu._write_step
-    calls: list[str] = []
-
-    def write(*args: Any, **kwargs: Any) -> Any:
-        entry = real(*args, **kwargs)
-        calls.append(args[2].step.label)
-        if len(calls) == 1:
-            assert entry is None  # skipped: nothing written
-            _hold_caverns_lock(second_conn)
-        return entry
-
-    monkeypatch.setattr(nozdormu, "_write_step", write)
-    try:
-        with pytest.raises(CavernsError, match=r"advisory lock: gave up waiting after 0\.2 seconds"):
-            nozdormu._apply_statuses(
-                ledger_conn, APP, statuses, frozenset(), frozenset(), consumer=True, lock_timeout=0.2
-            )
-    finally:
-        _release_caverns_lock(second_conn)
-    assert calls == ["schema"]  # the second call raised while waiting
-    assert _query(ledger_conn, APP_ROWS) == [("schema", "applied")]
 
 
 def test_a_lock_timeout_that_is_not_valid_is_refused_before_anything_runs(ledger_conn: Any) -> None:
@@ -1919,24 +2358,6 @@ def test_the_status_refusal_comes_before_the_guard_and_the_acknowledgement_check
     assert _query(ledger_conn, APP_ROWS) == [("schema", "applied"), ("table", "applied")]
 
 
-def test_a_step_another_runner_applied_after_preflight_writes_no_acknowledgement(ledger_conn: Any) -> None:
-    _applied_prefix(ledger_conn)
-    changeset = Changeset("app", [SCHEMA, TABLE, PURGE])
-    stale = preflight(ledger_conn, changeset)
-    _record(ledger_conn, PURGE)  # the other runner's row
-    entries = nozdormu._apply_statuses(
-        ledger_conn,
-        changeset,
-        stale,
-        frozenset(),
-        frozenset(),
-        consumer=True,
-        acknowledge=frozenset({"purge"}),
-    )
-    assert entries == []
-    assert _query(ledger_conn, ACKNOWLEDGEMENTS) == []
-
-
 def test_the_own_changeset_is_not_guarded(ledger_conn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     risky = Step("risky", "DELETE FROM caverns.ledger WHERE false", check="SELECT false")
     own = Changeset("caverns", [*nozdormu._OWN_CHANGESET.steps, risky])
@@ -2057,7 +2478,6 @@ UNIQUE_APP = Changeset(
     ],
 )
 LOCK_TIMEOUT = "SELECT current_setting('lock_timeout')"
-HELD_ADVISORY_LOCKS = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
 INDEX_VALID = "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)"
 
 
@@ -2097,6 +2517,38 @@ def test_a_non_transactional_step_runs_under_the_lock_timeout_of_the_call(ledger
     apply(ledger_conn, Changeset("app", [SCHEMA, seen]), lock_timeout=2.5)
     assert _query(ledger_conn, "SELECT v FROM nozdormu_test.seen") == [("2500ms",)]
     _assert_outside_state_restored(ledger_conn)
+
+
+# A trigger of the test's own on the ledger: the `lock_timeout` in force while each row is written.
+RECORD_LOCK_TIMEOUT_SQL = """
+    CREATE SCHEMA nozdormu_test;
+    CREATE TABLE nozdormu_test.written (label text, outcome text, lock_timeout text);
+    CREATE FUNCTION nozdormu_test.note() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO nozdormu_test.written VALUES (NEW.label, NEW.outcome, current_setting('lock_timeout'));
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER note BEFORE INSERT ON caverns.ledger FOR EACH ROW EXECUTE FUNCTION nozdormu_test.note();
+"""
+
+
+@pytest.mark.parametrize(
+    ("sql", "outcome"),
+    [
+        ("CREATE TABLE nozdormu_test.a AS SELECT 1/0 AS v", "failed"),
+        ("-- caverns:no-transaction\nCREATE TABLE nozdormu_test.a ()", "applied"),
+    ],
+    ids=["a-failure's-record", "a-step-outside-a-transaction"],
+)
+def test_a_row_written_apart_from_its_step_waits_under_the_lock_timeout(
+    ledger_conn: Any, sql: str, outcome: str
+) -> None:
+    install(ledger_conn)
+    _execute(ledger_conn, RECORD_LOCK_TIMEOUT_SQL)
+    _execute(ledger_conn, "SET lock_timeout = '7s'")
+    with pytest.raises(StepFailed) if outcome == "failed" else nullcontext():
+        apply(ledger_conn, Changeset("app", [Step("apart", sql)]), lock_timeout=2.5)
+    assert _query(ledger_conn, "SELECT * FROM nozdormu_test.written") == [("apart", outcome, "2500ms")]
 
 
 def test_a_non_transactional_step_that_is_last_records_the_fingerprint_at_its_row(ledger_conn: Any) -> None:
@@ -2198,6 +2650,63 @@ def test_a_failed_non_transactional_step_that_cannot_be_recorded_still_warns_of_
     assert _query(ledger_conn, APP_ROWS) == []
 
 
+IDLE = 0  # libpq's PQTRANS_IDLE, as both drivers report it in `info.transaction_status`
+TERMINATE_BACKEND_SQL = "SELECT pg_terminate_backend(%s, 10000)"  # waits until the backend is gone
+
+
+def test_a_connection_lost_after_a_non_transactional_statement_says_its_effect_stands(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, Changeset("app", [SCHEMA]))
+    ((pid,),) = _query(second_conn, "SELECT pg_backend_pid()")
+    real = nozdormu.autocommit
+
+    @contextmanager
+    def lose_after_the_statement(connection: Any, *, lock_timeout: float | None) -> Iterator[Any]:
+        with real(connection, lock_timeout=lock_timeout) as cursor:
+
+            def execute_then_lose(sql: str) -> None:
+                cursor.execute(sql)
+                assert _query(ledger_conn, TERMINATE_BACKEND_SQL, (pid,)) == [(True,)]
+
+            yield SimpleNamespace(execute=execute_then_lose)
+
+    monkeypatch.setattr(nozdormu, "autocommit", lose_after_the_statement)
+    stays = Step("stays", "-- caverns:no-transaction\nCREATE TABLE nozdormu_test.stays ()")
+    with pytest.raises(CavernsError, match="ran outside a transaction") as refused:
+        apply(second_conn, Changeset("app", [SCHEMA, stays]))  # the default lock_timeout: it is put back afterwards
+    assert not isinstance(refused.value, StepFailed)
+    assert isinstance(refused.value.__cause__, DRIVER_ERRORS)
+    assert second_conn.closed
+    assert _exists(ledger_conn, "nozdormu_test.stays")
+    assert _query(ledger_conn, APP_ROWS) == [("schema", "applied")]
+
+
+def test_a_non_transactional_step_that_opens_a_transaction_leaves_the_connection_as_it_was(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    _execute(ledger_conn, "SET lock_timeout = '7s'")
+    begin = Step("begin", "-- caverns:no-transaction\nBEGIN")
+    entries = apply(ledger_conn, Changeset("app", [begin]), acknowledge=["begin"])
+    assert [(e.label, e.outcome) for e in entries] == [("begin", "applied")]
+    assert ledger_conn.info.transaction_status == IDLE
+    _assert_outside_state_restored(ledger_conn, "7s")
+    assert _query(ledger_conn, APP_ROWS) == [("begin", "applied")]
+
+
+@pytest.mark.parametrize("error", [None, _Boom], ids=["success", "failure"])
+def test_autocommit_rolls_back_a_transaction_the_block_left_open(
+    ledger_conn: Any, error: type[Exception] | None
+) -> None:
+    with pytest.raises(error) if error else nullcontext():
+        with _connection.autocommit(ledger_conn, lock_timeout=1.0) as cursor:
+            cursor.execute("BEGIN")
+            if error:
+                raise error
+    assert ledger_conn.info.transaction_status == IDLE  # psycopg2 switches autocommit off inside one, too
+    _assert_outside_state_restored(ledger_conn)
+
+
 def test_autocommit_restores_the_lock_timeout_and_lets_the_blocks_error_propagate(
     ledger_conn: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2227,6 +2736,89 @@ FREE_STEP = Step(
 )
 
 
+BLOCKED_STATEMENTS = (
+    "SELECT count(*) FROM pg_stat_activity"
+    " WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE %s"
+)
+CIC = Changeset(
+    "app", [Step("cindex", "-- caverns:no-transaction\nCREATE INDEX CONCURRENTLY t_c ON nozdormu_test.t (id)")]
+)
+OTHER = Changeset("other", [NOOP])
+
+
+def _start(name: str, call: Callable[[], Any], outcome: dict[str, Any]) -> threading.Thread:
+    """Run *call* in a thread; its result, or its error, is *outcome*'s *name*."""
+
+    def run() -> None:
+        try:
+            outcome[name] = call()
+        except BaseException as error:  # reported by the test
+            outcome[name] = error
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def _wait_until_blocked(watcher: Any, pattern: str, outcome: dict[str, Any]) -> None:
+    """Block until one statement like *pattern* waits for a lock, or fail after WAIT_SECONDS."""
+    deadline = time.monotonic() + WAIT_SECONDS
+    while _query(watcher, BLOCKED_STATEMENTS, (pattern,)) != [(1,)]:
+        assert time.monotonic() < deadline, f"no statement like {pattern!r} waited: {outcome}"
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize(
+    ("waiter", "written"),
+    [
+        # for the session lock; it then finds the holder's step applied
+        (lambda conn: [e.label for e in apply(conn, CIC, lock_timeout=WAIT_SECONDS)], []),
+        # for the transaction lock
+        (lambda conn: [baseline(conn, OTHER, schemas=["nozdormu_test"]).label], ["noop"]),
+    ],
+    ids=["session-waiter", "transaction-waiter"],
+)
+def test_a_waiting_runner_does_not_deadlock_with_create_index_concurrently(
+    ledger_conn: Any,
+    second_conn: Any,
+    db_conn: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    waiter: Callable[[Any], list[str]],
+    written: list[str],
+) -> None:
+    """A concurrent index build waits for every older snapshot, so a waiter for the lock must hold none.
+
+    `db_conn` writes to the table first, so the build is still running when the waiter starts, and ends after the
+    waiter has been refused the lock at least once.
+    """
+    install(ledger_conn)
+    _execute(ledger_conn, "CREATE SCHEMA nozdormu_test; CREATE TABLE nozdormu_test.t (id int)")
+    refused = watch_refused_lock_tries(monkeypatch)
+    outcome: dict[str, Any] = {}
+    threads: list[threading.Thread] = []
+    db_conn.execute("INSERT INTO nozdormu_test.t VALUES (1)")
+    try:
+        threads.append(_start("holder", lambda: apply(ledger_conn, CIC, lock_timeout=WAIT_SECONDS), outcome))
+        _wait_until_blocked(second_conn, "%CREATE INDEX CONCURRENTLY%", outcome)
+        threads.append(_start("waiter", lambda: waiter(second_conn), outcome))
+        # Until a try is refused or the waiter ends; asserted below, after the outcomes, which say more about a failure.
+        # Well under both runners' `lock_timeout` (the holder's WAIT_SECONDS, `baseline`'s default of 5 s): a waiter
+        # that waits in the server instead must meet the deadlock here, not give up with a lock timeout first.
+        deadline = time.monotonic() + WAIT_SECONDS / 4
+        while not refused.wait(0.02) and threads[-1].is_alive() and time.monotonic() < deadline:
+            pass
+    finally:
+        db_conn.rollback()
+        for thread in threads:
+            thread.join(WAIT_SECONDS * 2)
+    assert not any(thread.is_alive() for thread in threads), outcome
+    assert not [value for value in outcome.values() if isinstance(value, BaseException)], outcome
+    assert refused.is_set()
+    assert [e.label for e in outcome["holder"]] == ["cindex"]
+    assert outcome["waiter"] == written
+    assert _query(ledger_conn, INDEX_VALID, ("nozdormu_test.t_c",)) == [(True,)]
+
+
 def test_a_non_transactional_first_step_gives_up_waiting_for_caverns_lock(ledger_conn: Any, second_conn: Any) -> None:
     install(ledger_conn)
     _hold_caverns_lock(second_conn)
@@ -2242,18 +2834,27 @@ def test_a_non_transactional_first_step_gives_up_waiting_for_caverns_lock(ledger
     assert not _exists(ledger_conn, "nozdormu_test")
 
 
-def test_a_non_transactional_step_whose_lock_release_returns_false_raises_a_caverns_error(ledger_conn: Any) -> None:
-    """What a transaction-mode pooler does: the unlock reaches a session that never held the lock."""
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"-- caverns:no-transaction\nSELECT pg_advisory_unlock({_connection.ADVISORY_LOCK_KEY})",
+        "SELECT pg_advisory_unlock_all()",
+    ],
+    ids=["outside-a-transaction", "unlock-all"],
+)
+def test_a_run_whose_lock_release_returns_false_raises_a_caverns_error(ledger_conn: Any, sql: str) -> None:
+    """As behind a transaction-mode pooler, or after a step that drops the lock: the run finds it was not held."""
     install(ledger_conn)
-    unlock = Step("unlock", f"-- caverns:no-transaction\nSELECT pg_advisory_unlock({_connection.ADVISORY_LOCK_KEY})")
+    changeset = Changeset("app", [Step("unlock", sql), SCHEMA])
+    acknowledge = ["unlock"] if murozond.classify(sql).risk is not murozond.Risk.SAFE else []
     with pytest.raises(CavernsError, match="the lock was not held") as failed:
-        apply(ledger_conn, Changeset("app", [unlock]), acknowledge=["unlock"])
+        apply(ledger_conn, changeset, acknowledge=acknowledge)
     assert str(failed.value) == (
-        "step 'unlock' of changeset 'app' was recorded, but releasing Caverns' advisory lock failed "
-        "(the lock was not held): Caverns needs a direct connection or a session-mode pooler, "
+        "the run of changeset 'app' completed and every ledger row it wrote is committed, but releasing Caverns' "
+        "advisory lock failed (the lock was not held): Caverns needs a direct connection or a session-mode pooler, "
         "not a transaction-mode one"
     )
-    assert _query(ledger_conn, APP_ROWS) == [("unlock", "applied")]  # the step stands, as the message says
+    assert _query(ledger_conn, APP_ROWS) == [("unlock", "applied"), ("schema", "applied")]  # as the message says
 
 
 def test_a_failed_non_transactional_step_can_be_fixed_and_applied(ledger_conn: Any) -> None:
@@ -2280,21 +2881,6 @@ def test_a_risky_non_transactional_step_needs_an_acknowledgement_and_records_it(
         ("vacuum", "applied"),
     ]
     assert [row[:2] for row in _query(ledger_conn, ACKNOWLEDGEMENTS)] == [(entries[2].version, "lock_hazard")]
-    _assert_outside_state_restored(ledger_conn)
-
-
-def test_a_non_transactional_step_another_runner_applied_first_writes_nothing(
-    ledger_conn: Any, second_conn: Any
-) -> None:
-    _applied_prefix(ledger_conn)
-    fingerprints = _query(ledger_conn, FINGERPRINT_ROWS)
-    stale = preflight(ledger_conn, CONCURRENT_APP)
-    _record(second_conn, CONCURRENT_INDEX)  # the other runner's row
-    entries = nozdormu._apply_statuses(ledger_conn, CONCURRENT_APP, stale, frozenset(), frozenset(), consumer=True)
-    assert entries == []
-    assert _query(ledger_conn, APP_ROWS) == [("schema", "applied"), ("table", "applied"), ("cindex", "applied")]
-    assert _query(ledger_conn, "SELECT to_regclass('nozdormu_test.t_id_c') IS NULL") == [(True,)]
-    assert _query(ledger_conn, FINGERPRINT_ROWS) == fingerprints
     _assert_outside_state_restored(ledger_conn)
 
 
@@ -2441,34 +3027,6 @@ def test_drift_is_recorded_with_an_accepted_first_row(ledger_conn: Any) -> None:
     assert [(row[0], row[1], [d["name"] for d in row[3]]) for row in _query(ledger_conn, DRIFT_ROWS)] == [
         (11, 10, ["nozdormu_test.t", "nozdormu_test.t.id"])
     ]
-
-
-def test_drift_goes_with_the_next_row_when_another_runner_applied_the_first_step(
-    ledger_conn: Any, second_conn: Any
-) -> None:
-    install(ledger_conn)
-    apply(ledger_conn, Changeset("app", [SCHEMA]))
-    _execute(ledger_conn, "CREATE TABLE nozdormu_test.oob ()")
-    stale = preflight(ledger_conn, APP)
-    _record(second_conn, TABLE)  # the other runner got there first
-    entries = nozdormu._apply_statuses(
-        ledger_conn, APP, stale, frozenset(), frozenset(), consumer=True, on_drift="warn"
-    )
-    assert [e.label for e in entries] == ["index"]
-    assert [row[:2] for row in _query(ledger_conn, DRIFT_ROWS)] == [(entries[0].version, 10)]
-
-
-def test_a_run_whose_steps_are_all_applied_elsewhere_records_no_drift(ledger_conn: Any, second_conn: Any) -> None:
-    install(ledger_conn)
-    apply(ledger_conn, Changeset("app", [SCHEMA]))
-    _execute(ledger_conn, "CREATE TABLE nozdormu_test.oob ()")
-    stale = preflight(ledger_conn, FIRST_TWO)
-    _record(second_conn, TABLE)
-    entries = nozdormu._apply_statuses(
-        ledger_conn, FIRST_TWO, stale, frozenset(), frozenset(), consumer=True, on_drift="warn"
-    )
-    assert entries == []
-    assert _query(ledger_conn, DRIFT_COUNT) == [(0,)]
 
 
 def test_without_a_recorded_fingerprint_nothing_is_checked_or_recorded(
@@ -2996,3 +3554,311 @@ def test_a_runner_role_with_the_documented_grants_baselines_with_a_dump(
     entry = baseline(ledger_conn, Changeset("app", [NOOP]), schemas=["public"], dump=path)
     _run(ledger_conn, "RESET ROLE")
     assert _query(ledger_conn, DUMP_ROWS) == [(entry.version, DUMP_TEXT, _dump_checksum(DUMP_TEXT), runner)]
+
+
+# --- two runners ---------------------------------------------------------------------------
+
+# The first runner stops at `TOUCH`, its earlier steps committed, while the gate holds its table against writes.
+GATE_SQL = "LOCK TABLE nozdormu_test.t IN SHARE MODE"
+PAUSED = Changeset("app", [SCHEMA, TABLE, INDEX, TOUCH, CONCURRENT_INDEX])
+PAUSED_ROWS = [(label, "applied") for label in ("schema", "table", "index", "touch", "cindex")]
+
+
+def _while_a_run_is_in_progress(
+    watcher: Any,
+    gate: Any,
+    refused: threading.Event,
+    first: Callable[[], Any],
+    second: Callable[[], Any],
+    *,
+    second_ends_first: bool = False,
+) -> dict[str, Any]:
+    """Call *second* (on *watcher*) while *first* (on another connection) is stopped at `TOUCH`; both outcomes.
+
+    The gate opens once *second* was refused the lock or has ended (with *second_ends_first*, only once it has).
+    """
+    outcome: dict[str, Any] = {}
+    gate.execute(GATE_SQL)
+    threads = [_start("first", first, outcome)]
+    try:
+        _wait_until_blocked(watcher, "INSERT INTO nozdormu_test.t %", outcome)
+        threads.append(_start("second", second, outcome))
+        deadline = time.monotonic() + WAIT_SECONDS
+        while threads[-1].is_alive() and (second_ends_first or not refused.is_set()):
+            assert time.monotonic() < deadline, f"the second runner neither waited nor ended: {outcome}"
+            time.sleep(0.02)
+    finally:
+        gate.rollback()
+        for thread in threads:
+            thread.join(WAIT_SECONDS)
+    assert not any(thread.is_alive() for thread in threads), outcome
+    return outcome
+
+
+@pytest.mark.parametrize("on_drift", ["refuse", "warn"])
+@pytest.mark.parametrize(
+    ("later", "written"),
+    [(PAUSED, []), (Changeset("app", [*PAUSED.steps, MORE]), ["more"]), (Changeset("other", [MORE]), ["more"])],
+    ids=["same-changeset", "longer-changeset", "other-changeset"],
+)
+def test_a_second_runner_waits_for_the_run_in_progress_and_reads_no_drift(
+    ledger_conn: Any,
+    second_conn: Any,
+    db_conn: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    later: Changeset,
+    written: list[str],
+    on_drift: str,
+) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, FIRST_TWO)  # records the fingerprint the second runner would compare with mid-run
+    refused = watch_refused_lock_tries(monkeypatch)
+    outcome = _while_a_run_is_in_progress(
+        second_conn,
+        db_conn,
+        refused,
+        lambda: apply(ledger_conn, PAUSED, lock_timeout=WAIT_SECONDS),
+        lambda: apply(second_conn, later, lock_timeout=WAIT_SECONDS, on_drift=on_drift),
+    )
+    assert not [value for value in outcome.values() if isinstance(value, BaseException)], outcome
+    assert [e.label for e in outcome["first"]] == ["index", "touch", "cindex"]
+    assert [e.label for e in outcome["second"]] == written
+    assert refused.is_set()
+    assert _query(ledger_conn, APP_ROWS)[:5] == PAUSED_ROWS
+    assert _query(ledger_conn, DRIFT_COUNT) == [(0,)]
+    assert "drift before" not in caplog.text
+    # One fingerprint per run that wrote: the first two steps, the held run, and the second's own step.
+    assert len(_query(ledger_conn, FINGERPRINT_ROWS)) == 2 + len(written)
+    for conn in (ledger_conn, second_conn):
+        assert _query(conn, HELD_ADVISORY_LOCKS) == [(0,)]
+
+
+@pytest.mark.parametrize(
+    ("last", "flags", "error", "message"),
+    [
+        (PURGE, {"acknowledge": ["purge"]}, ChangesetError, "does not run in this apply: nothing to acknowledge"),
+        (Step("purge", "SELECT 1"), {}, PreflightRefused, r"purge \(conflict\)"),
+    ],
+    ids=["acknowledge-of-an-applied-step", "edited-step"],
+)
+def test_a_second_runner_is_refused_by_what_the_first_left(
+    ledger_conn: Any,
+    second_conn: Any,
+    db_conn: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    last: Step,
+    flags: dict[str, Any],
+    error: type[CavernsError],
+    message: str,
+) -> None:
+    """The second runner reads the ledger as the first left it: as if it had started after the first ended."""
+    _applied_prefix(ledger_conn)
+    refused = watch_refused_lock_tries(monkeypatch)
+    steps = [SCHEMA, TABLE, TOUCH]
+    outcome = _while_a_run_is_in_progress(
+        second_conn,
+        db_conn,
+        refused,
+        lambda: apply(ledger_conn, Changeset("app", [*steps, PURGE]), acknowledge=["purge"], lock_timeout=WAIT_SECONDS),
+        lambda: apply(second_conn, Changeset("app", [*steps, last]), lock_timeout=WAIT_SECONDS, **flags),
+    )
+    assert [e.label for e in outcome["first"]] == ["touch", "purge"]
+    assert isinstance(outcome["second"], error), outcome
+    assert re.search(message, str(outcome["second"]))
+    assert refused.is_set()
+    assert [row[0] for row in _query(ledger_conn, APP_ROWS)] == ["schema", "table", "touch", "purge"]
+    assert len(_query(ledger_conn, ACKNOWLEDGEMENTS)) == 1
+    _assert_idle(second_conn)
+
+
+def test_a_second_runner_that_times_out_leaves_the_first_unharmed(
+    ledger_conn: Any, second_conn: Any, db_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _applied_prefix(ledger_conn)
+    refused = watch_refused_lock_tries(monkeypatch)
+    outcome = _while_a_run_is_in_progress(
+        second_conn,
+        db_conn,
+        refused,
+        lambda: apply(ledger_conn, PAUSED, lock_timeout=WAIT_SECONDS),
+        lambda: apply(second_conn, PAUSED, lock_timeout=0.2),
+        second_ends_first=True,
+    )
+    assert type(outcome["second"]) is CavernsError, outcome
+    assert str(outcome["second"]) == (
+        "another Caverns run holds Caverns' advisory lock: gave up waiting after 0.2 seconds (lock_timeout)"
+    )
+    assert [e.label for e in outcome["first"]] == ["index", "touch", "cindex"]
+    assert _query(ledger_conn, APP_ROWS) == PAUSED_ROWS
+    _assert_idle(second_conn)
+    assert _query(second_conn, HELD_ADVISORY_LOCKS) == [(0,)]
+    assert apply(second_conn, PAUSED) == []
+
+
+def test_a_second_install_waits_and_records_each_own_step_once(
+    ledger_conn: Any, second_conn: Any, db_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused = watch_refused_lock_tries(monkeypatch)
+    outcome: dict[str, Any] = {}
+    db_conn.execute(HOLD_LOCK_SQL, (_connection.ADVISORY_LOCK_KEY,))
+    threads = [
+        _start(str(i), lambda conn=conn: install(conn), outcome) for i, conn in enumerate((ledger_conn, second_conn))
+    ]
+    try:
+        wait_for_a_refused_try(refused)
+        assert _query(db_conn, "SELECT to_regnamespace('caverns') IS NULL") == [(True,)]  # read nothing, wrote nothing
+    finally:
+        db_conn.rollback()
+        db_conn.execute(RELEASE_LOCK_SQL, (_connection.ADVISORY_LOCK_KEY,))
+        db_conn.commit()
+        for thread in threads:
+            thread.join(WAIT_SECONDS)
+    assert not any(thread.is_alive() for thread in threads), outcome
+    assert sorted(len(written) for written in outcome.values()) == [0, len(OWN_ROWS)], outcome
+    assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
+
+
+def test_a_first_install_arriving_during_another_writes_nothing(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first install is stopped after its first step, so the ledger exists and holds one row."""
+    refused = watch_refused_lock_tries(monkeypatch)
+    stopped, go = threading.Event(), threading.Event()
+    real = nozdormu._write_step
+
+    def write_then_stop(*args: Any, **kwargs: Any) -> Any:
+        entry = real(*args, **kwargs)
+        if not stopped.is_set():
+            stopped.set()
+            go.wait(WAIT_SECONDS)
+        return entry
+
+    monkeypatch.setattr(nozdormu, "_write_step", write_then_stop)
+    outcome: dict[str, Any] = {}
+    threads = [_start("first", lambda: install(ledger_conn), outcome)]
+    try:
+        assert stopped.wait(WAIT_SECONDS), outcome
+        threads.append(_start("second", lambda: install(second_conn), outcome))
+        wait_for_a_refused_try(refused)
+    finally:
+        go.set()
+        for thread in threads:
+            thread.join(WAIT_SECONDS)
+    assert not any(thread.is_alive() for thread in threads), outcome
+    assert [e.label for e in outcome["first"]] == [row[2] for row in OWN_ROWS], outcome
+    assert outcome["second"] == [], outcome
+    assert _query(ledger_conn, LEDGER_ROWS) == OWN_ROWS
+
+
+def test_preflight_reads_one_snapshot_while_another_runner_commits(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other runner commits a step between the ledger read and its check: not `unknown`."""
+    _applied_prefix(ledger_conn)
+    row = Step(
+        "row",
+        "INSERT INTO nozdormu_test.t VALUES (1)",
+        check="SELECT EXISTS (SELECT 1 FROM nozdormu_test.t WHERE id = 1)",
+    )
+    changeset = Changeset("app", [SCHEMA, TABLE, row])
+    real = nozdormu.run_check
+    committed: list[str] = []
+
+    def commit_then_check(cursor: Any, label: str, check: str) -> bool:
+        if label == "row" and not committed:
+            committed.append(label)  # first: the other runner's own preflight comes this way too
+            committed.extend(e.label for e in apply(second_conn, changeset))
+        return real(cursor, label, check)
+
+    monkeypatch.setattr(nozdormu, "run_check", commit_then_check)
+    assert _statuses(ledger_conn, changeset)["row"] is Status.PENDING
+    assert committed == ["row", "row"]
+    assert _statuses(ledger_conn, changeset)["row"] is Status.APPLIED
+
+
+HELD_STEP = Step(
+    "held",
+    "CREATE TABLE nozdormu_test.held AS SELECT count(*) AS n FROM pg_locks"
+    " WHERE locktype = 'advisory' AND pid = pg_backend_pid()",
+)
+
+
+@pytest.mark.parametrize(
+    "ending", ["success", "failing-step", "status-refusal", "guard-refusal", "drift-refusal", "interrupt"]
+)
+def test_the_run_holds_the_lock_once_and_frees_it_however_it_ends(
+    ledger_conn: Any, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    install(ledger_conn)
+    assert _query(ledger_conn, HELD_ADVISORY_LOCKS) == [(0,)]
+    base = [SCHEMA, HELD_STEP]
+    apply(ledger_conn, Changeset("app", base))
+    assert _query(ledger_conn, "SELECT n FROM nozdormu_test.held") == [(1,)]  # held while a step runs
+    steps, error = [*base, LATER], None
+    if ending == "failing-step":
+        steps, error = [*base, BAD], StepFailed
+    elif ending == "status-refusal":
+        steps, error = [Step("schema", "SELECT 1"), HELD_STEP], PreflightRefused
+    elif ending == "guard-refusal":
+        steps, error = [*base, PURGE], GuardRefused
+    elif ending == "drift-refusal":
+        _execute(ledger_conn, "CREATE TABLE nozdormu_test.oob ()")
+        error = DriftRefused
+    elif ending == "interrupt":
+
+        def interrupt(*args: Any, **kwargs: Any) -> Any:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(nozdormu, "_record_row", interrupt)
+        error = KeyboardInterrupt
+    if error is None:
+        assert [e.label for e in apply(ledger_conn, Changeset("app", steps))] == ["later"]
+    else:
+        with pytest.raises(error):
+            apply(ledger_conn, Changeset("app", steps))
+    _assert_idle(ledger_conn)
+    assert _query(ledger_conn, HELD_ADVISORY_LOCKS) == [(0,)]
+
+
+# --- a step file with a byte-order mark ----------------------------------------------------
+
+BOM = "\ufeff"
+
+
+def test_step_files_with_a_byte_order_mark_run_and_keep_it_in_the_record(ledger_conn: Any, tmp_path: Path) -> None:
+    files = {
+        "1.sql": f"{BOM}CREATE SCHEMA nozdormu_test;\r\nCREATE TABLE nozdormu_test.t (id int);\r\n",
+        "1.check.sql": f"{BOM}SELECT to_regnamespace('nozdormu_test') IS NOT NULL",
+        "2.sql": f"{BOM}-- caverns:no-transaction\nCREATE INDEX CONCURRENTLY t_bom ON nozdormu_test.t (id)",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_bytes(text.encode("utf-8"))
+    changeset = Changeset.from_directory("app", tmp_path)
+    install(ledger_conn)
+    assert _statuses(ledger_conn, changeset) == {"1": Status.PENDING, "2": Status.PENDING}
+    entries = apply(ledger_conn, changeset, acknowledge=[])
+    # What v0.1.0 computes too: the normalised text, byte-order mark included.
+    expected = [
+        f"{BOM}CREATE SCHEMA nozdormu_test;\nCREATE TABLE nozdormu_test.t (id int);",
+        files["2.sql"],
+    ]
+    assert [e.checksum for e in entries] == [hashlib.sha256(sql.encode("utf-8")).hexdigest() for sql in expected]
+    archived = "SELECT sql FROM caverns.step_archive WHERE checksum = %s"
+    assert [_query(ledger_conn, archived, (e.checksum,))[0][0] for e in entries] == [
+        step.sql for step in changeset.steps
+    ]
+    assert all(step.sql.startswith(BOM) for step in changeset.steps)
+    assert _exists(ledger_conn, "nozdormu_test.t_bom")
+
+
+def test_a_byte_order_mark_does_not_hide_a_destructive_statement_from_apply(ledger_conn: Any) -> None:
+    install(ledger_conn)
+    apply(ledger_conn, FIRST_TWO)
+    drop = Step("drop", f"{BOM}DROP TABLE nozdormu_test.t")
+    changeset = Changeset("app", [*FIRST_TWO.steps, drop])
+    with pytest.raises(GuardRefused):
+        apply(ledger_conn, changeset)
+    assert _exists(ledger_conn, "nozdormu_test.t")
+    assert [e.label for e in apply(ledger_conn, changeset, acknowledge=["drop"])] == ["drop"]
+    assert not _exists(ledger_conn, "nozdormu_test.t")

@@ -1859,6 +1859,20 @@ def test_apply_dry_run_shows_the_plan_and_writes_nothing(
     assert _ledger_count(ledger_conn) == before
 
 
+def test_apply_of_a_step_that_cannot_run_exits_2_and_its_dry_run_prints_the_plan(
+    capsys: pytest.CaptureFixture[str], db_dsn: str, ledger_conn: Any, tmp_path: Path
+) -> None:
+    nozdormu.install(ledger_conn)
+    directory = tmp_path / "app"
+    directory.mkdir()
+    _write_steps(directory, {"001_undo.sql": "ROLLBACK"})
+    code, out, err = _apply(capsys, db_dsn, directory, "--dry-run", yes=False)
+    assert (code, err) == (chromie.EXIT_OK, "") and "001_undo" in out
+    code, out, err = _apply(capsys, db_dsn, directory, "--acknowledge", "001_undo")
+    assert code == chromie.EXIT_USAGE and err.startswith("❌ step '001_undo' cannot run: ROLLBACK ")
+    assert _ledger_count(ledger_conn) == len(nozdormu.own_changeset().steps)
+
+
 def test_apply_unattended_without_yes_is_a_usage_error(
     ledger_conn: Any,
     db_dsn: str,
@@ -1895,6 +1909,29 @@ def test_apply_interactive_asks_and_declining_writes_nothing(
     assert ("Apply complete" in out) is applies
     assert ("Aborted — no changes were made." in out) is not applies
     assert _ledger_count(ledger_conn) == before + (2 if applies else 0)
+
+
+def test_apply_after_another_runner_finished_during_the_question_says_nothing_to_apply(
+    ledger_conn: Any,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    before = _ledger_count(ledger_conn)
+
+    def other_runner_finishes(question: str) -> bool:
+        nozdormu.apply(ledger_conn, chromie._directory_changeset(str(directory), None))
+        return True
+
+    monkeypatch.setattr(console, "interactive", lambda: True)
+    monkeypatch.setattr(console, "confirm", other_runner_finishes)
+    code, out, err = _apply(capsys, db_dsn, directory, yes=False)
+    assert (code, err) == (0, "")
+    assert out.splitlines()[-1] == "ℹ️ Nothing to apply — every step of changeset app is applied."
+    assert _ledger_count(ledger_conn) == before + 2
 
 
 def test_apply_without_an_installed_ledger_names_chromie_install(

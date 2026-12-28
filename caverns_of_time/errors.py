@@ -71,7 +71,7 @@ class DriftRefused(CavernsError):
 
 
 class StepFailed(CavernsError):
-    """A step's SQL failed; its transaction was rolled back and the failure recorded as ledger `version`."""
+    """A step failed and the failure was recorded as ledger `version`; a step in a transaction was rolled back."""
 
     def __init__(self, label: str, version: int) -> None:
         self.label = label

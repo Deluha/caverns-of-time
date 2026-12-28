@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import os
 import secrets
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import psycopg
@@ -48,14 +50,7 @@ RUNNER_GRANTS = (
     "GRANT SELECT, INSERT, UPDATE, DELETE ON caverns.epoch_table TO {role}",
     "GRANT DELETE ON caverns.epoch_row TO {role}",
 )
-# pg_locks shows a bigint advisory key as its high (classid) and low (objid) 32 bits.
-LOCK_KEY_HIGH = _connection.ADVISORY_LOCK_KEY >> 32
-LOCK_KEY_LOW = _connection.ADVISORY_LOCK_KEY & 0xFFFFFFFF
-WAITING_LOCKS_SQL = (
-    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND classid = %s AND objid = %s"
-)
 WAIT_SECONDS = 10.0
-POLL_SECONDS = 0.02
 # libpq reads these when the connection string leaves them out, or (PGHOSTADDR) even when
 # it names a host, so any of them can redirect a local-looking connection string.
 REDIRECTING_VARIABLES = ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")
@@ -243,17 +238,26 @@ def scratch_dsn(scratch_conn: Any, db_dsn: str) -> str:
     return make_conninfo(db_dsn, dbname=SCRATCH_DATABASE)
 
 
-def wait_for_a_waiting_lock(conn: Any) -> None:
-    """Block until one session waits for Caverns' advisory lock (seen from *conn*), or fail after WAIT_SECONDS."""
-    deadline = time.monotonic() + WAIT_SECONDS
-    with conn.cursor() as cursor:
-        while time.monotonic() < deadline:
-            cursor.execute(WAITING_LOCKS_SQL, (LOCK_KEY_HIGH, LOCK_KEY_LOW))
-            row = cursor.fetchone()
-            if row is not None and row[0] == 1:
-                return
-            time.sleep(POLL_SECONDS)
-    pytest.fail(f"no runner waited for the advisory lock within {WAIT_SECONDS} s")
+def watch_refused_lock_tries(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    """An event set once a runner was refused Caverns' advisory lock and pauses before its next try.
+
+    A polling runner is never queued in `pg_locks` and its try is gone from `pg_stat_activity` at once, so the
+    pause itself is watched: the `time` module `_connection` sees is replaced, nothing of the database.
+    """
+    refused = threading.Event()
+
+    def pause(seconds: float) -> None:
+        refused.set()
+        time.sleep(seconds)
+
+    monkeypatch.setattr(_connection, "time", SimpleNamespace(monotonic=time.monotonic, sleep=pause), raising=False)
+    return refused
+
+
+def wait_for_a_refused_try(refused: threading.Event) -> None:
+    """Block until the event of `watch_refused_lock_tries` is set, or fail after WAIT_SECONDS."""
+    if not refused.wait(WAIT_SECONDS):
+        pytest.fail(f"no runner was refused the advisory lock within {WAIT_SECONDS} s")
 
 
 def _execute_each(conn: Any, statements: tuple[str, ...]) -> list[Exception]:

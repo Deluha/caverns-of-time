@@ -41,7 +41,13 @@ from caverns_of_time.epochs import (
 )
 from caverns_of_time.errors import CavernsError, ChangesetError, EpochNotFound, EpochRefused, LedgerNotInstalled
 from caverns_of_time.nozdormu import Changeset, install, preflight
-from tests.conftest import RUNNER_GRANTS, WAIT_SECONDS, throwaway_roles, wait_for_a_waiting_lock
+from tests.conftest import (
+    RUNNER_GRANTS,
+    WAIT_SECONDS,
+    throwaway_roles,
+    wait_for_a_refused_try,
+    watch_refused_lock_tries,
+)
 
 DRIVER_ERRORS = (psycopg.Error, psycopg2.Error)
 SCHEMA = "nozdormu_test"
@@ -1053,7 +1059,10 @@ def test_snapshot_releases_the_session_lock(ledger_conn: Any) -> None:
     assert _query(ledger_conn, ADVISORY_LOCKS) == [(0,)]
 
 
-def test_snapshot_waits_for_the_lock_and_sees_what_the_holder_committed(ledger_conn: Any, second_conn: Any) -> None:
+def test_snapshot_waits_for_the_lock_and_sees_what_the_holder_committed(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused = watch_refused_lock_tries(monkeypatch)
     _installed_with_tables(ledger_conn, ONE, f"INSERT INTO {SCHEMA}.one VALUES (1, 'x')")
     register(ledger_conn, SCHEMA, "one")
     with second_conn.cursor() as cursor:
@@ -1069,7 +1078,7 @@ def test_snapshot_waits_for_the_lock_and_sees_what_the_holder_committed(ledger_c
     runner = threading.Thread(target=run, daemon=True)
     runner.start()
     try:
-        wait_for_a_waiting_lock(second_conn)
+        wait_for_a_refused_try(refused)
         with second_conn.cursor() as cursor:  # the other runner's work, under the lock it holds
             cursor.execute(f"INSERT INTO {SCHEMA}.one VALUES (2, 'y')")
         second_conn.commit()
@@ -2014,7 +2023,10 @@ def test_delete_dry_run_does_not_wait_for_the_lock(ledger_conn: Any, second_conn
     assert [e.name for e in result["plan"]] == ["a"]
 
 
-def test_delete_waits_for_the_lock_and_deletes_after_the_holder_commits(ledger_conn: Any, second_conn: Any) -> None:
+def test_delete_waits_for_the_lock_and_deletes_after_the_holder_commits(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused = watch_refused_lock_tries(monkeypatch)
     _three_epochs(ledger_conn)
     with second_conn.cursor() as cursor:
         _connection.lock(cursor)
@@ -2029,7 +2041,7 @@ def test_delete_waits_for_the_lock_and_deletes_after_the_holder_commits(ledger_c
     runner = threading.Thread(target=run, daemon=True)
     runner.start()
     try:
-        wait_for_a_waiting_lock(second_conn)
+        wait_for_a_refused_try(refused)
         with second_conn.cursor() as cursor:  # nothing is deleted while the other runner holds the lock
             cursor.execute("SELECT count(*) FROM caverns.epoch_deletion")
             assert cursor.fetchone() == (0,)

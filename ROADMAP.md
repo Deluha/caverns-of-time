@@ -55,7 +55,7 @@ the checksum, the fingerprint format or the epoch layout. Scope approved by the 
 | Phase | Status | Pull request |
 |---|---|---|
 | 9 — Guard and SQL reading | Merged | [#14](https://github.com/Deluha/caverns-of-time/pull/14) |
-| 10 — Ledger and concurrency | Planned | |
+| 10 — Ledger and concurrency | In review | [#19](https://github.com/Deluha/caverns-of-time/pull/19) |
 | 11 — Epochs and drift reads | Planned | |
 | 12 — CLI, Timewalking and release | Planned | |
 
@@ -92,8 +92,8 @@ First, because Phase 10 uses the same SQL splitter.
 | 1 | Waiting for Caverns' lock no longer deadlocks with `CREATE INDEX CONCURRENTLY`. |
 | 2 | A second runner no longer reads a run in progress as drift, or reports a false `unknown`. Two-runner tests. |
 | 3 | An error at commit or after `SET ROLE` leaves a `failed` row. A lost connection raises the documented error. |
-| 4 | Refused before running: a `ROLLBACK` of the step's transaction, `COPY ... FROM STDIN`, and a check with several statements. |
-| 5 | Two concurrent first installs record each own step once. `install` refuses a ledger table without its triggers. A step file with a byte-order mark runs. |
+| 4 | Refused before running: a `ROLLBACK` of the step's transaction, `COPY ... FROM STDIN`, and a check with several statements. `COPY ... TO STDOUT` is refused too (decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify). |
+| 5 | Two concurrent first installs record each own step once. `install` refuses a ledger table without its triggers. A step file or a schema dump with a byte-order mark runs. |
 | 6 | Guard: a comma inside `[ ]` no longer splits an `ALTER TABLE` action, so `ADD COLUMN ... DEFAULT ARRAY[x, y] UNIQUE` is rated `lock_hazard`, as documented (added by the owner, 2026-12-23). |
 | 7 | Docs: `COMMIT` in a step, checks that read a table from an earlier pending step; the four scans rated `safe` that the v0.2 guard candidate names, as known limitations (added by the owner, 2026-12-23); release notes. |
 
@@ -111,7 +111,7 @@ First, because Phase 10 uses the same SQL splitter.
 | Commit | Content |
 |---|---|
 | 1 | A malformed `--dsn` or `--scratch-dsn` never prints the password. A non-UTF-8 terminal or a closed pipe no longer turns success into exit 2. `baseline --dry-run` refuses a missing dump. |
-| 2 | A rebuild resets session settings between runs, keeps a `\restrict` line inside a function body, reads a dump with a byte-order mark, and refuses a dump that holds its own `COMMIT` (not yet reproduced: starts with a failing test). |
+| 2 | A rebuild resets session settings between runs, keeps a `\restrict` line inside a function body and refuses a dump that holds its own `COMMIT` (not yet reproduced: starts with a failing test). |
 | 3 | v0.1.1 release: version, release notes, stale lines in `README.md` and `SECURITY.md`, the `public` schema limitation; this section removed. |
 
 ## v0.2 — Candidates (scope not approved)

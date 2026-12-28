@@ -10,6 +10,7 @@ from __future__ import annotations
 import enum
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 
 from caverns_of_time._sql import Kind, Statement, Token, split
 
@@ -432,12 +433,22 @@ def _name(tokens: Sequence[Token], start: int) -> tuple[Name, int]:
 
 
 def _split_commas(tokens: Sequence[Token], depth: int = 0) -> list[Sequence[Token]]:
-    """Split the tokens at the commas at parenthesis *depth* (outside parentheses by default)."""
-    actions: list[Sequence[Token]] = []
-    begin = 0
+    """Split the tokens at the commas at parenthesis *depth* (outside parentheses by default) and outside `[ ]`.
+
+    Only a `[` and a `]` in the same parentheses enclose commas; an unpaired bracket encloses none, so it cannot
+    hide an action.
+    """
+    commas: list[int] = []
+    opened: list[tuple[int, int]] = []  # each open `[`: its depth and the number of commas found before it
     for i, token in enumerate(tokens):
-        if _is_punct(token, ",") and token.depth == depth:
-            actions.append(tokens[begin:i])
-            begin = i + 1
-    actions.append(tokens[begin:])
-    return actions
+        if token.kind is Kind.OTHER and token.text == "[":
+            opened.append((token.depth, len(commas)))
+        elif token.kind is Kind.OTHER and token.text == "]":
+            if opened and opened[-1][0] == token.depth:
+                del commas[opened.pop()[1] :]
+        elif _is_punct(token, ")"):
+            while opened and opened[-1][0] > token.depth:  # its parentheses closed first: it stays unpaired
+                opened.pop()
+        elif _is_punct(token, ",") and token.depth == depth:
+            commas.append(i)
+    return [tokens[start + 1 : end] for start, end in pairwise([-1, *commas, len(tokens)])]

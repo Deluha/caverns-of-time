@@ -2,8 +2,8 @@
 
 Input: SQL text. Output: its statements, each a tuple of tokens (words, quoted identifiers, string literals,
 punctuation and other characters, with comments and whitespace dropped) and, for a statement the lexer cannot
-read to its end, the reason. Nothing is run and no database is touched. Not public: Murozond classifies the
-statements, and it counts them (a step is one statement). Contract: `caverns_of_time/README.md`.
+read to its end, the reason. Nothing is run and no database is touched. Not public: what to make of a statement
+is each caller's business. Contract: `caverns_of_time/README.md`.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import string
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-__all__ = ["ASCII_WHITESPACE", "Kind", "Statement", "Token", "split"]
+__all__ = ["ASCII_WHITESPACE", "Kind", "Statement", "Token", "split", "without_bom"]
 
 # The reasons a statement is broken; Murozond reports them as its findings' reasons.
 UNTERMINATED = "unterminated quote or comment"
@@ -82,10 +82,19 @@ class Statement:
     broken: str | None = None
 
 
+def without_bom(sql: str) -> str:
+    """The SQL without its one leading byte-order mark, as it is read and run; the stored text keeps the mark.
+
+    A U+FEFF anywhere else, a second leading one included, stays: PostgreSQL reads it as part of a name.
+    """
+    return sql.removeprefix("\ufeff")
+
+
 def split(sql: str) -> list[Statement]:
     """Split SQL on the `;` outside quotes, comments, parentheses and a `BEGIN ATOMIC ... END` body.
 
     A string literal split by a newline (`'a'` newline `'b'`) is one token. An empty statement (`;;`) is dropped.
+    A leading byte-order mark is ignored (`without_bom`).
     Text after an unterminated quote or comment belongs to the statement that opened it.
     A backslash outside a quote (a psql meta-command) marks its statement broken and lexing goes on.
     """
@@ -94,7 +103,7 @@ def split(sql: str) -> list[Statement]:
     broken: str | None = None
     parens = 0  # open parentheses
     atomic = False  # inside a BEGIN ATOMIC body
-    for kind, text in _lex(sql):
+    for kind, text in _lex(without_bom(sql)):
         if kind is Kind.BROKEN:
             broken = broken or text
             continue

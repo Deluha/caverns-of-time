@@ -160,6 +160,36 @@ def test_from_file_reads_the_marker(tmp_path: Path) -> None:
     assert not Step.from_file(tmp_path / "b.sql").transactional
 
 
+# --- the byte-order mark -----------------------------------------------------------------
+
+BOM = "\ufeff"
+
+
+def test_a_byte_order_mark_is_kept_in_the_text_and_the_checksum() -> None:
+    step = Step("x", f"{BOM}SELECT 1;\r\n")
+    assert step.sql == f"{BOM}SELECT 1;\r\n"
+    assert step.checksum == hashlib.sha256(f"{BOM}SELECT 1;".encode()).hexdigest()
+
+
+def test_a_byte_order_mark_does_not_hide_the_marker(tmp_path: Path) -> None:
+    (tmp_path / "a.sql").write_bytes(f"{BOM}{NO_TX}".encode())
+    assert not Step.from_file(tmp_path / "a.sql").transactional
+    with pytest.raises(ChangesetError, match="not 2"):
+        Step("two", f"{BOM}-- caverns:no-transaction\nVACUUM a; VACUUM b")
+
+
+@pytest.mark.parametrize("sql", [f"{BOM}{BOM}{NO_TX}", f"\n{BOM}{NO_TX}"])
+def test_only_one_leading_byte_order_mark_is_ignored(sql: str) -> None:
+    assert Step("x", sql).transactional
+
+
+def test_a_byte_order_mark_alone_is_no_sql_and_an_empty_check() -> None:
+    with pytest.raises(ChangesetError, match="has no SQL"):
+        Step("x", f"{BOM} \n")
+    with pytest.raises(ChangesetError, match="has an empty check"):
+        Step("x", "SELECT 1", check=f"{BOM}\n")
+
+
 # --- Step.from_file ----------------------------------------------------------------------
 
 

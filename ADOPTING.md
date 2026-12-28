@@ -25,7 +25,7 @@ export CAVERNS_DSN="postgresql://runner@db.example/app"
 ```
 
 The connection must be direct or go through a session-mode pooler. A transaction-mode pooler is not supported:
-Caverns takes session advisory locks (`caverns_of_time/README.md`, "A step outside a transaction").
+Caverns takes session advisory locks (`caverns_of_time/README.md`, "Nozdormu, apply").
 
 ## Privileges
 

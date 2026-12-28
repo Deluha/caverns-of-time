@@ -4,6 +4,48 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
 
 ## v0.1.1 — in development
 
+### Phase 10 — Ledger and concurrency
+
+- `install` now refuses, with nothing written, a `caverns.ledger` whose append-only triggers are missing, disabled or
+  enabled for replicas only. **Upgrade:** check the ledger's rows, then restore the triggers with the statements in the
+  package README ("The ledger's triggers").
+- A step file, check file or schema dump with a byte-order mark now runs; the checksum and the stored text keep the
+  mark, so recorded rows still match. A file holding only the mark is refused. **Upgrade:** Murozond now rates such a
+  file's first statement for what it is, not `unknown`, so a step still to run may become `safe`, and `apply` refuses
+  an `acknowledge` naming a safe step (`ChangesetError`): drop that label. A file baselined under v0.1.0 that holds only
+  the mark, or whose mark hid the `-- caverns:no-transaction` line over several statements, now stops its changeset
+  from being built: edit it and `accept` the step (package README, "Nozdormu, the model").
+- Waiting for Caverns' lock no longer deadlocks with a `CREATE INDEX CONCURRENTLY` that the lock's holder runs in a
+  step outside a transaction. The wait is now polled (about every 0.1 s) and holds no snapshot; it is not first come,
+  first served, and `statement_timeout` no longer bounds it. **Upgrade:** a v0.1.0 runner still waits the old way and
+  can still deadlock, so upgrade every runner.
+- `apply` and `install` hold Caverns' lock for the whole run, so a second runner no longer reads a run in progress as
+  drift or reports a false `unknown`, and `preflight` reads in one snapshot. **Upgrade:** a second runner, and every
+  other write, now waits for the whole run, even with nothing to do, and may time out (`lock_timeout`, 5 s) where it
+  used to interleave; `reapply`, `accept` or `acknowledge` naming a step applied meanwhile is refused. A transaction-mode
+  pooler, already unsupported, can now fail a run at its end. A transactional step that calls
+  `pg_advisory_unlock_all()`, which v0.1.0 reported as a success, now makes the run raise `CavernsError` at its end,
+  with its rows committed.
+- A comma inside `[ ]` no longer splits an `ALTER TABLE` action, so `ADD COLUMN ... DEFAULT ARRAY[x, y] UNIQUE` is
+  rated `lock_hazard`, as documented. **Upgrade:** a step still to run with such an action, which v0.1.0 accepted, is
+  refused until `apply` names its label in `acknowledge` (`chromie apply --acknowledge LABEL`).
+- A step that fails while its ledger row is written (after `SET ROLE` to a role without rights on `caverns`, say) or at
+  commit (a deferred constraint) now leaves a `failed` row and raises `StepFailed`, not the driver's error, and a lost
+  connection raises the driver's own error, no longer one from the clean-up after it (lost after the statement of a
+  step outside a transaction: a `CavernsError` saying its effect stands without a row). A step outside a transaction
+  that leaves one open (`BEGIN`) no longer leaves the connection in it or with autocommit on. **Upgrade:** code that
+  caught the driver's error for such a step must catch `StepFailed` (the error is its `__cause__`), and `chromie apply`
+  now exits 1 for it, not 2.
+- `apply` now refuses, before anything is written, a step to be run that holds a `ROLLBACK` or `ABORT` of its own
+  transaction (`ROLLBACK TO SAVEPOINT` stays allowed) or a `COPY ... FROM STDIN` or `TO STDOUT`, and a check with
+  several statements is refused on every driver, before it runs. **Upgrade:** v0.1.0 recorded such a `ROLLBACK` step
+  as `applied` although what it did before the `ROLLBACK`, in that transaction, was undone (a step where nothing was
+  undone is refused too), and psycopg2 accepted a several-statement check. A step already recorded is not checked, so
+  compare the database with what such a step should have made; a step still to run, and any such check, must be
+  rewritten.
+- The package README now documents three kinds of limit: a `COMMIT` inside a step (accepted, not recommended), a check
+  that names what an earlier pending step creates, and four more scans rated `safe`.
+
 ### Phase 9 — Guard and SQL reading
 
 Murozond now flags statements it missed or rated `safe`, although the documentation calls them risky.
