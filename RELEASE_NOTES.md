@@ -22,6 +22,8 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   now makes `snapshot` raise `EpochRefused` naming the table and column, not the driver's error; nothing is written,
   as before. **Upgrade:** code that caught the driver's error must catch `EpochRefused` (the error is its
   `__cause__`).
+- The package README now documents how numbers read back from an epoch, what `diff` does not see, the memory `as_of`
+  and `diff` take, what the fingerprint does not cover and a `TRUNCATE` or rewrite during `drift` or `preflight`.
 
 ### Phase 10 — Ledger and concurrency
 

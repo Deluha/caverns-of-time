@@ -459,8 +459,20 @@ named appears with all ten kinds, empty when it holds none, so an empty or dropp
 | `enum` | `<type>` | the type's labels, in sort order (a list) |
 
 An object that belongs to an extension is left out (an extension's table takes its indexes, constraints, triggers
-and policies with it). Not covered: sequences, types other than enums, grants, ownership, comments, extensions
-themselves, storage options and publications. A fingerprint recorded by an earlier release holds fewer kinds
+and policies with it). Not covered:
+
+- data: rows, sequence values and a materialized view's contents;
+- sequences; types other than enums (domains and their constraints, composite types; a new range type shows only by
+  its constructor functions); aggregates, operators, collations, text search objects and extended statistics;
+- grants, default privileges, ownership, comments, database and role settings;
+- partition keys and bounds, which tables are partitions, and inheritance;
+- view options (`security_invoker`, `security_barrier`), rules and event triggers;
+- storage options, `UNLOGGED`, replica identity, clustering, and a column's storage, statistics and compression;
+- whether a `NOT NULL` constraint is validated or `NO INHERIT`, its name, and whether an index is valid;
+- extensions themselves, publications, foreign servers and foreign table options;
+- a schema itself: an empty one that is created or dropped shows no difference.
+
+A fingerprint recorded by an earlier release holds fewer kinds
 (the last four above were added later): `compare` compares a schema the recorded document holds on the kinds that
 entry holds, so such a fingerprint reports no drift for the newer kinds, and the next fingerprint recorded covers all
 ten; a schema the recorded document lacks is compared on every kind. The hash is the
@@ -490,7 +502,9 @@ dropped one, as removed, with or without a baseline. With a `changeset`, a step 
 check is now false is a disagreement between the ledger and the database, returned as its `StepStatus`; a step without a
 check, or `unknown`, never is. The checks run before the catalogs are read, with the session's `search_path`. `drift`
 takes no lock, and a run records its fingerprint at its last row: during another runner's `apply`, the changes of the
-steps already committed show as drift.
+steps already committed show as drift. Under PostgreSQL's MVCC rules, a `TRUNCATE` or a table rewrite that another
+session commits after the read started can make that table look empty to a step's check in `drift` and `preflight`, so
+the check's answer can be wrong for that call.
 
 **The fingerprint table.** `caverns.fingerprint`, created by the own step `fingerprint`, holds one row per
 apply run that writes ledger rows and per baseline:
@@ -582,8 +596,8 @@ table and the table has no `FORCE ROW LEVEL SECURITY`, because a copy would hold
 `row_security` is also set `off` in the snapshot's transaction, so PostgreSQL raises an error instead of filtering
 if a policy applies anyway. **Size:** the `pg_table_size` of the registered tables, each with its partitions and
 inheritance children at any depth, whose rows the copy reads too (a relation counts once per registered table, so a
-child registered beside its parent counts for both, as it is copied twice), is logged at INFO (`snapshot NAME: about N bytes in M tables`); above `max_bytes` (default 1 GiB, a
-positive integer, `None` for no limit; anything else is a `ChangesetError`) the snapshot is refused (`EpochRefused`).
+child registered beside its parent counts for both, as it is copied twice), is logged at INFO (`snapshot NAME: about
+N bytes in M tables`); above `max_bytes` (default 1 GiB, a positive integer, `None` for no limit; anything else is a `ChangesetError`) the snapshot is refused (`EpochRefused`).
 The estimate is the tables' size on disk, not the size of the copy, which `jsonb` can make larger or smaller.
 **Key size:** the largest `epoch_row` primary-key entry a table would need (its key as stored, the schema and table
 names, the epoch, an index entry header and an alignment allowance) must fit the btree entry limit derived from the
@@ -1200,6 +1214,18 @@ also with `--format json`):
 - Steps and checks run under the session's `search_path`, not a pinned one: schema-qualify them.
 - A snapshot copies in one REPEATABLE READ transaction, so a very large table needs a quiet period and a
   `max_bytes` to match; copying in batches is not supported yet.
+- `as_of` and `diff` hold their whole result in client memory: every row of the table for `as_of` (bound it with
+  `limit`), every differing row of every compared table for `diff` (narrow it with `tables`; one table's differences
+  are not bounded). Neither streams.
+- An epoch stores every number exactly, but `as_of` and `diff` read it back with Python's `json`: a number printed
+  with a fraction becomes a `float`, about 17 significant digits (`12345678901234567890.1` reads back as
+  `1.2345678901234567e+19`; beyond a float's range, as `inf`), one without becomes an `int`, exact at any size. `NaN`
+  and the infinities come back as strings. For exact digits, read `caverns.epoch_row` in SQL.
+- `diff` compares the stored JSON inside PostgreSQL, exactly, so two numbers that differ beyond a float's digits are
+  reported as changed with an old and a new value that print the same. It does not see what the JSON does not keep: a
+  `numeric`'s scale (`1.0` and `1.00`), the sign of a float zero, an array's lower bounds, a `json` column's spacing,
+  key order and repeated keys (the last one is kept), and an SQL null against a JSON `null`. Of a column it compares
+  the name and the type: not its order, default or constraints. A renamed column shows as one removed and one added.
 - `ALTER TABLE ... ATTACH PARTITION` and `ALTER TABLE ... INHERIT` do not wait for a snapshot (an attach to a parent
   with a `DEFAULT` partition does): a child added while it runs is not locked with the others, and whether the epoch
   holds its rows depends on when it was added.
