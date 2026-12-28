@@ -10,6 +10,11 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   step outside a transaction. The wait is now polled (about every 0.1 s) and holds no snapshot; it is not first come,
   first served, and `statement_timeout` no longer bounds it. **Upgrade:** a v0.1.0 runner still waits the old way and
   can still deadlock, so upgrade every runner.
+- `apply` and `install` hold Caverns' lock for the whole run, so a second runner no longer reads a run in progress as
+  drift or reports a false `unknown`, and `preflight` reads in one snapshot. **Upgrade:** a second runner, and every
+  other write, now waits for the whole run, even with nothing to do, and may time out (`lock_timeout`, 5 s) where it
+  used to interleave; `reapply`, `accept` or `acknowledge` naming a step applied meanwhile is refused. A transaction-mode
+  pooler, already unsupported, can now fail a run at its end.
 - A comma inside `[ ]` no longer splits an `ALTER TABLE` action, so `ADD COLUMN ... DEFAULT ARRAY[x, y] UNIQUE` is
   rated `lock_hazard`, as documented. **Upgrade:** a step still to run with such an action, which v0.1.0 accepted, is
   refused until `apply` names its label in `acknowledge` (`chromie apply --acknowledge LABEL`).

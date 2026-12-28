@@ -1897,6 +1897,29 @@ def test_apply_interactive_asks_and_declining_writes_nothing(
     assert _ledger_count(ledger_conn) == before + (2 if applies else 0)
 
 
+def test_apply_after_another_runner_finished_during_the_question_says_nothing_to_apply(
+    ledger_conn: Any,
+    db_dsn: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    before = _ledger_count(ledger_conn)
+
+    def other_runner_finishes(question: str) -> bool:
+        nozdormu.apply(ledger_conn, chromie._directory_changeset(str(directory), None))
+        return True
+
+    monkeypatch.setattr(console, "interactive", lambda: True)
+    monkeypatch.setattr(console, "confirm", other_runner_finishes)
+    code, out, err = _apply(capsys, db_dsn, directory, yes=False)
+    assert (code, err) == (0, "")
+    assert out.splitlines()[-1] == "ℹ️ Nothing to apply — every step of changeset app is applied."
+    assert _ledger_count(ledger_conn) == before + 2
+
+
 def test_apply_without_an_installed_ledger_names_chromie_install(
     ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

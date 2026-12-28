@@ -45,6 +45,7 @@ from caverns_of_time._connection import (
     recorded_error,
     run_check,
     session_lock,
+    set_lock_timeout,
     transaction,
     validate_limit,
     validate_lock_timeout,
@@ -655,12 +656,17 @@ def require_installed(cursor: Cursor) -> None:
 def preflight(connection: Connection, changeset: Changeset) -> list[StepStatus]:
     """The status of every step of *changeset*, in changeset order; writes nothing.
 
+    It takes no lock, and reads the ledger and runs the checks in one REPEATABLE READ snapshot, so a step another
+    runner commits meanwhile is not read as `unknown` by a check that selects from a table or catalog
+    (`to_regclass()` and its like see the newest catalog whatever the snapshot). A step running outside a
+    transaction whose effect is there and whose row is not yet written is `unknown`.
+
     Raises `LedgerNotInstalled` before `install()` and `ChangesetError` for a reserved name, a broken
     check or a baseline at a step the changeset lacks.
     """
     check_connection(connection)
     _reject_reserved(changeset)
-    with read_only(connection) as cursor:
+    with read_only(connection, repeatable_read=True) as cursor:
         require_installed(cursor)
         return _statuses(cursor, changeset)
 
@@ -744,13 +750,6 @@ def _guard(
     return {label: classified[label] for label in acknowledge}
 
 
-def _recheck(changeset: Changeset, status: StepStatus, entries: Sequence[LedgerEntry]) -> StepStatus:
-    """The step's status as the ledger says it now; where the ledger is silent the earlier status stands."""
-    index = changeset.steps.index(status.step)
-    decision = _ledger_decision(changeset, index, entries, _baseline_position(changeset, entries))
-    return status if decision is None else StepStatus(status.step, *decision)
-
-
 @dataclass(frozen=True)
 class _Drift:
     """What differs between the latest recorded fingerprint (at ledger version *fingerprint_version*) and the live
@@ -775,8 +774,7 @@ def _record_failure(
 ) -> StepFailed:
     """Record a failed step in a transaction of its own; the error to raise.
 
-    The wait for Caverns' lock has no timeout: the run has a failure to record, and losing the row would leave
-    the ledger silent about it. *lock_timeout* bounds the waits after it.
+    The run holds Caverns' lock; *lock_timeout* bounds the lock waits of this transaction.
 
     With *consumer* the transaction also stores the fingerprint of the database as the failure left it (for a step
     outside a transaction that includes its partial effect, an invalid index), with an *acknowledgement* (the step
@@ -787,7 +785,7 @@ def _record_failure(
     """
     try:
         with transaction(connection) as cursor:
-            lock(cursor, lock_timeout=lock_timeout, unbounded_wait=True)
+            set_lock_timeout(cursor, lock_timeout)
             if not exists(cursor, LEDGER_EXISTS_SQL):
                 raise CavernsError("the ledger does not exist")
             entry = _record_row(
@@ -972,7 +970,7 @@ def _execute_step_outside_transaction(
 
     Nothing is rolled back on a failure: the invalid indexes of the database are warned of, a `failed` row is
     recorded and `StepFailed` is raised; when that row cannot be written, `CavernsError` is raised from the
-    database error (the warning is logged either way). The caller holds Caverns' session lock.
+    database error (the warning is logged either way).
     """
     started = time.monotonic()
     try:
@@ -994,19 +992,6 @@ def _execute_step_outside_transaction(
     return _elapsed_ms(started)
 
 
-def _still_to_write(cursor: Cursor, changeset: Changeset, status: StepStatus) -> bool:
-    """Read the ledger again, under the lock: False when another runner applied the step since preflight.
-
-    A status that changed since preflight raises `PreflightRefused`; an `applied` one means the work is done.
-    """
-    current = _recheck(changeset, status, _read_entries(cursor, changeset.name))
-    if current.status is Status.APPLIED:
-        return False
-    if current.status is not status.status:
-        raise PreflightRefused([current])
-    return True
-
-
 def _warn_acknowledged(changeset: Changeset, step: Step, acknowledgement: Classification | None) -> None:
     if acknowledgement is not None:
         _log.warning(
@@ -1017,106 +1002,86 @@ def _warn_acknowledged(changeset: Changeset, step: Step, acknowledgement: Classi
 def _write_step_outside_transaction(
     connection: Connection,
     changeset: Changeset,
-    status: StepStatus,
+    step: Step,
     *,
     consumer: bool,
-    first: bool,
     last: bool,
     lock_timeout: float | None,
     acknowledgement: Classification | None,
     drift: _Drift | None,
-) -> LedgerEntry | None:
-    """Run a non-transactional step under Caverns' session lock, then record it; None when applied elsewhere.
+) -> LedgerEntry:
+    """Run a non-transactional step, then record it.
 
-    The statement runs in autocommit between two transactions: the ledger read and the row write. The wait for
-    the session lock follows *first* as in `_write_step`; the row's own lock is taken at once (this session holds
-    the session lock) and without a timeout. A crash between the statement and its row leaves the effect without
-    a row, and so does a row that cannot be written: that raises `CavernsError` saying so.
+    The statement runs in autocommit, so its effect and its row are not one unit: a crash between them leaves the
+    effect without a row, and so does a row that cannot be written, which raises `CavernsError` saying so.
     """
-    step = status.step
-    committed = f"step {step.label!r} of changeset {changeset.name!r} was recorded"
-    with session_lock(connection, committed=committed, lock_timeout=lock_timeout, unbounded_wait=not first):
+    _warn_acknowledged(changeset, step, acknowledgement)
+    duration = _execute_step_outside_transaction(
+        connection,
+        changeset,
+        step,
+        consumer=consumer,
+        lock_timeout=lock_timeout,
+        acknowledgement=acknowledgement,
+        drift=drift,
+    )
+    try:
         with transaction(connection) as cursor:
-            if not _still_to_write(cursor, changeset, status):
-                return None
-        _warn_acknowledged(changeset, step, acknowledgement)
-        duration = _execute_step_outside_transaction(
-            connection,
-            changeset,
-            step,
-            consumer=consumer,
-            lock_timeout=lock_timeout,
-            acknowledgement=acknowledgement,
-            drift=drift,
-        )
-        try:
-            with transaction(connection) as cursor:
-                lock(cursor, lock_timeout=lock_timeout, unbounded_wait=True)
-                return _record_row(
-                    cursor,
-                    changeset,
-                    step,
-                    OUTCOME_APPLIED,
-                    duration_ms=duration,
-                    acknowledgement=acknowledgement,
-                    with_fingerprint=consumer and last,
-                    drift=drift,
-                )
-        except Exception as error:
-            raise CavernsError(
-                f"step {step.label!r} of changeset {changeset.name!r} ran outside a transaction, but its ledger "
-                f"row could not be written: {str(error).strip()}; its effect stands without a row "
-                "(preflight reads it as unknown with a check, pending without)"
-            ) from error
+            set_lock_timeout(cursor, lock_timeout)
+            return _record_row(
+                cursor,
+                changeset,
+                step,
+                OUTCOME_APPLIED,
+                duration_ms=duration,
+                acknowledgement=acknowledgement,
+                with_fingerprint=consumer and last,
+                drift=drift,
+            )
+    except Exception as error:
+        raise CavernsError(
+            f"step {step.label!r} of changeset {changeset.name!r} ran outside a transaction, but its ledger "
+            f"row could not be written: {str(error).strip()}; its effect stands without a row "
+            "(preflight reads it as unknown with a check, pending without)"
+        ) from error
 
 
 def _write_step(
     connection: Connection,
     changeset: Changeset,
-    status: StepStatus,
+    step: Step,
     outcome: str,
     *,
     consumer: bool,
-    first: bool,
     last: bool,
     lock_timeout: float | None,
     acknowledgement: Classification | None = None,
     drift: _Drift | None = None,
-) -> LedgerEntry | None:
-    """Run or accept one step in one transaction; None when another runner applied it first.
+) -> LedgerEntry:
+    """Run or accept one step in one transaction, under the run's lock; *lock_timeout* bounds its lock waits.
 
-    Until the run has written a row (*first*), the wait for Caverns' lock is bounded by *lock_timeout* (a timeout
-    raises `CavernsError` with nothing written); afterwards a step waits for it without a timeout, so the run is
-    not stopped between its rows and its fingerprint. The step's own lock waits are bounded in every case.
-
-    The ledger is read again under the lock: a status that changed since preflight (an `applied`
-    one means the work is done) must not be acted on. With *consumer* a failure of the step
-    records a fingerprint with its `failed` row, and, when the step is the *last* of the run, so does
-    its own row. A step run with an *acknowledgement* (its Murozond classification) writes the acknowledgement
-    row in the same transaction as its `applied` or `failed` row; a step another runner applied first writes none.
-    The *drift* the run proceeded past is recorded in the same transaction as the row of the run's first written
-    step, whatever that row is (`applied`, `accepted` or `failed`); a step another runner applied first writes none.
+    With *consumer* a failure of the step records a fingerprint with its `failed` row, and, when the step is the
+    *last* of the run, so does its own row. A step run with an *acknowledgement* (its Murozond classification)
+    writes the acknowledgement row in the same transaction as its `applied` or `failed` row. The *drift* the run
+    proceeded past is recorded in the same transaction as the run's first row, whatever that row is (`applied`,
+    `accepted` or `failed`).
 
     A non-transactional step that runs (not an accepted one) takes `_write_step_outside_transaction`: its
     statement runs outside any transaction and its row follows in a transaction of its own.
     """
-    step = status.step
     if outcome == OUTCOME_APPLIED and not step.transactional:
         return _write_step_outside_transaction(
             connection,
             changeset,
-            status,
+            step,
             consumer=consumer,
-            first=first,
             last=last,
             lock_timeout=lock_timeout,
             acknowledgement=acknowledgement,
             drift=drift,
         )
     with transaction(connection) as cursor:
-        lock(cursor, lock_timeout=lock_timeout, unbounded_wait=not first)
-        if not _still_to_write(cursor, changeset, status):
-            return None
+        set_lock_timeout(cursor, lock_timeout)
         duration = None
         if outcome == OUTCOME_APPLIED:
             _warn_acknowledged(changeset, step, acknowledgement)
@@ -1156,6 +1121,8 @@ def _apply_statuses(
 ) -> list[LedgerEntry]:
     """Walk the planned steps in order, each in its own transaction; the rows written.
 
+    The caller holds Caverns' session lock and read *statuses* under it, so no other runner writes meanwhile.
+
     *consumer* says the changeset is a consumer's, never Caverns' own: it governs the guard, the drift check and
     the fingerprint. Such a run is guarded (`_guard`, after the status refusal and before anything is written;
     *acknowledge* names the risky steps it may run); one that has steps to write then checks drift (`_check_drift`:
@@ -1170,21 +1137,17 @@ def _apply_statuses(
         entry = _write_step(
             connection,
             changeset,
-            status,
+            status.step,
             outcome,
             consumer=consumer,
-            first=not written,
             last=position == len(plan),
             lock_timeout=lock_timeout,
             acknowledgement=acknowledgements.get(status.step.label),
             drift=drift,
         )
-        if entry is not None:
-            drift = None  # recorded with the run's first row
-            _log.info(
-                "%s step %s of changeset %s: ledger version %d", outcome, entry.label, entry.changeset, entry.version
-            )
-            written.append(entry)
+        drift = None  # recorded with the run's first row
+        _log.info("%s step %s of changeset %s: ledger version %d", outcome, entry.label, entry.changeset, entry.version)
+        written.append(entry)
     return written
 
 
@@ -1208,18 +1171,21 @@ def install(connection: Connection) -> list[LedgerEntry]:
     """Create the ledger by applying Caverns' own changeset; the rows written ([] when installed).
 
     Refuses (`CavernsError`, nothing written) a standby or a read-only session, and a `caverns` schema or a
-    relation in it owned by a role the current role is not a member of that inherits its privileges.
+    relation in it owned by a role the current role is not a member of that inherits its privileges. The run holds
+    Caverns' session advisory lock throughout, as `apply` does; a wait for it longer than 5 seconds raises
+    `CavernsError`, nothing written.
     """
     check_connection(connection)
-    check_writable(connection)
-    with read_only(connection) as cursor:
-        _require_owned(cursor)
-        statuses = _statuses(cursor, _OWN_CHANGESET)
-    # An effect without its row (a schema-only restore) is recorded as accepted: re-running would only repeat it.
-    unknown = frozenset(s.step.label for s in statuses if s.status is Status.UNKNOWN)
-    for label in sorted(unknown):
-        _log.warning("own step %s is present without a ledger row: recording it as accepted", label)
-    return _apply_statuses(connection, _OWN_CHANGESET, statuses, frozenset(), unknown, consumer=False)
+    with session_lock(connection, committed="install completed and every ledger row it wrote is committed"):
+        check_writable(connection)
+        with read_only(connection) as cursor:
+            _require_owned(cursor)
+            statuses = _statuses(cursor, _OWN_CHANGESET)
+        # An effect without its row (a schema-only restore) is recorded as accepted: re-running would only repeat it.
+        unknown = frozenset(s.step.label for s in statuses if s.status is Status.UNKNOWN)
+        for label in sorted(unknown):
+            _log.warning("own step %s is present without a ledger row: recording it as accepted", label)
+        return _apply_statuses(connection, _OWN_CHANGESET, statuses, frozenset(), unknown, consumer=False)
 
 
 def apply(
@@ -1233,6 +1199,10 @@ def apply(
     lock_timeout: float | None = DEFAULT_LOCK_TIMEOUT,
 ) -> list[LedgerEntry]:
     """Apply the steps of *changeset* that are pending, one transaction and one ledger row each.
+
+    The run holds Caverns' session advisory lock from before it reads the ledger until it ends (a direct connection
+    or a session-mode pooler is required), so no other Caverns writer comes between its steps: a second runner waits
+    for the whole run, then reads the ledger as the first left it.
 
     A step already applied is skipped. A `conflict`, `unknown` or `before_baseline` step refuses the
     whole run (`PreflightRefused`, nothing written) unless named in *reapply* (conflict or before_baseline:
@@ -1252,21 +1222,19 @@ def apply(
     live watched schemas (and those the fingerprint covers) with the latest recorded fingerprint, in a read-only
     transaction; no fingerprint, no check. With *on_drift* `"refuse"` (the default) a difference refuses the run
     (`DriftRefused`, nothing written); with `"warn"` it logs a warning per difference and the run proceeds, and
-    the drift is recorded in `caverns.drift`, in the transaction of the run's first written row (`applied`,
-    `accepted` or `failed`; a step another runner applied first writes none, so the next row carries it). Drift
+    the drift is recorded in `caverns.drift`, in the transaction of the run's first row (`applied`,
+    `accepted` or `failed`). Drift
     made between the check and the first step is absorbed by that step's fingerprint, unrecorded. Any other
     *on_drift* is a `ChangesetError`.
 
-    *lock_timeout* is the seconds each step's transaction waits for a lock its SQL needs, and the run's for
-    Caverns' advisory lock until the run has written a row (None keeps the session's own `lock_timeout`; a number
-    must be positive, 1 ms or more). The first wait for Caverns' lock that times out raises `CavernsError`, nothing
-    written; one inside a step fails the step like any other error (`failed` row `55P03: ...`, `StepFailed`). Once
-    the run has written a row, its later waits for Caverns' lock have no timeout, so that a run is never stopped
-    between its rows and its fingerprint; the failure record's wait is never bounded, even before any row.
+    *lock_timeout* is the seconds the run waits, once at its start, for Caverns' advisory lock, and each step's
+    transaction for a lock its SQL needs (None keeps the session's own `lock_timeout`; a number must be positive,
+    1 ms or more). A wait for Caverns' lock that times out raises `CavernsError`, nothing written; one inside a step
+    fails the step like any other error (`failed` row `55P03: ...`, `StepFailed`).
 
     A step that is not `transactional` (its SQL starts with `-- caverns:no-transaction`) runs outside a
-    transaction, with autocommit on, under Caverns' session advisory lock (a direct connection or a session-mode
-    pooler is required) and *lock_timeout* as the session's lock timeout for its statement; its row, acknowledgement
+    transaction, with autocommit on, with *lock_timeout* as the session's lock timeout for its statement; its row,
+    acknowledgement
     and fingerprint follow in a transaction. A failure cannot be rolled back: it leaves the statement's partial
     effect (an invalid index), records a `failed` row, raises `StepFailed` and logs a warning naming every invalid
     index of the database, to drop with `DROP INDEX CONCURRENTLY` before reapplying with `on_drift="warn"` (the
@@ -1279,19 +1247,23 @@ def apply(
     _validate_on_drift(on_drift)
     reapply_names, accept_names = names("reapply", reapply), names("accept", accept)
     acknowledge_names = names("acknowledge", acknowledge)
-    statuses = preflight(connection, changeset)
-    check_writable(connection)
-    return _apply_statuses(
-        connection,
-        changeset,
-        statuses,
-        reapply_names,
-        accept_names,
-        consumer=True,
-        acknowledge=acknowledge_names,
-        on_drift=on_drift,
-        lock_timeout=lock_timeout,
-    )
+    check_connection(connection)
+    _reject_reserved(changeset)
+    committed = f"the run of changeset {changeset.name!r} completed and every ledger row it wrote is committed"
+    with session_lock(connection, committed=committed, lock_timeout=lock_timeout):
+        statuses = preflight(connection, changeset)
+        check_writable(connection)
+        return _apply_statuses(
+            connection,
+            changeset,
+            statuses,
+            reapply_names,
+            accept_names,
+            consumer=True,
+            acknowledge=acknowledge_names,
+            on_drift=on_drift,
+            lock_timeout=lock_timeout,
+        )
 
 
 def _baseline_steps(changeset: Changeset, through: str | None) -> Sequence[Step]:

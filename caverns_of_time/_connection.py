@@ -3,7 +3,7 @@
 Not public: the components import it, a consumer imports `Connection` from `nozdormu`. Input: a DB-API 2.0
 connection (autocommit off). Output: cursors in transactions Caverns commits or rolls back itself (or, for a step
 that cannot run in one, in autocommit), the advisory lock every Caverns write takes (per transaction, or per session
-ahead of a REPEATABLE READ transaction or an autocommit statement; polled for, never waited for in the server), and the
+for a whole run or ahead of a REPEATABLE READ transaction; polled for, never waited for in the server), and the
 validation and catalog helpers the components share (names, limits, the pinned search path and settings), and the
 ledger's vocabulary they share (the own changeset's name, the outcomes, the checks that an own table exists).
 """
@@ -260,21 +260,18 @@ def set_lock_timeout(cursor: Cursor, seconds: float | None) -> None:
         cursor.execute(_LOCK_TIMEOUT_SQL, (f"{_milliseconds(seconds)}ms",))
 
 
-def _poll_advisory_lock(
-    cursor: Cursor, attempt: Callable[[], bool], lock_timeout: float | None, *, unbounded_wait: bool
-) -> None:
+def _poll_advisory_lock(cursor: Cursor, attempt: Callable[[], bool], lock_timeout: float | None) -> None:
     """Call *attempt*, at once and then about every `_LOCK_POLL_SECONDS`, until it takes Caverns' advisory lock.
 
     Raises `CavernsError` when *lock_timeout* seconds have passed (None: the session's own `lock_timeout`, which
-    bounds nothing when 0) and the last attempt was refused; at least one attempt is made. With *unbounded_wait*
-    a *lock_timeout* bounds nothing.
+    bounds nothing when 0) and the last attempt was refused; at least one attempt is made.
     """
     if lock_timeout is None:
         cursor.execute(_LOCK_TIMEOUT_MS_SQL)
         row = cursor.fetchone()
         seconds = row[0] / MILLISECONDS if row and row[0] else math.inf
     else:
-        seconds = math.inf if unbounded_wait else lock_timeout
+        seconds = lock_timeout
     deadline = time.monotonic() + seconds
     while not attempt():
         remaining = deadline - time.monotonic()
@@ -291,15 +288,12 @@ def _seconds_text(seconds: float) -> str:
     return f"{text} second" if text == "1" else f"{text} seconds"
 
 
-def lock(cursor: Cursor, *, lock_timeout: float | None = DEFAULT_LOCK_TIMEOUT, unbounded_wait: bool = False) -> None:
+def lock(cursor: Cursor, *, lock_timeout: float | None = DEFAULT_LOCK_TIMEOUT) -> None:
     """Take Caverns' advisory lock until the transaction ends.
 
     Call it before the transaction, which must be READ COMMITTED, has done anything: a refused try rolls it back
     and starts it again (`_RESTART_SQL`). *lock_timeout* seconds (None: the session's own setting) bound the
-    wait, and every later lock wait of the transaction; a wait that times out raises `CavernsError`. With
-    *unbounded_wait* the wait for Caverns' lock has no timeout (for a run that has written already and must not
-    stop before it is complete), and *lock_timeout* bounds only the waits after it; with None the session's own
-    setting governs both.
+    wait, and every later lock wait of the transaction; a wait that times out raises `CavernsError`.
     """
 
     def attempt() -> bool:
@@ -308,25 +302,22 @@ def lock(cursor: Cursor, *, lock_timeout: float | None = DEFAULT_LOCK_TIMEOUT, u
         cursor.execute(_RESTART_SQL)
         return False
 
-    _poll_advisory_lock(cursor, attempt, lock_timeout, unbounded_wait=unbounded_wait)
+    _poll_advisory_lock(cursor, attempt, lock_timeout)
     set_lock_timeout(cursor, lock_timeout)
 
 
 @contextmanager
 def session_lock(
-    connection: Connection,
-    *,
-    committed: str,
-    lock_timeout: float | None = DEFAULT_LOCK_TIMEOUT,
-    unbounded_wait: bool = False,
+    connection: Connection, *, committed: str, lock_timeout: float | None = DEFAULT_LOCK_TIMEOUT
 ) -> Iterator[None]:
     """Hold Caverns' advisory lock for the session, taken and committed before the block begins.
 
     For a block that runs a REPEATABLE READ `transaction`: a `lock` inside it would take that transaction's
     snapshot before the lock is held (see `_READ_COMMITTED_SQL`), while this one commits first, so the snapshot
-    comes after the lock is held. Also for a block that runs a statement outside a transaction (`autocommit`).
-    *lock_timeout* and *unbounded_wait* bound the wait as for `lock`; every try is committed, so no snapshot is
-    held between tries whatever the session's isolation level. The lock is released when the block ends. A session
+    comes after the lock is held. Also for a run of several transactions and statements outside one (`autocommit`),
+    which no other Caverns writer may come between. *lock_timeout* bounds the wait as for `lock`, and nothing inside
+    the block; every try is committed, so no snapshot is held between tries whatever the session's isolation level.
+    The lock is released when the block ends. A session
     lock survives a rollback, so a failure while taking it (the server may have granted it) and a block that raised
     release it best-effort and let the error propagate (a lost connection frees the lock). A wait that times out
     releases nothing: every try was refused. A release that fails after the block succeeded (an error, or `false`
@@ -341,7 +332,7 @@ def session_lock(
                 connection.commit()
                 return granted
 
-            _poll_advisory_lock(cur, attempt, lock_timeout, unbounded_wait=unbounded_wait)
+            _poll_advisory_lock(cur, attempt, lock_timeout)
     except CavernsError:
         raise  # timed out: there is nothing to release
     except BaseException:

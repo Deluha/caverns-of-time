@@ -15,7 +15,7 @@ Timewalking, the rebuild of the schema at a past ledger version in a scratch dat
 |---|---|
 | `__init__.py` | `__version__`, read from the installed distribution's metadata |
 | `errors.py` | The exception types, all in one module |
-| `_connection.py` | Shared private plumbing, not a component: the `Connection` and `Cursor` protocols, the connection guard and the writable check (`check_connection`, `check_writable`), the transaction helpers, the advisory lock every Caverns write takes, polled for and never waited for in the server (`ADVISORY_LOCK_KEY`, `lock`; `session_lock` for a REPEATABLE READ `transaction` or an `autocommit` statement, whose failed release is a `CavernsError`), `autocommit` (a cursor with autocommit on and a session `lock_timeout`, both restored, for a step that runs outside a transaction) and its lock timeout (`DEFAULT_LOCK_TIMEOUT`, `set_lock_timeout`), the SQLSTATE reader `sqlstate`, the error text a record keeps (`recorded_error`), `exists` (a boolean query's answer), a `read_only` transaction that can be REPEATABLE READ, the ledger's vocabulary the components share (`OWN_CHANGESET_NAME`, the `OUTCOME_*` strings and the `*_EXISTS_SQL` checks of the ledger and the epoch tables), the name, limit and lock timeout validation (`validate_name`, `validate_limit`, `validate_lock_timeout`), the pinned search path and settings (`pin_search_path`, `pin_output_settings`, `pin_definition_settings`), the one-statement check runner and the collection-of-names guard |
+| `_connection.py` | Shared private plumbing, not a component: the `Connection` and `Cursor` protocols, the connection guard and the writable check (`check_connection`, `check_writable`), the transaction helpers, the advisory lock every Caverns write takes, polled for and never waited for in the server (`ADVISORY_LOCK_KEY`, `lock`; `session_lock` for what spans transactions, a whole `apply` or `install` run or a snapshot's REPEATABLE READ `transaction`, whose failed release is a `CavernsError`), `autocommit` (a cursor with autocommit on and a session `lock_timeout`, both restored, for a step that runs outside a transaction) and its lock timeout (`DEFAULT_LOCK_TIMEOUT`, `set_lock_timeout`), the SQLSTATE reader `sqlstate`, the error text a record keeps (`recorded_error`), `exists` (a boolean query's answer), a `read_only` transaction that can be REPEATABLE READ, the ledger's vocabulary the components share (`OWN_CHANGESET_NAME`, the `OUTCOME_*` strings and the `*_EXISTS_SQL` checks of the ledger and the epoch tables), the name, limit and lock timeout validation (`validate_name`, `validate_limit`, `validate_lock_timeout`), the pinned search path and settings (`pin_search_path`, `pin_output_settings`, `pin_definition_settings`), the one-statement check runner and the collection-of-names guard |
 | `_dump.py` | Shared private baseline-dump handling, not a component: `read` (a plain-format dump file as UTF-8 text), `load` (the checked `Path` argument, the file read and scanned), `restorable` (without the `\restrict` lines), `problems` (what a restore may not run), `checksum` and `record`, the one writer of `caverns.schema_dump`; only `record` touches a database |
 | `_fingerprint.py` | Shared private fingerprint machinery, not a component: `Fingerprint`, the catalog queries, the document and its hash, the default, watched and missing schemas, `Difference`, `restrict` and `compare`, `differences_from` (a database against a recorded fingerprint, shared by `drift` and Timewalking), and the storage of fingerprints in `caverns.fingerprint` (`record`, `latest`, `fingerprint_at`) |
 | `_sql.py` | Shared private SQL reading, not a component: the lexer and the splitter of SQL text into statements of tokens (`split`, `Statement`, `Token`, `Kind`); no database access |
@@ -98,6 +98,12 @@ read-only transaction that is always rolled back. It decides the ledger first, t
 | `unknown` | no such row, but the check is true: the effect is present and nothing recorded it |
 | `before_baseline` | no such row, and the step sits at or before the baseline's step: it was added after the baseline was taken, so nothing says whether the database has its effect; its check is not run |
 
+`preflight` takes no lock and never waits for another runner: the ledger and the checks are read in one REPEATABLE
+READ snapshot, so a step committed meanwhile is not read as `unknown` by a check that selects from a table or catalog.
+`to_regclass()` and functions like it see the newest catalog whatever the snapshot, so such a check can still report
+that step `unknown`. A step outside a transaction that is in progress has its effect before its row, so it can read as
+`unknown` too. Run `preflight` again after that run ends; `apply` reads under Caverns' lock and sees neither.
+
 A `failed` row never decides a status. A step's check runs only when the ledger is silent about the step.
 A check is exactly one statement: psycopg 3 refuses a second result set (`ChangesetError`), psycopg2
 cannot report one, so there the rule is documented rather than detected.
@@ -108,26 +114,28 @@ step is acknowledged (below); add new steps after the baseline's step to avoid i
 because the ledger is append-only, the way out is a new changeset name. Keep the baseline's step in the changeset.
 
 **Nozdormu, apply.** `apply(connection, changeset, *, reapply=(), accept=(), acknowledge=(), lock_timeout=5.0)` runs preflight, then walks the
-steps in changeset order: `applied` is skipped, `pending` runs. Each write transaction starts at READ
-COMMITTED whatever the session's isolation level, so that what is read under the lock is current. Each step
-is its own transaction: take the ledger's advisory lock, read the ledger again (a step another runner
-applied meanwhile is skipped; one whose status changed otherwise refuses the run), execute the step's SQL
-as written, insert the ledger row and commit, so the step's effect and its row stand or fall together. A
-step that raises is rolled back, then recorded as a `failed` row in a transaction of its own, and
+steps in changeset order: `applied` is skipped, `pending` runs. The whole run holds Caverns' advisory lock at session
+level (preflight, the writable check, the drift check and every step), so it needs a direct connection or a
+session-mode pooler. A second runner waits (below), then reads the ledger as the first left it: the first's steps are
+`applied`, its changes are in the latest fingerprint, and the second's arguments are checked against that ledger (an
+`acknowledge`, `reapply` or `accept` naming a step applied meanwhile is refused, as in a run started afterwards). Each
+write transaction starts at READ COMMITTED whatever the session's isolation level. Each step is its own transaction:
+execute the step's SQL as written, insert the ledger row and commit, so the step's effect and its row stand or fall
+together. A step that raises is rolled back, then recorded as a `failed` row in a transaction of its own, and
 `StepFailed` is raised from the database error; later steps do not run, and the step is `pending` again.
 If the failure cannot be recorded, nothing is recorded and a `CavernsError` is raised instead, from the
 step's own error. That happens when the failed step was Caverns' own `ledger` step (`install` as a role
 that cannot create the schema), so there is no ledger to record into, or when the `failed` row cannot be
 written (a read-only session). A connection lost during a step raises the driver's error and records
-nothing. The rows written are returned and logged.
+nothing. The rows written are returned and logged. A release of the lock that fails after the run succeeded (an error,
+or `pg_advisory_unlock` returning false) raises a `CavernsError` saying the run completed and every ledger row it wrote
+is committed. So does a step that calls `pg_advisory_unlock_all()`: it drops Caverns' lock, the rest of the run is not
+protected from other runners, and the run reports at its end that the lock was not held.
 
-*A step outside a transaction.* A step marked `-- caverns:no-transaction` runs differently: Caverns takes its
-advisory lock for the session (not the transaction), so the connection must be direct or behind a session-mode pooler
-(a transaction-mode pooler is refused when the release fails, as for a snapshot); reads the ledger again in a short
-transaction (a step applied meanwhile is skipped); runs the statement with autocommit on, under `lock_timeout` as the
-session's setting, which is put back afterwards, with autocommit switched off again whatever happens; then writes the
-row (with its fingerprint when it is the run's last, and its acknowledgement) in a transaction, and releases the
-lock, a release that fails raising a `CavernsError` that says the step was recorded. Nothing can be rolled back: a step
+*A step outside a transaction.* A step marked `-- caverns:no-transaction` runs differently: under the run's lock,
+Caverns runs the statement with autocommit on, under `lock_timeout` as the session's setting, which is put back
+afterwards, with autocommit switched off again whatever happens; then writes the row (with its fingerprint when it is
+the run's last, and its acknowledgement) in a transaction. Nothing can be rolled back: a step
 that fails leaves its partial effect (a failed `CREATE INDEX CONCURRENTLY` leaves an invalid index), records a
 `failed` row and raises `StepFailed`, and Caverns logs a warning naming every invalid index in the database (those in
 the watched schemas are in the failed row's fingerprint, which is read after the partial effect). Drop each with `DROP
@@ -140,24 +148,26 @@ when that record cannot be written. The guard and the acknowledgement apply as f
 run inside a transaction (`CREATE INDEX CONCURRENTLY`) is supported through the `-- caverns:no-transaction` marker.
 
 *Waiting for Caverns' lock.* Every write (`install`, `apply`, `baseline`, `record_dump`, `register`, `unregister`,
-`snapshot` and `delete` without `dry_run`) polls for Caverns' advisory lock: it tries at once, then about every 0.1 s,
-and holds no snapshot between tries, so a `CREATE INDEX CONCURRENTLY` that the lock's holder runs does not deadlock
-with it. The wait is not first come, first served: after a release, whichever runner tries next gets the lock.
-`statement_timeout` does not bound the wait; `lock_timeout` does. A v0.1.0 runner takes the same lock, so the two
-still exclude each other, but it waits the old way, in a blocked statement that can deadlock: upgrade every runner.
+`snapshot` and `delete` without `dry_run`) takes Caverns' one advisory lock: `apply`, `install` and `snapshot` at
+session level for the whole call, the others for their one transaction. So a write waits for a whole run in progress,
+an `apply` or `install` with nothing to do included. The lock is polled for: a try at once, then about every 0.1 s,
+with no snapshot held between tries, so a `CREATE INDEX CONCURRENTLY` that the holder runs does not deadlock with a
+waiter. The wait is not first come, first served. `statement_timeout` does not bound it; `lock_timeout` does. Reads
+(`preflight`, `history`, `drift` and the epoch reads) take no lock. A v0.1.0 runner takes the same lock, but per step:
+it cannot write while this release holds the lock, but this release can get the lock between two of its steps and read
+its run as drift or a false `unknown`, its own reads are not protected either, and it waits in a blocked statement that
+can deadlock. Upgrade every runner.
 
-*Lock timeout.* `lock_timeout` is the seconds one step's transaction waits for a lock its SQL needs, and the
-run bounds its wait for Caverns' lock until it has written a row: once the lock is held, the transaction sets
-`lock_timeout` to it (transaction-local, so the session's own setting is untouched afterwards), and the step's SQL
-runs under it. It is `5.0` by default; a number from 0.001 s to 2147483.647 s (rounded to milliseconds; a smaller or larger
-one, NaN, infinity or an int too large for a float is refused), else `ChangesetError`; `None` leaves the session's own `lock_timeout` in force. A timeout on such a wait for
-Caverns' lock (another Caverns run holds it) raises `CavernsError` naming the lock, with the transaction rolled back
-and nothing written. Once the run has written a row, its later waits for Caverns' lock have no timeout
-(`lock_timeout` is set after the lock is held), so a run is never stopped between its rows and its fingerprint; the
-failure record's wait is never bounded, even before any row, so a `failed` row is never lost to a busy lock. The waits
-of every step's own SQL stay bounded. With `None`, every wait is left to the session's own `lock_timeout`. A timeout inside a step fails the step like any other error: rolled back, a `failed` row whose error
-is `55P03: <message>` and `StepFailed`, the step `pending` again. `install` follows the same rule, with the fixed
-default; `baseline`, `register`, `unregister` and `delete` always use the default too, and take no parameter.
+*Lock timeout.* `lock_timeout` is the seconds a run waits for Caverns' lock, once, before it reads anything, and then
+the seconds each step's transaction waits for a lock its SQL needs: that transaction sets `lock_timeout` to it
+(transaction-local, so the session's own setting is untouched afterwards), and the step's SQL runs under it. It is
+`5.0` by default; a number from 0.001 s to 2147483.647 s (rounded to milliseconds; a smaller or larger one, NaN,
+infinity or an int too large for a float is refused), else `ChangesetError`; `None` leaves the session's own
+`lock_timeout` in force for both. A wait for Caverns' lock that times out (at least one try is made) raises
+`CavernsError` naming the lock, with nothing written. A timeout inside a step fails the step like any other error:
+rolled back, a `failed` row whose error is `55P03: <message>` and `StepFailed`, the step `pending` again. `install`
+follows the same rule, with the fixed default; `baseline`, `register`, `unregister` and `delete` always use the default
+too, and take no parameter.
 
 *Search path.* A step's SQL and its check run under the connection's own `search_path`, which Caverns does not pin:
 schema-qualify every object a step creates or touches, or the step builds in whatever schema the session's path
@@ -167,10 +177,9 @@ A run that writes ledger rows stores one fingerprint in `caverns.fingerprint` (b
 its last ledger row: the last planned step's transaction when that step writes a row, or, when a step fails,
 the transaction that records its `failed` row (the database is then as the steps before it left it). If that
 failure cannot be recorded, no fingerprint is. A run that writes nothing stores nothing, and neither does
-`install`. The fingerprint covers the watched schemas (below). Two kinds of run write rows and still store no
-fingerprint of their own: one interrupted after earlier steps committed (a lost connection, or a mid-run
-`PreflightRefused` because another runner changed a step), and one whose last planned step another runner
-applied first. The next `drift` then shows the committed steps' changes in the watched schemas as drift until the next fingerprint.
+`install`. The fingerprint covers the watched schemas (below). A run interrupted after earlier steps committed (a
+lost connection, say) stores none, and the next `drift` shows those steps' changes in the watched schemas as drift
+until the next fingerprint.
 Before its first step, and only when the run has a step to write (after the guard, so a run that writes nothing is
 never checked), `apply` compares the live database with the latest recorded fingerprint (the watched schemas plus
 those the fingerprint covers, as `drift` does) in a read-only transaction; it says nothing and records nothing when no
@@ -182,8 +191,8 @@ fingerprint is recorded or nothing differs. What `apply` does with a difference 
 | `"warn"` | one warning per difference through the `caverns_of_time.nozdormu` logger (`drift before applying changeset <name>: <change> <kind> <name>`), the drift is recorded in `caverns.drift` (below) and the run proceeds |
 
 Any other value is a `ChangesetError`, checked before the database is read. The drift check is a read-only transaction
-before the run, not part of it: a change made between the check and the first step is not seen, and the run's
-fingerprint absorbs it unrecorded. The next `apply` therefore finds no drift left after a `warn` run.
+before the run's first step, not part of it: a change that something other than a Caverns writer makes between the
+check and that step is not seen, and the run's fingerprint absorbs it unrecorded. The next `apply` therefore finds no drift left after a `warn` run.
 `install` takes the same path for Caverns' own changeset; when the ledger table exists without its row (a
 schema-only restore) it records its own step as `accepted` without running it, and logs a warning.
 
@@ -223,8 +232,7 @@ returns the same `StepStatus`. The refusals come in this order, all before anyth
 
 An acknowledged step is logged as a warning (`step <label> of changeset <name> runs acknowledged as <risk>`) before it
 runs and recorded in `caverns.acknowledgement`: one row, in the transaction of the step's own ledger row, whether that
-is its `applied` row or, when the step fails, its `failed` row (the failed attempt is acknowledged too). A step that
-another runner applied first is skipped and writes no acknowledgement.
+is its `applied` row or, when the step fails, its `failed` row (the failed attempt is acknowledged too).
 
 **The acknowledgement table.** `caverns.acknowledgement`, created by the own step `acknowledgement`, holds one row per
 acknowledged step that ran:
@@ -253,9 +261,8 @@ role cannot apply either: grant it the privilege above on `caverns.acknowledgeme
 | `differences` | a non-empty JSON array of `{"kind", "name", "change"}`, one per difference, in `Difference` order (a check) |
 | `recorded_at` | `timestamptz`, default `clock_timestamp()` |
 
-The row is written in the transaction of the run's first written row; a step another runner applied first writes
-none, so the drift goes with the next row the run writes, and a run that writes no row records none. A refused run
-writes nothing. The table is append-only like the ledger: triggers reject UPDATE, DELETE and TRUNCATE (through
+The row is written in the transaction of the run's first ledger row, so a run that writes no row records none. A
+refused run writes nothing. The table is append-only like the ledger: triggers reject UPDATE, DELETE and TRUNCATE (through
 `caverns.append_only()`). No function or command reads it in this release: query the table. **Upgrade:** run
 `install()` once after upgrading, as the schema's owner; it applies `drift`. Until then `preflight`, `apply` and
 `baseline` raise `LedgerNotInstalled`, and a runner role needs the grant above on `caverns.drift`. **`apply` now
@@ -368,7 +375,8 @@ one is `added`, only in the recorded one `removed`, and in both with another val
 shows all its objects as added; a dropped one, as removed, with or without a baseline. With a `changeset`, a step the ledger records as
 `applied` whose check is now false is a disagreement between the ledger and the database, returned as its
 `StepStatus`; a step without a check, or `unknown`, never is. The checks run before the catalogs are read, with
-the session's `search_path`.
+the session's `search_path`. `drift` takes no lock, and a run records its fingerprint at its last row: during another
+runner's `apply`, the changes of the steps already committed show as drift.
 
 **The fingerprint table.** `caverns.fingerprint`, created by the own step `fingerprint`, holds one row per
 apply run that writes ledger rows and per baseline:
@@ -662,7 +670,9 @@ directory unless `--changeset NAME` says otherwise). It never installs the ledge
 `apply`'s `reapply`, `accept` and `acknowledge`), `--on-drift refuse|warn` (default `refuse`), `--lock-timeout SECONDS`
 (default 5; `0` keeps the session's own `lock_timeout`), `--dry-run` and `--yes`. In text mode it first prints the plan (in JSON only with `--dry-run`), the `status`
 table with an `ACTION` column: `skip` (applied), `run` (pending), `reapply` or `accept` (named by the flag), `refused` (a
-step the flags do not fit: an unnamed conflict, unknown or before-baseline step, or a named step of another status). With a
+step the flags do not fit: an unnamed conflict, unknown or before-baseline step, or a named step of another status). The
+plan is read without Caverns' lock, and `apply` reads the ledger again under it: if another runner applied steps
+meanwhile, fewer rows are written than planned (none: the `Nothing to apply` line below). With a
 `refused` step it skips the question and prints the library's refusal and hint (exit 2). When every step is applied it
 still validates the flags' labels (exit 2 for a typo), then prints
 `ℹ️ Nothing to apply — every step of changeset X is applied.` and exits 0. `--dry-run` prints the plan and
@@ -911,7 +921,7 @@ also with `--format json`):
 - `install(connection) -> list[LedgerEntry]`: the rows written, one per own step not yet applied, `[]` when
   Caverns is already installed; an `accepted` row for an own step whose table exists without its row. Raises
   `CavernsError` for a `caverns` schema or relation owned by a role whose privileges the current
-  role does not inherit.
+  role does not inherit, or when the wait for Caverns' lock, held for the whole call, times out.
 - The ledger, `caverns.ledger`, one row per recorded event:
 
   | Column | Holds |
@@ -945,7 +955,7 @@ also with `--format json`):
   `chromie log --limit` takes 0 to the same maximum.
 - `apply(connection, changeset, *, reapply=(), accept=(), acknowledge=(), on_drift="refuse", lock_timeout=5.0) -> list[LedgerEntry]`: the rows written, in order
   (`[]` when nothing is to do). A bare string for `reapply`, `accept` or `acknowledge`, a label in both `reapply` and `accept`, an `on_drift` that is not `"refuse"` or `"warn"`, an `acknowledge` label the changeset lacks or whose step does not run or is safe (see the guard), or a `lock_timeout` that is not
-  `None` or a number from 0.001 to 2147483.647 (a `bool` is not one) is a `ChangesetError`; a wait for Caverns' lock that times out before the run wrote a row is a `CavernsError`, nothing written.
+  `None` or a number from 0.001 to 2147483.647 (a `bool` is not one) is a `ChangesetError`. The run holds Caverns' session lock throughout; a wait for it that times out is a `CavernsError`, nothing written, and so is a failed release after a completed run (its rows stand).
   Raises `PreflightRefused` (attribute `statuses`, the offending steps), its subclass `GuardRefused` (attributes `statuses` and `classifications`, parallel tuples: a step that is not safe and not named in `acknowledge`), `DriftRefused` (attributes `fingerprint_version` and `differences`: the live schema differs from the latest fingerprint and `on_drift` is `"refuse"`), `StepFailed` (attributes `label`
   and `version`, the failed row's ledger version; its `__cause__` is the driver's error), a plain
   `CavernsError` (its `__cause__` is the step's error) when a failed step cannot be recorded, and the
@@ -1046,6 +1056,8 @@ also with `--format json`):
 - Caverns writes only to a primary: a standby (in recovery) and a read-only session are refused.
 - A transaction-mode pooler is unsupported: the advisory lock needs a session, so connect directly or through a
   session-mode pooler.
+- `preflight`, `drift` and `chromie status` take no lock, so during another runner's run they can read it half done: a
+  false `unknown` (a step outside a transaction, or a `to_regclass()` check), or its committed steps as drift.
 - PostgreSQL 18 is the only version tested.
 - A step that runs outside a transaction (`-- caverns:no-transaction`) cannot be rolled back, and a crash between its
   statement and its ledger row leaves the effect without a row: give it a check, so that preflight reads it as
