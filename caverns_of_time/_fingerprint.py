@@ -63,6 +63,7 @@ _LATEST_FINGERPRINT_SQL = (
 _FINGERPRINT_AT_SQL = (
     "SELECT version, schemas, document, hash, server_version FROM caverns.fingerprint WHERE version = %s"
 )
+_FINGERPRINTED_SQL = "SELECT version FROM caverns.fingerprint WHERE version > %s AND version <= %s"
 _RECORD_FINGERPRINT_SQL = (
     "INSERT INTO caverns.fingerprint (version, schemas, document, hash, server_version)"
     " VALUES (%s, %s, %s::jsonb, %s, %s)"
@@ -278,6 +279,12 @@ def latest(cursor: Cursor) -> tuple[int, Fingerprint] | None:
     """The newest recorded fingerprint and the ledger version it was recorded at; None when there is none."""
     cursor.execute(_LATEST_FINGERPRINT_SQL)
     return _recorded(cursor.fetchone())
+
+
+def fingerprinted_versions(cursor: Cursor, after: int, through: int) -> frozenset[int]:
+    """The ledger versions above *after* through *through* that have a fingerprint: the last row of each run."""
+    cursor.execute(_FINGERPRINTED_SQL, (after, through))
+    return frozenset(int(row[0]) for row in cursor.fetchall())
 
 
 def fingerprint_at(cursor: Cursor, version: int) -> Fingerprint | None:

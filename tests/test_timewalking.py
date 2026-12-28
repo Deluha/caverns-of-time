@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from caverns_of_time import _connection, _fingerprint, infinite, nozdormu, timewalking
+from caverns_of_time import _connection, _dump, _fingerprint, infinite, nozdormu, timewalking
 from caverns_of_time.errors import (
     BaselineRefused,
     CavernsError,
@@ -31,11 +31,13 @@ from tests.conftest import (
     DUMP,
     LATER,
     NO_TRANSACTION,
+    RUNNER_GRANTS,
     SOURCE_SQL,
     change_before,
     execute,
     query,
     record_row,
+    throwaway_roles,
     timeline,
     write_dump,
 )
@@ -969,3 +971,236 @@ def test_the_comparison_sees_no_change_committed_while_it_reads(
     ran = change_before(monkeypatch, timewalking, _fingerprint._COLUMNS_SQL, lambda: execute(second_conn, late))
     assert timewalking._compare(ledger_conn, recorded) == ()
     assert ran and timewalking._compare(ledger_conn, recorded)
+
+
+# --- session settings between runs -----------------------------------------------------------
+
+# What a step sees of its session, kept as a row, so the rebuilt row can be compared with the source's.
+SEEN_SQL = (
+    "CREATE TABLE nozdormu_test.{table} AS SELECT current_setting('search_path') AS path, session_user::text AS login,"
+    " current_user::text AS who, current_setting('session_replication_role') AS replication,"
+    " current_setting('transaction_timeout') AS timeout, current_setting('default_transaction_read_only') AS read_only"
+)
+SET_PATH = Step("path", "SET search_path TO nozdormu_test")
+
+
+def _adopt(conn: Any, directory: Path) -> None:
+    install(conn)
+    execute(conn, SOURCE_SQL)
+    baseline(conn, BASE, dump=write_dump(directory))
+
+
+def _run(conn: Any, name: str, *steps: Step, **options: Any) -> int:
+    """One run with the session of a new connection after it, as in a live history; the last row's version."""
+    try:
+        return apply(conn, Changeset(name, list(steps)), **options)[-1].version
+    finally:
+        execute(conn, "RESET SESSION AUTHORIZATION; RESET ALL")
+
+
+def _seen(table: str) -> Step:
+    return Step(table, SEEN_SQL.format(table=table))
+
+
+def _row(conn: Any, table: str) -> tuple[Any, ...]:
+    (row,) = query(conn, f"SELECT * FROM nozdormu_test.{table}")
+    return row
+
+
+def _session(conn: Any) -> tuple[Any, ...]:
+    names = ("search_path", "role", "session_authorization", "transaction_timeout", "check_function_bodies")
+    return tuple(_setting(conn, name) for name in names)
+
+
+@pytest.mark.parametrize(
+    "ending",
+    ["applied", "accepted", "failed", "outside a transaction"],
+)
+def test_a_setting_of_one_run_does_not_reach_the_next(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path, ending: str
+) -> None:
+    _adopt(ledger_conn, tmp_path)
+    before = _session(scratch_conn)
+    if ending == "applied":
+        _run(ledger_conn, "one", SET_PATH)
+    elif ending == "accepted":
+        _run(ledger_conn, "one", SET_PATH, Step("legacy", "SELECT 1", check="SELECT true"), accept=["legacy"])
+    elif ending == "failed":
+        with pytest.raises(StepFailed):
+            _run(ledger_conn, "one", SET_PATH, Step("boom", "SELECT 1 / 0"), acknowledge=["boom"])
+    else:
+        _run(ledger_conn, "one", Step("path", f"{NO_TRANSACTION}\nSET search_path TO nozdormu_test"))
+    version = _run(ledger_conn, "two", _seen("seen"))
+
+    result = timewalk(ledger_conn, scratch_conn, version)
+
+    assert result.differences == ()
+    assert _row(scratch_conn, "seen") == _row(ledger_conn, "seen")
+    assert _session(scratch_conn) == before
+
+
+@pytest.mark.parametrize("preset", [False, True], ids=["plain scratch session", "path set on the scratch session"])
+def test_runs_on_one_connection_start_from_the_scratch_sessions_settings(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path, preset: bool
+) -> None:
+    _adopt(ledger_conn, tmp_path)
+    apply(ledger_conn, Changeset("one", [SET_PATH]))  # no new session between the runs
+    version = apply(ledger_conn, Changeset("two", [Step("unqualified", "CREATE TABLE unqualified (i integer)")]))[
+        -1
+    ].version
+    if preset:
+        execute(scratch_conn, "SET search_path TO nozdormu_test")
+
+    result = timewalk(ledger_conn, scratch_conn, version)
+
+    found = {(difference.name, difference.change) for difference in result.differences}
+    moved = {("nozdormu_test.unqualified", "removed"), ("public.unqualified", "added")}
+    assert found == set() if preset else moved <= found
+
+
+def test_settings_carry_over_within_a_run(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    _adopt(ledger_conn, tmp_path)
+    version = _run(ledger_conn, "one", SET_PATH, _seen("seen"))
+
+    timewalk(ledger_conn, scratch_conn, version)
+
+    assert _row(scratch_conn, "seen")[0] == "nozdormu_test"
+    assert _row(scratch_conn, "seen") == _row(ledger_conn, "seen")
+
+
+def test_a_local_setting_ends_with_its_step(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    _adopt(ledger_conn, tmp_path)
+    local = Step("local", "SET LOCAL search_path TO nozdormu_test")
+    version = _run(ledger_conn, "one", local, _seen("seen"))
+
+    timewalk(ledger_conn, scratch_conn, version)
+
+    assert _row(scratch_conn, "seen")[0] != "nozdormu_test"
+    assert _row(scratch_conn, "seen") == _row(ledger_conn, "seen")
+
+
+@pytest.mark.parametrize(
+    "setting",
+    ["default_transaction_read_only = on", "default_transaction_deferrable = on", "transaction_timeout = '1h'"],
+)
+def test_a_setting_that_shapes_transactions_does_not_reach_the_next_run(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path, setting: str
+) -> None:
+    _adopt(ledger_conn, tmp_path)
+    before = _session(scratch_conn)
+    _run(ledger_conn, "one", Step("set", f"SET {setting}"))
+    version = _run(ledger_conn, "two", _seen("seen"))
+
+    assert timewalk(ledger_conn, scratch_conn, version).differences == ()
+
+    assert _row(scratch_conn, "seen") == _row(ledger_conn, "seen")
+    assert _session(scratch_conn) == before
+    name = setting.split()[0]
+    assert _setting(scratch_conn, name) == _setting(ledger_conn, name)
+
+
+@pytest.mark.parametrize("switch", ["SET ROLE", "SET SESSION AUTHORIZATION"])
+def test_a_role_switch_does_not_reach_the_next_run(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path, switch: str
+) -> None:
+    _adopt(ledger_conn, tmp_path)
+    before = _session(scratch_conn)
+    with throwaway_roles(ledger_conn, ("runner", "NOLOGIN")) as (runner,):
+        for grant in RUNNER_GRANTS:
+            execute(ledger_conn, grant.format(role=runner))
+        # A superuser's setting too: it can be put back only after the role is
+        _run(ledger_conn, "one", Step("switch", f"SET session_replication_role = replica; {switch} {runner}"))
+        version = _run(ledger_conn, "two", _seen("seen"))
+
+        assert timewalk(ledger_conn, scratch_conn, version).differences == ()
+
+        assert _row(scratch_conn, "seen") == _row(ledger_conn, "seen")
+        assert _session(scratch_conn) == before
+        assert _setting(scratch_conn, "session_replication_role") == "origin"
+
+
+def test_temp_buffers_of_a_run_is_not_put_back(ledger_conn: Any, scratch_conn: Any, tmp_path: Path) -> None:
+    _adopt(ledger_conn, tmp_path)
+    # PostgreSQL refuses to change `temp_buffers` once the session used a temporary table
+    temp = "SET temp_buffers = '16MB'; CREATE TEMP TABLE tw_temp (i integer); INSERT INTO tw_temp VALUES (1)"
+    _run(ledger_conn, "one", Step("temp", temp))
+    version = _run(ledger_conn, "two", Step("later", "CREATE TABLE nozdormu_test.later (i integer)"))
+
+    result = timewalk(ledger_conn, scratch_conn, version)
+
+    assert (result.fingerprint_version, result.differences) == (version, ())
+
+
+def test_a_setting_that_cannot_be_put_back_names_the_runs_last_row(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    _adopt(ledger_conn, tmp_path)
+    with throwaway_roles(ledger_conn, ("scratch", "NOLOGIN SUPERUSER")) as (role,):
+        # the run renames the role the scratch session runs as, so that role cannot be set back
+        rename = f"SET ROLE NONE; ALTER ROLE {role} RENAME TO {role}_gone"
+        back = f"ALTER ROLE {role}_gone RENAME TO {role}"
+        version = _run(ledger_conn, "one", Step("rename", rename))
+        execute(ledger_conn, back)
+        execute(scratch_conn, f"SET ROLE {role}")
+        try:
+            with pytest.raises(TimewalkFailed) as failed:
+                timewalk(ledger_conn, scratch_conn, version)
+        finally:
+            execute(scratch_conn, "RESET ROLE")
+            if query(ledger_conn, f"SELECT 1 FROM pg_roles WHERE rolname = '{role}_gone'"):
+                execute(ledger_conn, back)
+            execute(scratch_conn, f"DROP OWNED BY {role}")  # the restore ran as it, and owns what it made
+
+    assert (failed.value.version, failed.value.label) == (version, "rename")
+    assert f'role "{role}"' in str(failed.value)
+
+
+# --- a dump that ends its own transaction ------------------------------------------------------
+
+ENDS_ITSELF = "CREATE TABLE public.tw_left (id integer);\nCOMMIT;\nSELECT 1 / 0;\n"
+LEFT_SQL = "SELECT to_regclass('public.tw_left') IS NOT NULL"
+
+
+def test_a_dump_that_ends_its_own_transaction_is_refused_and_nothing_is_written(
+    ledger_conn: Any, tmp_path: Path
+) -> None:
+    install(ledger_conn)
+    rows = query(ledger_conn, LEDGER_COUNT_SQL)
+    path = write_dump(tmp_path, ENDS_ITSELF)
+
+    with pytest.raises(BaselineRefused, match="statement 2: COMMIT"):
+        baseline(ledger_conn, BASE, dump=path)
+    assert query(ledger_conn, LEDGER_COUNT_SQL) == rows
+
+    entry = baseline(ledger_conn, BASE)
+    with pytest.raises(BaselineRefused, match="statement 2: COMMIT"):
+        record_dump(ledger_conn, entry.version, path)
+    assert query(ledger_conn, STORED_DUMPS_SQL) == []
+
+
+def test_a_dump_stored_before_the_refusal_restores_as_it_did(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    install(ledger_conn)
+    entry = baseline(ledger_conn, BASE)
+    with _connection.transaction(ledger_conn) as cursor:
+        _dump.record(cursor, entry.version, ENDS_ITSELF)  # as v0.1.0 stored it: a dump is never replaced
+
+    with pytest.raises(TimewalkFailed):
+        timewalk(ledger_conn, scratch_conn, entry.version)
+
+    assert query(scratch_conn, LEFT_SQL) == [(True,)]
+
+
+def test_a_restrict_line_inside_a_function_body_is_restored(
+    ledger_conn: Any, scratch_conn: Any, tmp_path: Path
+) -> None:
+    body = "\nSELECT '\n\\restrict key\n'::text\n"
+    function = f"CREATE FUNCTION nozdormu_test.f() RETURNS text LANGUAGE sql AS $${body}$$"
+    install(ledger_conn)
+    execute(ledger_conn, f"{SOURCE_SQL}; {function}")
+    entry = baseline(ledger_conn, BASE, dump=write_dump(tmp_path, f"{DUMP}{function};\n"))
+
+    assert timewalk(ledger_conn, scratch_conn, entry.version).differences == ()
+
+    assert query(scratch_conn, "SELECT prosrc FROM pg_proc WHERE oid = 'nozdormu_test.f'::regproc") == [(body,)]

@@ -16,7 +16,15 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from caverns_of_time._connection import Cursor
-from caverns_of_time._sql import Statement, Token, split, without_bom
+from caverns_of_time._sql import (
+    Kind,
+    Statement,
+    Token,
+    remove_outside_quotes,
+    rollback_verb,
+    split,
+    without_bom,
+)
 from caverns_of_time.errors import BaselineRefused, ChangesetError
 
 __all__ = ["RESTRICT_LINE", "checksum", "load", "problems", "read", "record", "restorable"]
@@ -71,8 +79,11 @@ def record(cursor: Cursor, version: int, dump: str) -> None:
 
 
 def restorable(dump: str) -> str:
-    """The dump without a byte-order mark and its `\\restrict` and `\\unrestrict` lines: the text a restore runs."""
-    return RESTRICT_LINE.sub("", without_bom(dump))
+    """The dump without a byte-order mark and its `\\restrict` and `\\unrestrict` lines: the text a restore runs.
+
+    Such a line inside a quote, a dollar quote or a comment is part of what it is in, and stays.
+    """
+    return remove_outside_quotes(without_bom(dump), RESTRICT_LINE)
 
 
 def problems(dump: str) -> list[str]:
@@ -82,8 +93,11 @@ def problems(dump: str) -> list[str]:
     the restrict lines), data (`COPY`, `INSERT`), `CREATE SUBSCRIPTION`, a user mapping, a `caverns` schema and a
     switch of role (`SET ROLE`, `SET SESSION AUTHORIZATION` and the generic `SET session_authorization`, the setting's
     name a word or a quoted identifier, with or without `SESSION` / `LOCAL`, and their `RESET`: the restore would run
-    as another role). The scan reads statements: a `set_config('role', ...)` call inside a `SELECT` is not caught
-    (`pg_dump` never writes one). A reason never quotes the dump beyond the statement's leading keywords.
+    as another role) and the end of the transaction (`COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION`: what
+    ran before it would stay when the restore fails; `ROLLBACK TO` a savepoint is allowed, as are `COMMIT PREPARED` and
+    `ROLLBACK PREPARED`, which PostgreSQL itself rejects inside a transaction). The scan reads statements: a
+    `set_config('role', ...)` call inside a `SELECT` is not caught (`pg_dump` never writes one). A reason never quotes
+    the dump beyond the statement's leading keywords.
     """
     found = []
     for number, statement in enumerate(split(restorable(dump)), start=1):
@@ -103,6 +117,8 @@ def _reason(statement: Statement) -> str | None:
         return statement.broken
     if role := _role_switch(statement.tokens[:4]):
         return f"{role} (the restore would run as another role)"
+    if ending := _transaction_end(statement):
+        return f"{ending} (it would end the restore's transaction)"
     words = [token.keyword for token in statement.tokens[:3]]
     if words[:1] in (["COPY"], ["INSERT"]):
         return f"{words[0]} (data)"
@@ -113,6 +129,20 @@ def _reason(statement: Statement) -> str | None:
     if words[:2] == ["CREATE", "SCHEMA"] and _schema_name(statement) == _OWN_SCHEMA:
         return f"CREATE SCHEMA {_OWN_SCHEMA}"
     return None
+
+
+def _transaction_end(statement: Statement) -> str | None:
+    """The statement that ends the transaction it runs in, named by its leading keywords, else None."""
+    tokens = statement.tokens[:3]
+    words = [token.keyword for token in tokens]
+    if words[:2] == ["COMMIT", "PREPARED"]:
+        return None
+    if words[:1] in (["COMMIT"], ["END"]):
+        return words[0]
+    # Only a string after it: `PREPARE transaction AS ...` prepares a statement of that name
+    if words[:2] == ["PREPARE", "TRANSACTION"] and len(tokens) > 2 and tokens[2].kind is Kind.STRING:
+        return "PREPARE TRANSACTION"
+    return rollback_verb(statement)
 
 
 def _role_switch(tokens: Sequence[Token]) -> str | None:

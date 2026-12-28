@@ -3,11 +3,11 @@
 Input: a source connection (the database with the ledger, never written by a timewalk) and a scratch connection (an
 empty database the consumer created), both DB-API 2.0 connections (autocommit off), and a ledger version. Output:
 the baseline's schema dump restored in the scratch database and every step recorded after it, up to the version,
-replayed there from the SQL the step archive holds (else from a supplied changeset), then compared with the
-fingerprint recorded at the version (when there is one), as a `Timewalk`. `record_dump`
-attaches a dump to a baseline taken before the dump existed: its row in `caverns.schema_dump`, written through the
-shared writer in `_dump`. `show` reads one ledger row and the SQL of its step, as an `ArchivedStep`. The module
-imports no database driver. Contract and behaviour: `caverns_of_time/README.md`.
+replayed there from the SQL the step archive holds (else from a supplied changeset), with the session settings
+put back between runs, then compared with the fingerprint recorded at the version (when there is one), as a
+`Timewalk`. `record_dump` attaches a dump to a baseline taken before the dump existed: its row in
+`caverns.schema_dump`, written through the shared writer in `_dump`. `show` reads one ledger row and the SQL of its
+step, as an `ArchivedStep`. The module imports no database driver. Contract and behaviour: `caverns_of_time/README.md`.
 """
 
 from __future__ import annotations
@@ -37,7 +37,13 @@ from caverns_of_time._connection import (
     sqlstate,
     transaction,
 )
-from caverns_of_time._fingerprint import Difference, Fingerprint, differences_from, fingerprint_at
+from caverns_of_time._fingerprint import (
+    Difference,
+    Fingerprint,
+    differences_from,
+    fingerprint_at,
+    fingerprinted_versions,
+)
 from caverns_of_time._sql import without_bom
 from caverns_of_time.errors import (
     ChangesetError,
@@ -152,7 +158,16 @@ _SCRATCH_DATABASE_SQL = (
     ") AS found WHERE names IS NOT NULL ORDER BY ord"
 )
 # The settings a session may change; a dump changes some (`search_path`, `statement_timeout`, ...) for the session.
-_SETTINGS_SQL = "SELECT name, setting FROM pg_settings WHERE context IN ('user', 'superuser')"
+# Left out: those that describe the current transaction, which cannot be set once it has run a query; and
+# `temp_buffers`, which cannot be changed once the session used a temporary table, and shapes no schema.
+_SETTINGS_SQL = (
+    "SELECT name, setting FROM pg_settings WHERE context IN ('user', 'superuser')"
+    " AND name NOT IN ('transaction_isolation', 'transaction_read_only', 'transaction_deferrable', 'temp_buffers')"
+)
+# The session's user and role, which `pg_settings` does not list, in the order they are put back (setting the first
+# resets the second), before everything else: a setting may need the privileges of the original user.
+_ROLE_SETTINGS = ("session_authorization", "role")
+_SETTING_SQL = "SELECT current_setting(%s)"
 _SET_SETTING_SQL = "SELECT set_config(%s, %s, false)"
 
 
@@ -205,8 +220,8 @@ class ArchivedStep:
 class _Source:
     """What a timewalk reads of the source: its ledger through the version, the latest dump at or before it as
     (version, text), the archived SQL by checksum, the (database name, server start time) of the connection and the
-    fingerprint recorded at exactly the version (None when there is none) and, when the version is a `baseline` row,
-    the last version of its baseline run."""
+    fingerprint recorded at exactly the version (None when there is none), when the version is a `baseline` row,
+    the last version of its baseline run, and the versions after the dump that end a run (they have a fingerprint)."""
 
     entries: tuple[LedgerEntry, ...]
     dump: tuple[int, str] | None
@@ -214,6 +229,7 @@ class _Source:
     identity: tuple[object, ...]
     fingerprint: Fingerprint | None
     run_last: int | None = None
+    run_ends: frozenset[int] = frozenset()
 
 
 def _validate_version(version: object) -> None:
@@ -238,8 +254,9 @@ def _needs_sql(entry: LedgerEntry) -> bool:
 
 
 def _read_source(source: Connection, version: int) -> _Source:
-    """Read the ledger through *version*, its latest dump, the archived SQL and the fingerprint recorded at *version*,
-    in one read-only REPEATABLE READ transaction; `VersionNotFound` when no row has the version."""
+    """Read the ledger through *version*, its latest dump, the archived SQL, the fingerprint recorded at *version* and
+    which rows after the dump have one, in one read-only REPEATABLE READ transaction; `VersionNotFound` when no row
+    has the version."""
     with read_only(source, repeatable_read=True) as cursor:
         require_installed(cursor)
         cursor.execute(_SELECT_THROUGH_SQL, (version,))
@@ -257,11 +274,12 @@ def _read_source(source: Connection, version: int) -> _Source:
         cursor.execute(_IDENTITY_SQL)
         identity = tuple(cursor.fetchone() or ())
         recorded = fingerprint_at(cursor, version)
+        run_ends = frozenset() if dump is None else fingerprinted_versions(cursor, dump[0], version)
         run_last = None
         if entries[-1].outcome == OUTCOME_BASELINE:
             cursor.execute(_BASELINE_RUN_LAST_SQL, (entries[-1].changeset, OUTCOME_BASELINE))
             run_last = (cursor.fetchone() or (None,))[0]
-    return _Source(entries, dump, archive, identity, recorded, run_last)
+    return _Source(entries, dump, archive, identity, recorded, run_last, run_ends)
 
 
 def _plan(
@@ -335,9 +353,30 @@ def _scratch_refusals(scratch: Connection, source_identity: tuple[object, ...]) 
     return reasons
 
 
-def _settings(cursor: Cursor) -> dict[str, str]:
+def _current_setting(cursor: Cursor, name: str) -> str:
+    cursor.execute(_SETTING_SQL, (name,))
+    return str((cursor.fetchone() or ("",))[0])
+
+
+def _listed_settings(cursor: Cursor) -> dict[str, str]:
+    """The settings `pg_settings` lists that are put back, by name."""
     cursor.execute(_SETTINGS_SQL)
     return {str(row[0]): str(row[1]) for row in cursor.fetchall()}
+
+
+def _settings(cursor: Cursor) -> dict[str, str]:
+    """The session's user, role and settings, by name."""
+    return {name: _current_setting(cursor, name) for name in _ROLE_SETTINGS} | _listed_settings(cursor)
+
+
+def _put_back(cursor: Cursor, before: Mapping[str, str]) -> None:
+    """Set back each of the session's settings that differs from *before* (`_settings`), the user and role first."""
+    for name in _ROLE_SETTINGS:  # read one at a time: setting the user resets the role
+        if _current_setting(cursor, name) != before[name]:
+            cursor.execute(_SET_SETTING_SQL, (name, before[name]))
+    for name, value in _listed_settings(cursor).items():
+        if before.get(name, value) != value:
+            cursor.execute(_SET_SETTING_SQL, (name, before[name]))
 
 
 @contextmanager
@@ -354,8 +393,9 @@ def _failing(scratch: Connection, version: int, label: str) -> Iterator[None]:
         raise TimewalkFailed(version, label, recorded_error(error)) from error
 
 
-def _restore(scratch: Connection, version: int, dump: str) -> None:
-    """Run the dump on the scratch database in one transaction, then put back the session settings it changed.
+def _restore(scratch: Connection, version: int, dump: str) -> dict[str, str]:
+    """Run the dump on the scratch database in one transaction, then put back the session settings it changed; the
+    settings from before it.
 
     A dump sets session settings (`search_path` empty, `statement_timeout`, ...); the steps replay under the scratch
     session's own, so each setting that differs afterwards is set back before the commit. `TimewalkFailed` from the
@@ -364,31 +404,55 @@ def _restore(scratch: Connection, version: int, dump: str) -> None:
     with _failing(scratch, version, DUMP_LABEL), transaction(scratch) as cursor:
         before = _settings(cursor)
         cursor.execute(_dump.restorable(dump))
-        for name, value in _settings(cursor).items():
-            if name in before and before[name] != value:
-                cursor.execute(_SET_SETTING_SQL, (name, before[name]))
+        _put_back(cursor, before)
     _log.info("restored the schema dump of ledger version %d", version)
+    return before
 
 
-def _replay(scratch: Connection, planned: list[tuple[Replayed, Step]]) -> None:
-    """Run each planned step on the scratch database in order, one transaction each (a step outside a transaction in
-    autocommit); `TimewalkFailed` from the database's error at the first failure, the earlier steps stay committed."""
-    for replayed, step in planned:
-        entry = replayed.entry
-        with _failing(scratch, entry.version, entry.label):
-            if step.transactional:
-                with transaction(scratch) as cursor:
-                    cursor.execute(without_bom(step.sql))
-            else:
-                with autocommit(scratch, lock_timeout=None) as cursor:
-                    cursor.execute(without_bom(step.sql))
-        _log.info(
-            "replayed step %s of changeset %s: ledger version %d (from the %s)",
-            entry.label,
-            entry.changeset,
-            entry.version,
-            replayed.source,
-        )
+def _replay_step(scratch: Connection, replayed: Replayed, step: Step) -> None:
+    """Run one step on the scratch database, in one transaction (a step outside a transaction in autocommit)."""
+    entry = replayed.entry
+    with _failing(scratch, entry.version, entry.label):
+        if step.transactional:
+            with transaction(scratch) as cursor:
+                cursor.execute(without_bom(step.sql))
+        else:
+            with autocommit(scratch, lock_timeout=None) as cursor:
+                cursor.execute(without_bom(step.sql))
+    _log.info(
+        "replayed step %s of changeset %s: ledger version %d (from the %s)",
+        entry.label,
+        entry.changeset,
+        entry.version,
+        replayed.source,
+    )
+
+
+def _replay(
+    scratch: Connection,
+    entries: Iterable[LedgerEntry],
+    planned: list[tuple[Replayed, Step]],
+    run_ends: Collection[int],
+    before: Mapping[str, str],
+) -> None:
+    """Walk the ledger rows after the dump (*entries*, in version order) and run the planned step of each that has one.
+
+    A row in *run_ends* ends a run, the skipped rows included: the CLI gives each run a session of its own and the
+    replay assumes that, so the settings a step of this one changed are set back to *before*, in a transaction of
+    their own. `TimewalkFailed` from the
+    database's error at the first failure, naming the row; the earlier steps stay committed, and the session keeps
+    what they set.
+    """
+    steps = {replayed.entry.version: (replayed, step) for replayed, step in planned}
+    ran = False  # whether a step ran since the settings were last put back
+    for entry in entries:
+        if entry.version in steps:
+            _replay_step(scratch, *steps[entry.version])
+            ran = True
+        if ran and entry.version in run_ends:
+            with _failing(scratch, entry.version, entry.label), transaction(scratch) as cursor:
+                _put_back(cursor, before)
+            ran = False
 
 
 def _compare(scratch: Connection, recorded: Fingerprint) -> tuple[Difference, ...]:
@@ -431,8 +495,16 @@ def timewalk(
     row has, `ChangesetError` for a *version* that is not a positive integer or *changesets* that is not a collection
     of `Changeset` values, `CavernsError` for a scratch database on a standby or in a read-only session.
 
-    The dump's session settings are put back after its restore, so steps run under the scratch session's own. A
-    failure (`TimewalkFailed`, `version` and `label`; the dump is `"schema dump"`) is an error the database raised
+    Session settings, the session user and role included, are those of the scratch session when a run starts: they are
+    put back after the dump's restore and after each row that has a fingerprint, the last of its run. Within a run they
+    carry over. The CLI gives each run a session of its own and the replay assumes that: where a later run on one
+    connection relied on an earlier run's `SET`, set the value on the *scratch* session before the call. A session
+    default a step changes (`ALTER ROLE` or `ALTER DATABASE ... SET`) does not reach the open *scratch* session. A
+    version inside a run leaves what its steps set on the *scratch* session, as does a failure; so does a run that
+    stored no fingerprint, into the next run. Not put back: `temp_buffers`, settings `pg_settings` does not list at the
+    start (custom `app.x` ones, those of a library not loaded yet), temporary tables and prepared statements.
+
+    A failure (`TimewalkFailed`, `version` and `label`; the dump is `"schema dump"`) is an error the database raised
     for a statement (one with a SQLSTATE that is neither a connection exception, class 08, nor an operator
     intervention, class 57P, with the scratch connection still open); it leaves the scratch database as it is: a
     failed dump is rolled back, the steps before a failed step stay committed. Any other error, a lost connection
@@ -450,8 +522,9 @@ def timewalk(
     if reasons or read.dump is None:
         raise TimewalkRefused(reasons)
     dump_version, dump = read.dump
-    _restore(scratch, dump_version, dump)
-    _replay(scratch, replay)
+    before = _restore(scratch, dump_version, dump)
+    after_dump = [entry for entry in read.entries if entry.version > dump_version]
+    _replay(scratch, after_dump, replay, read.run_ends, before)
     _log.info("timewalked to ledger version %d from the dump of version %d", version, dump_version)
     differences = () if read.fingerprint is None else _compare(scratch, read.fingerprint)
     return Timewalk(

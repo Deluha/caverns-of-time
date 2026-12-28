@@ -16,6 +16,15 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
   its exit code.
 - `chromie baseline --dry-run` now loads the `--dump` file. **Upgrade:** a dry run with a missing or unusable dump,
   which exited 0, now exits 2 with the real run's message.
+- `timewalk` no longer lets a session setting of one run (`SET search_path`, `SET ROLE`, ...) reach the next: after each
+  row that has a fingerprint, the scratch session's settings, user and role are put back. Limits: the package README,
+  "Timewalking". **Upgrade:** the replay assumes one session per run, as the CLI gives; where runs applied on one
+  connection relied on an earlier run's `SET`, the rebuild now differs or fails: set the value on the scratch session
+  before `timewalk`. A reset the database rejects is a `TimewalkFailed`. `temp_buffers` is not put back.
+- A baseline dump with `COMMIT`, `END`, `ROLLBACK`, `ABORT` or `PREPARE TRANSACTION` is refused: what ran before it
+  stayed on the scratch database when the restore failed. **Upgrade:** `baseline --dump` and `record_dump` now refuse
+  such a file; remove the statement (a schema-only `pg_dump` writes none). A dump already stored is restored as before.
+- A `\restrict` line inside a function body, another quote or a comment of a dump is no longer removed by the restore.
 
 ### Phase 11 — Epochs and drift reads
 

@@ -68,7 +68,7 @@ from caverns_of_time._fingerprint import (
     watched_schemas,
 )
 from caverns_of_time._fingerprint import latest as latest_fingerprint
-from caverns_of_time._sql import ASCII_WHITESPACE, Statement, split, without_bom
+from caverns_of_time._sql import ASCII_WHITESPACE, Statement, rollback_verb, split, without_bom
 from caverns_of_time.errors import (
     BaselineRefused,
     CavernsError,
@@ -778,13 +778,10 @@ def _guard(
 def _refusal(statement: Statement, transactional: bool) -> str | None:
     """Why *statement* cannot run in a step, and what to do instead; None when it can."""
     tokens = statement.tokens
-    words = [token.keyword for token in tokens] + ["", "", ""]  # padded: any of the first three can be read
+    words = [token.keyword for token in tokens] + ["", "", ""]  # padded: the head, and the word after FROM or TO
     head = words[0]
-    if transactional and head in ("ROLLBACK", "ABORT"):
-        target = words[2] if words[1] in ("WORK", "TRANSACTION") else words[1]
-        if head == "ROLLBACK" and (words[1] == "PREPARED" or target == "TO"):
-            return None
-        return f"{head} {_UNDOES_THE_STEP}"
+    if transactional and (verb := rollback_verb(statement)):
+        return f"{verb} {_UNDOES_THE_STEP}"
     if head == "COPY":
         # The statement's own FROM or TO: not one of a parenthesised query or condition, nor a part of a name.
         way = next(
@@ -1346,10 +1343,10 @@ def baseline(
     a bare string included), stored verbatim in `caverns.schema_dump` at the last row's version, in the same
     transaction, for Timewalking to restore. Read and scanned before anything is written; `BaselineRefused` when
     it is unreadable, custom-format or not UTF-8, holds data (`COPY`, `INSERT`), a subscription, a user mapping, a
-    `caverns` schema, a role switch (`SET` / `RESET` of `ROLE` or `SESSION AUTHORIZATION` in any spelling; see
-    `_dump.problems`) or a psql command other than `\\restrict` / `\\unrestrict`. `LedgerNotInstalled` before
-    `install()` has applied every own step, `schema_dump` included. The dump is kept for good: it must not carry
-    secrets.
+    `caverns` schema, a role switch (`SET` / `RESET` of `ROLE` or `SESSION AUTHORIZATION` in any spelling), a
+    statement that ends its transaction (see `_dump.problems`) or a psql command other than `\\restrict` /
+    `\\unrestrict`. `LedgerNotInstalled` before `install()` has applied every own step, `schema_dump` included. The
+    dump is kept for good: it must not carry secrets.
     """
     check_connection(connection)
     check_writable(connection)

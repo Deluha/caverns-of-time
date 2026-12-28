@@ -71,8 +71,14 @@ the checksum, the fingerprint format or the epoch layout. Scope approved by the 
 | P6 | 10, 12 | Byte-order mark | Ignored wherever the SQL is read or run: the guard, the `no-transaction` marker, the dump check and the execution. The checksum and the stored text keep it: removing it on load would turn a baselined file into a `conflict`. |
 | P7 | 11 | Snapshot locks | Every registered table is locked in `ACCESS SHARE` for the whole copy, so a change that needs `ACCESS EXCLUSIVE` on any of them waits longer. `LOCK TABLE` needs table-level `SELECT`, so a role with column-level grants only is now refused: an exception to P1 (decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify). A schema rename and most `ATTACH PARTITION` do not wait: documented as limitations, no new refusal (same delegation). |
 | P8 | 11 | Size limit | `max_bytes` counts inheritance children, which can refuse a snapshot that passed before: an explicit exception to P1. Raising `max_bytes` is the way out. |
-| P9 | 12 | Rebuild settings | Session settings are reset after each ledger row that has a fingerprint, which marks the end of a run; within a run they carry over, as in a live run. A run that stored no fingerprint (for example, after a lost connection) is documented as a limitation. |
+| P9 | 12 | Rebuild settings | Session settings are reset after each ledger row that has a fingerprint, which marks the end of a run; within a run they carry over, as in a live run. A run that stored no fingerprint (for example, after a lost connection) is documented as a limitation. Added: the session user and role are put back too (decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify). |
 | P10 | 12 | Dry run | `baseline --dry-run` with a missing dump exits 2, as the real run does. |
+
+Decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify (Phase 12, baseline dump):
+besides `COMMIT`, a dump with `END`, `ROLLBACK`, `ABORT` or `PREPARE TRANSACTION` is refused when it is loaded; a dump
+v0.1.0 already stored cannot be replaced, so `timewalk` restores it as before (documented). P9's reset assumes one
+session per run, as the CLI gives: a history of runs applied on one connection, where a later run relied on an earlier
+run's `SET`, rebuilds differently unless the value is set on the scratch session first (for the owner to ratify).
 
 ### Phase 9 — Guard and SQL reading
 
@@ -111,7 +117,7 @@ First, because Phase 10 uses the same SQL splitter.
 | Commit | Content |
 |---|---|
 | 1 | A malformed `--dsn` or `--scratch-dsn` never prints the password. A non-UTF-8 terminal or a closed pipe no longer turns success into exit 2. `baseline --dry-run` refuses a missing dump. |
-| 2 | A rebuild resets session settings between runs, keeps a `\restrict` line inside a function body and refuses a dump that holds its own `COMMIT` (not yet reproduced: starts with a failing test). |
+| 2 | A rebuild resets session settings between runs, keeps a `\restrict` line inside a function body and refuses a dump that ends its own transaction. |
 | 3 | v0.1.1 release: version, release notes, stale lines in `README.md` and `SECURITY.md`, the `public` schema limitation; this section removed. |
 
 ## v0.2 — Candidates (scope not approved)

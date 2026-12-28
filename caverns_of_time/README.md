@@ -16,9 +16,9 @@ Timewalking, the rebuild of the schema at a past ledger version in a scratch dat
 | `__init__.py` | `__version__`, read from the installed distribution's metadata |
 | `errors.py` | The exception types, all in one module |
 | `_connection.py` | Shared private plumbing, not a component: the `Connection` and `Cursor` protocols, the connection guard and the writable check (`check_connection`, `check_writable`), the transaction helpers, the advisory lock every Caverns write takes, polled for and never waited for in the server (`ADVISORY_LOCK_KEY`, `lock`; `session_lock` for what spans transactions, a whole `apply` or `install` run or a snapshot's REPEATABLE READ `transaction`, whose failed release is a `CavernsError`), `autocommit` (a cursor with autocommit on and a session `lock_timeout`, both restored, for a step that runs outside a transaction) and its lock timeout (`DEFAULT_LOCK_TIMEOUT`, `set_lock_timeout`), the SQLSTATE reader `sqlstate`, the error text a record keeps (`recorded_error`), `exists` (a boolean query's answer), a `read_only` transaction that can be REPEATABLE READ, the ledger's vocabulary the components share (`OWN_CHANGESET_NAME`, the `OUTCOME_*` strings and the `*_EXISTS_SQL` checks of the ledger and the epoch tables), the name, limit and lock timeout validation (`validate_name`, `validate_limit`, `validate_lock_timeout`), the pinned search path and settings (`pin_search_path`, `pin_output_settings`, `pin_definition_settings`), the one-statement check runner and the collection-of-names guard |
-| `_dump.py` | Shared private baseline-dump handling, not a component: `read` (a plain-format dump file as UTF-8 text), `load` (the checked `Path` argument, the file read and scanned), `restorable` (without the `\restrict` lines), `problems` (what a restore may not run), `checksum` and `record`, the one writer of `caverns.schema_dump`; only `record` touches a database |
-| `_fingerprint.py` | Shared private fingerprint machinery, not a component: `Fingerprint`, the catalog queries, the document and its hash, the default, watched and missing schemas, `Difference`, `restrict` and `compare`, `differences_from` (a database against a recorded fingerprint, shared by `drift` and Timewalking), and the storage of fingerprints in `caverns.fingerprint` (`record`, `latest`, `fingerprint_at`) |
-| `_sql.py` | Shared private SQL reading, not a component: the lexer and the splitter of SQL text into statements of tokens (`split`, `Statement`, `Token`, `Kind`) and `without_bom`, the one place a leading byte-order mark is dropped; no database access |
+| `_dump.py` | Shared private baseline-dump handling, not a component: `read` (a plain-format dump file as UTF-8 text), `load` (the checked `Path` argument, the file read and scanned), `restorable` (without the `\restrict` lines outside quotes and comments), `problems` (what a restore may not run), `checksum` and `record`, the one writer of `caverns.schema_dump`; only `record` touches a database |
+| `_fingerprint.py` | Shared private fingerprint machinery, not a component: `Fingerprint`, the catalog queries, the document and its hash, the default, watched and missing schemas, `Difference`, `restrict` and `compare`, `differences_from` (a database against a recorded fingerprint, shared by `drift` and Timewalking), and the storage of fingerprints in `caverns.fingerprint` (`record`, `latest`, `fingerprint_at`, `fingerprinted_versions`) |
+| `_sql.py` | Shared private SQL reading, not a component: the lexer and the splitter of SQL text into statements of tokens (`split`, `Statement`, `Token`, `Kind`), `without_bom`, the one place a leading byte-order mark is dropped, `remove_outside_quotes` (a pattern's matches outside quotes and comments) and `rollback_verb` (whether a statement rolls its transaction back); no database access |
 | `console.py` | The console helpers: status lines with their icons, tables and JSON, `text` (undecorated output, used by `chromie show`), the confirmation prompt (`confirm`, `interactive`), `guarded_output` (the encoding switch and the closing flush around a command); the only module that prints or reads |
 | `chromie.py` | Chromie: the `chromie` command's parsing, connection configuration and dispatch (command flow only) |
 | `nozdormu.py` | Nozdormu: the `Step` and `Changeset` model, the checksum, the loaders, the ledger, `install`, `preflight`, `history`, `apply` (with Murozond's guard, the acknowledgement record and the drift refusal and record) and `baseline`; it re-exports `Connection`, whose contract lives in `_connection.py`, and offers the package-internal accessors `own_changeset()` and `require_installed()` (not public) |
@@ -398,19 +398,25 @@ named schema that does not exist is refused. The baseline also stores the finger
 step's), which makes its schemas the watched schemas.
 
 **The baseline dump.** `dump` is a `pathlib.Path` (a bare `str`, or anything else, is a `ChangesetError`) to a
-plain-format, schema-only `pg_dump` file, which Timewalking restores to rebuild the database as it was at the
-baseline. Recommended: `pg_dump --schema-only --no-owner --no-privileges --no-subscriptions --exclude-schema=caverns
---format=plain`. The file is read and scanned, before anything is written, with the lexer Murozond uses; the
-`\restrict` and `\unrestrict` lines `pg_dump` 18 writes (a whole line, `\restrict KEY`) are the only psql commands
-accepted, and they are not part of what a restore runs. `BaselineRefused`, naming the file's name and never its text,
-when the file cannot be read, is a custom-format dump (`PGDMP`) or is not UTF-8, or when a statement is data (`COPY`,
-`INSERT`), `CREATE SUBSCRIPTION`, `CREATE USER MAPPING` or `ALTER USER MAPPING`, `CREATE SCHEMA caverns`, a switch of
-role (`SET [SESSION | LOCAL] ROLE`, `SET [SESSION | LOCAL] SESSION AUTHORIZATION`, `RESET ROLE`,
-`RESET SESSION AUTHORIZATION`, and the generic `SET [SESSION | LOCAL] session_authorization` with the setting's
-name a word or a quoted identifier such as `"role"`: the restore would run as another role, so
-`pg_dump --use-set-session-authorization` is not supported; the scan reads statements, so a `set_config('role', ...)`
-call is not caught, and `pg_dump` never writes one), any other psql `\` command, or an unterminated quote or comment; each is listed with its statement's
-number (`statement 12: COPY (data)`).
+plain-format, schema-only `pg_dump` file, which Timewalking restores to rebuild the database as it was at the baseline.
+Recommended: `pg_dump --schema-only --no-owner --no-privileges --no-subscriptions --exclude-schema=caverns
+--format=plain`. The file is read and scanned, before anything is written, with the lexer Murozond uses; the `\restrict`
+and `\unrestrict` lines `pg_dump` 18 writes (a whole line, `\restrict KEY`) are the only psql commands accepted, and
+they are not part of what a restore runs (such a line inside a quote, a dollar quote or a comment, a function body for
+example, stays). `BaselineRefused`, naming the file's name and never its text, when the file cannot be read, is a
+custom-format dump (`PGDMP`) or is not UTF-8, or when a statement is data (`COPY`, `INSERT`), `CREATE SUBSCRIPTION`,
+`CREATE USER MAPPING` or `ALTER USER MAPPING`, `CREATE SCHEMA caverns`, a switch of role (`SET [SESSION | LOCAL] ROLE`,
+`SET [SESSION | LOCAL] SESSION AUTHORIZATION`, `RESET ROLE`, `RESET SESSION AUTHORIZATION`, and the generic `SET
+[SESSION | LOCAL] session_authorization` with the setting's name a word or a quoted identifier such as `"role"`: the
+restore would run as another role, so `pg_dump --use-set-session-authorization` is not supported; the scan reads
+statements, so a `set_config('role', ...)` call is not caught, and `pg_dump` never writes one), a statement that ends
+the restore's transaction (`COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION`: what ran before it would stay
+when the restore fails; `ROLLBACK TO` a savepoint, `SAVEPOINT`, `RELEASE` and `BEGIN` pass, as do `COMMIT PREPARED` and
+`ROLLBACK PREPARED`, which PostgreSQL itself rejects inside a transaction), any other psql `\` command, or an
+unterminated quote or comment; each is listed with its statement's number (`statement 12: COPY (data)`). The check runs
+when a dump is loaded (`baseline`, its dry run, `record_dump`). A dump that v0.1.0 already stored cannot be replaced, so
+`timewalk` restores it as before: when such a dump ends its own transaction, what ran before that point stays after a
+failure.
 Until `install()` has applied every own step, `schema_dump` included, `baseline` raises `LedgerNotInstalled` (with or
 without a dump), as for any own step; nothing is written. Without `dump` the baseline behaves as before.
 
@@ -698,18 +704,38 @@ integer (a bool, a float or a string is a `ChangesetError`); `changesets` is a c
 `Changeset`, a string, `None` or a non-`Changeset` inside is a `ChangesetError`).
 
 *What runs.* The latest dump at or before `version` (at ledger version D, `Timewalk.dump_version`) is restored in one
-transaction on the scratch database. A dump sets session settings (`pg_dump` empties `search_path`); each setting a
-user can set that differs afterwards is set back before the commit, so the steps run under the scratch session's own
-settings and the session is left as it was. Then every ledger row with a version above D through `version` is read in
-version order: an `applied` row of a consumer's changeset is replayed, one transaction per step (a step that is not
-`transactional`, see the model, in autocommit, restored afterwards), with the SQL the step archive holds for its
-checksum (`Replayed.source` is `"archive"`), else the SQL of the step of a supplied changeset with the same checksum
-(`"changeset"`: the way to replay a row recorded before the archive existed). Rows at or before D are neither replayed nor
-listed. Skipped, and listed in `Timewalk.skipped` with the reason: a `failed` row (`"failed"`: it did not take effect), an `accepted`
-row (`"accepted"`: its effect was there without Caverns running it, so replaying it could not rebuild what the dump
-lacks) and Caverns' own changeset (`"caverns"`: its tables are not part of a consumer's schema). The strings are the
-constants `SOURCE_ARCHIVE`, `SOURCE_CHANGESET`, `SKIPPED_FAILED`, `SKIPPED_ACCEPTED` and `SKIPPED_CAVERNS` (and `DUMP_LABEL`, the
+transaction on the scratch database. A dump sets session settings (`pg_dump` empties `search_path`); each setting a user
+can set that differs afterwards, and the session user and role, is set back before the commit. Then every ledger row
+with a version above D through `version` is read in version order: an `applied` row of a consumer's changeset is
+replayed, one transaction per step (a step that is not `transactional`, see the model, in autocommit, restored
+afterwards), with the SQL the step archive holds for its checksum (`Replayed.source` is `"archive"`), else the SQL of
+the step of a supplied changeset with the same checksum (`"changeset"`: the way to replay a row recorded before the
+archive existed). Rows at or before D are neither replayed nor listed. Skipped, and listed in `Timewalk.skipped` with
+the reason: a `failed` row (`"failed"`: it did not take effect), an `accepted` row (`"accepted"`: its effect was there
+without Caverns running it, so replaying it could not rebuild what the dump lacks) and Caverns' own changeset
+(`"caverns"`: its tables are not part of a consumer's schema). The strings are the constants `SOURCE_ARCHIVE`,
+`SOURCE_CHANGESET`, `SKIPPED_FAILED`, `SKIPPED_ACCEPTED` and `SKIPPED_CAVERNS` (and `DUMP_LABEL`, the
 `TimewalkFailed.label` of the dump's restore), all public in `caverns_of_time.timewalking`.
+
+*Session settings.* The CLI gives each run a session of its own; the replay assumes that, so each run of it starts with
+the scratch session's settings: after each row that has a fingerprint (the last row of its run, a `skipped` one too)
+what a step changed is set back, in a transaction of its own: `session_authorization`, `role`, then every setting
+`pg_settings` lets a user or superuser set, except `transaction_isolation`, `transaction_read_only`,
+`transaction_deferrable` and `temp_buffers` (PostgreSQL refuses to change it once the session used a temporary table,
+and it shapes no schema). Within a run settings carry over, as they did live. A reset the database rejects (for example
+a run that renamed the role the scratch session runs as) is a `TimewalkFailed` at that row. A `version` inside a run
+compares nothing and leaves the run's settings on the scratch session, as a failed step does. Limitations:
+
+- A run that stored no fingerprint (for example after a lost connection) is not seen to end: its settings carry into
+  the next run.
+- A setting `pg_settings` does not list when the timewalk starts carries over: a custom one (`app.x`), or one of a
+  library the scratch session has not loaded yet (`plpgsql.variable_conflict`).
+- `temp_buffers`, temporary tables and prepared statements a step left stay for the later runs.
+- Runs applied on one connection (a library caller of `apply`) where a later run relied on an earlier run's `SET`
+  rebuild differently, usually shown as differences or a `TimewalkFailed`. Way out: set the value on the scratch session
+  before `timewalk`, since that is the state restored.
+- A step that changes a session default (`ALTER ROLE ... SET`, `ALTER DATABASE ... SET`) reaches the next live session
+  but not the scratch session, which is already open.
 
 *What it returns.* `Timewalk(version, dump_version, replayed, skipped, fingerprint_version, differences)`, frozen:
 `replayed` a tuple of `Replayed(entry, source)`, `skipped` a tuple of `Skipped(entry, reason)`, `entry` the

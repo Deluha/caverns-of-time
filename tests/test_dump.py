@@ -74,6 +74,22 @@ def test_only_a_whole_restrict_line_is_stripped(line: str) -> None:
     assert _dump.problems(f"{line}\nSELECT 1;\n") == ["statement 1: psql meta-command"]
 
 
+def test_a_restrict_line_inside_a_quote_or_a_comment_is_kept() -> None:
+    line = f"\\restrict {TOKEN}"
+    kept = (
+        f"CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $body$\nSELECT '\n{line}\n';\n$body$;\n"
+        f"COMMENT ON TABLE t IS 'a\n{line}\n';\n"
+        f'CREATE TABLE "a\n{line}\n" ();\n'
+        f"SELECT E'\\'\n{line}\n';\n"
+        f"/* /* */\n{line}\n*/\n"
+    )
+    assert _dump.restorable(f"{line}\n{kept}{line}\n") == f"\n{kept}\n"
+    assert _dump.problems(kept) == []
+
+
+_ENDS = " (it would end the restore's transaction)"
+
+
 @pytest.mark.parametrize(
     ("dump", "reason"),
     [
@@ -113,6 +129,14 @@ def test_only_a_whole_restrict_line_is_stripped(line: str) -> None:
         ("SELECT 1 /* never closed;", UNTERMINATED),
         ("\\connect other", META_COMMAND),
         ("\\.", META_COMMAND),
+        ("COMMIT;", f"COMMIT{_ENDS}"),
+        ("commit and chain", f"COMMIT{_ENDS}"),
+        ("END;", f"END{_ENDS}"),
+        ("END TRANSACTION;", f"END{_ENDS}"),
+        ("ROLLBACK;", f"ROLLBACK{_ENDS}"),
+        ("ROLLBACK WORK AND CHAIN;", f"ROLLBACK{_ENDS}"),
+        ("ABORT;", f"ABORT{_ENDS}"),
+        ("PREPARE TRANSACTION 'x';", f"PREPARE TRANSACTION{_ENDS}"),
     ],
 )
 def test_each_refusal(dump: str, reason: str) -> None:
@@ -141,6 +165,22 @@ def test_each_refusal(dump: str, reason: str) -> None:
         "CREATE ROLE app;",
         "COMMENT ON ROLE app IS 'SET ROLE x';",
         "SELECT 'COPY';",
+        "BEGIN;",
+        "START TRANSACTION;",
+        "SAVEPOINT s;",
+        "RELEASE SAVEPOINT s;",
+        "ROLLBACK TO s;",
+        "ROLLBACK TO SAVEPOINT s;",
+        "ROLLBACK WORK TO s;",
+        "ROLLBACK TRANSACTION TO SAVEPOINT s;",
+        "ROLLBACK PREPARED 'x';",  # PostgreSQL rejects both inside a transaction block itself
+        "COMMIT PREPARED 'x';",
+        "PREPARE p AS SELECT 1;",
+        "PREPARE transaction AS SELECT 1;",
+        "PREPARE transaction (int) AS SELECT $1;",
+        "SELECT CASE WHEN true THEN 1 END;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END;",
+        "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$;",
         "COMMENT ON TABLE t IS 'INSERT INTO x';",
         "CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ INSERT INTO t VALUES (1) $$;",
     ],
