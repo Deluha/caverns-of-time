@@ -19,7 +19,7 @@ Timewalking, the rebuild of the schema at a past ledger version in a scratch dat
 | `_dump.py` | Shared private baseline-dump handling, not a component: `read` (a plain-format dump file as UTF-8 text), `load` (the checked `Path` argument, the file read and scanned), `restorable` (without the `\restrict` lines), `problems` (what a restore may not run), `checksum` and `record`, the one writer of `caverns.schema_dump`; only `record` touches a database |
 | `_fingerprint.py` | Shared private fingerprint machinery, not a component: `Fingerprint`, the catalog queries, the document and its hash, the default, watched and missing schemas, `Difference`, `restrict` and `compare`, `differences_from` (a database against a recorded fingerprint, shared by `drift` and Timewalking), and the storage of fingerprints in `caverns.fingerprint` (`record`, `latest`, `fingerprint_at`) |
 | `_sql.py` | Shared private SQL reading, not a component: the lexer and the splitter of SQL text into statements of tokens (`split`, `Statement`, `Token`, `Kind`) and `without_bom`, the one place a leading byte-order mark is dropped; no database access |
-| `console.py` | The console helpers: status lines with their icons, tables and JSON, `text` (undecorated output, used by `chromie show`), the confirmation prompt (`confirm`, `interactive`); the only module that prints or reads |
+| `console.py` | The console helpers: status lines with their icons, tables and JSON, `text` (undecorated output, used by `chromie show`), the confirmation prompt (`confirm`, `interactive`), `guarded_output` (the encoding switch and the closing flush around a command); the only module that prints or reads |
 | `chromie.py` | Chromie: the `chromie` command's parsing, connection configuration and dispatch (command flow only) |
 | `nozdormu.py` | Nozdormu: the `Step` and `Changeset` model, the checksum, the loaders, the ledger, `install`, `preflight`, `history`, `apply` (with Murozond's guard, the acknowledgement record and the drift refusal and record) and `baseline`; it re-exports `Connection`, whose contract lives in `_connection.py`, and offers the package-internal accessors `own_changeset()` and `require_installed()` (not public) |
 | `infinite.py` | Infinite: `fingerprint` and the `Fingerprint` it returns, `drift` and the `Drift` and `Difference` it returns |
@@ -785,15 +785,28 @@ row has. `chromie show` is the command.
 none. The connection string is required, from `--dsn`, else the `CAVERNS_DSN` environment variable: with neither
 the command exits 2. libpq fills what the string omits from the standard `PG*` variables, as every libpq
 client does, so name the host and database in the string. `chromie --version` prints `chromie <version>` and
-exits 0 without connecting. Every command takes
-`--format text|json` (default `text`). Every JSON document is an object whose first key is `"schema_version"`
-(`1`); where a command's result is a list, it sits under `"rows"` (`install`, `log`) or `"epochs"` (`epochs`,
-`delete-epoch`). An added key is not breaking; any other layout change bumps `schema_version`. Results go to stdout, warnings and errors to stderr. Exit codes:
-0 success, 1 a finding the command exists to report, 2 a usage or environment error (bad arguments, no
-connection string, a refused connection, a Caverns error); any other error, a driver or OS one included, is
-also exit 2, never a finding. Every command only reads (`timewalk` writes the scratch database alone, `show` nothing) except `install`, which
-writes the ledger without asking, `apply`, which writes the ledger and runs a changeset's SQL after asking,
-`baseline`, which writes the ledger and runs nothing after asking, and `delete-epoch`, which deletes epochs' rows and asks first.
+exits 0 without connecting. Every command takes `--format text|json` (default `text`). Every JSON document is an
+object whose first key is `"schema_version"` (`1`). Where a command's result is a list, it sits under `"rows"`
+(`install`, `log`) or `"epochs"` (`epochs`, `delete-epoch`). An added key is not breaking; any other layout change
+bumps `schema_version`. Results go to stdout, warnings and errors to stderr. Exit codes: 0 success, 1 a finding the
+command exists to report, 2 a usage or environment error (bad arguments, no connection string, a refused connection, a
+Caverns error); any other error, a driver or OS one included, is also exit 2, never a finding. When a connection fails
+and the driver's message may quote a misread connection string, a fixed message replaces it: libpq cannot parse the
+string or it holds a byte that is not UTF-8, an option other than `password` and `options` contains `=`, `@`, `;`, `&`
+or `://` (in `user`, which may be an email address, `:` counts and `@` does not), a URI has a raw `@` after a `/` or
+more than one, or a port is not a number up to 65535. Percent-encode special characters in a URI's user name or
+password, and quote a value with spaces in the key=value form. Not every misreading is detected:
+`postgresql://u:1234,s3cret/db`, or a password that itself contains ` key=` or `&key=` and so lands in another option,
+can still be quoted. A reader that is gone, a closed stream and stdout's encoding never decide the outcome: a
+character the encoding lacks (an icon, say) is written as a backslash escape unless you chose another error handler
+(`PYTHONIOENCODING=ascii:replace`); the one exception is `show`, whose output is data. Once the reader of a pipe is
+gone, or when the stream is closed, the command carries on silently and keeps its own exit code (a confirmation whose
+question cannot be written is answered no). Output that cannot be written for another reason (a full disk) exits 2
+when it is stdout, and is dropped when it is stderr. With stdout unbuffered (`PYTHONUNBUFFERED`), `--help` and
+`--version` are not covered: they exit 0 on a full disk. Every command only reads (`timewalk` writes the scratch
+database alone, `show` nothing) except `install`, which writes the ledger without asking, `apply`, which writes the
+ledger and runs a changeset's SQL after asking, `baseline`, which writes the ledger and runs nothing after asking, and
+`delete-epoch`, which deletes epochs' rows and asks first.
 
 `chromie install` creates or updates the ledger by applying Caverns' own changeset (`nozdormu.install`): it writes
 one ledger row per own step not yet applied, takes no argument beyond `--dsn` and `--format`, and asks nothing. It
@@ -847,7 +860,8 @@ of `chromie log` (`[]` when nothing was applied); with `--dry-run` it prints `{"
 step), `--schema NAME` (repeatable; the schemas watched, default every schema but `pg_*`, `information_schema` and
 `caverns`), `--dump FILE` (a plain-format, schema-only `pg_dump` file, kept in the database for good; Timewalking
 restores it), `--dry-run` and `--yes`. Without a ledger it exits 2 naming `chromie install`. `--dry-run` lists the steps that
-would be recorded, the schemas watched and the dump file, then `ℹ️ Dry run — nothing recorded.`, and writes nothing. Otherwise
+would be recorded, the schemas watched and the dump file, then `ℹ️ Dry run — nothing recorded.`, and writes nothing;
+a `--dump` the real run would refuse as unusable is refused the same way (exit 2). Otherwise
 it asks `Record N steps of changeset X through step Y as already applied (schemas: ...)? A baseline cannot be undone. [y/N]`
 (default no; unattended it needs `--yes`, else exit 2), then prints the rows written as a `VERSION LABEL OUTCOME` table and
 `✅ Baseline complete — changeset X recorded through step Y (ledger versions A–B; schemas: ...).` (`ledger version A` for a
@@ -1023,7 +1037,8 @@ error), from the step archive or, for Caverns' own early steps, from the own cha
 `--changeset`). Text output is the SQL **as stored, undecorated**: no icon, no heading, nothing else on stdout, with
 one newline added when the SQL does not end in one (SQL that ends in a newline is printed unchanged), so a redirect
 (`chromie show 7 > step.sql`) writes the step's SQL. **It is printed with no redaction**, as it is archived: step SQL
-must not carry secrets. `--format json` prints `{"version", "changeset", "label", "checksum", "outcome", "source",
+must not carry secrets. SQL that stdout's encoding cannot hold is not escaped: nothing is written and it exits 2
+(set `PYTHONIOENCODING=utf-8`, or use `--format json`). `--format json` prints `{"version", "changeset", "label", "checksum", "outcome", "source",
 "sql"}` (`source` `"archive"` or `"changeset"`). Exit 0 when the SQL is shown; 2 on a usage or environment error, an
 unknown version, a refusal and a row with no SQL archived (recorded before the step archive existed; nothing on stdout,
 also with `--format json`):
@@ -1229,7 +1244,8 @@ also with `--format json`):
   are not bounded). Neither streams.
 - An epoch stores every number exactly, but `as_of` and `diff` read it back with Python's `json`: a number printed
   with a fraction becomes a `float`, about 17 significant digits (`12345678901234567890.1` reads back as
-  `1.2345678901234567e+19`; beyond a float's range, as `inf`), one without becomes an `int`. A whole number of more
+  `1.2345678901234567e+19`; beyond a float's range, as `inf`, which `--format json` prints as `Infinity` or
+  `-Infinity`, not valid strict JSON), one without becomes an `int`. A whole number of more
   than 4,300 digits is over Python's integer string limit: `as_of`, and `diff` on a changed row, raise Python's
   `ValueError` (`sys.set_int_max_str_digits` raises the limit). `NaN` and the infinities come back as strings. For exact
   digits, read `caverns.epoch_row` in SQL.

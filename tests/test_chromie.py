@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -15,7 +18,18 @@ from psycopg.conninfo import make_conninfo
 import caverns_of_time
 from caverns_of_time import chromie, console, epochs, nozdormu
 from caverns_of_time.nozdormu import Changeset, Step
-from tests.conftest import DUMP, LATER, record_row, timeline, write_dump
+from tests.conftest import (
+    DUMP,
+    LATER,
+    MALFORMED_DSNS,
+    MISREAD_DSNS,
+    REFUSED_DSNS,
+    UNREADABLE_DSNS,
+    record_row,
+    refusing_connect,
+    timeline,
+    write_dump,
+)
 
 # --- resolve_dsn -------------------------------------------------------------------------
 
@@ -2244,3 +2258,393 @@ def test_baseline_keeps_a_valid_dump_and_refuses_one_with_data(
     with ledger_conn.cursor() as cursor:
         cursor.execute("SELECT count(*) FROM caverns.schema_dump")
         assert cursor.fetchone() == (1,)
+
+
+# --- a malformed connection string is never quoted -----------------------------------------
+
+
+def _assert_not_quoted(printed: str, dsn: str, fragments: tuple[str, ...]) -> None:
+    leaked = [number for number, part in enumerate((dsn, *fragments)) if part in printed]
+    assert leaked == [], "the connection string, or part of it, was printed"
+
+
+@pytest.mark.parametrize(("dsn", "fragments"), MALFORMED_DSNS)
+def test_a_malformed_dsn_is_never_quoted(
+    dsn: str, fragments: tuple[str, ...], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if (dsn, fragments) in MISREAD_DSNS:
+        refusing_connect(monkeypatch, dsn)
+    code, out, err = _run(capsys, "log", "--dsn", dsn)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert err.startswith("❌ cannot connect: the connection string is malformed") and "percent-encode" in err
+    _assert_not_quoted(out + err, dsn, fragments)
+
+
+@pytest.mark.parametrize(("dsn", "fragments"), MALFORMED_DSNS)
+def test_a_malformed_scratch_dsn_is_never_quoted(
+    dsn: str, fragments: tuple[str, ...], db_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    if (dsn, fragments) in MISREAD_DSNS:
+        refusing_connect(monkeypatch, dsn)
+    code, out, err = _timewalk(capsys, 1, db_dsn, dsn)
+    assert (code, out) == (chromie.EXIT_USAGE, "")
+    assert err.startswith("❌ cannot connect to the scratch database: the connection string is malformed")
+    _assert_not_quoted(out + err, dsn, fragments)
+
+
+def test_a_malformed_dsn_from_the_environment_is_never_quoted(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dsn, fragments = UNREADABLE_DSNS[0]
+    monkeypatch.setenv(chromie.ENV_DSN, dsn)
+    code, out, err = _run(capsys, "log")
+    assert code == chromie.EXIT_USAGE and "malformed" in err
+    _assert_not_quoted(out + err, dsn, fragments)
+
+
+@pytest.mark.parametrize("dsn", REFUSED_DSNS)
+def test_an_ordinary_connection_failure_keeps_the_drivers_message(dsn: str, capsys: pytest.CaptureFixture[str]) -> None:
+    code, _, err = _run(capsys, "log", "--dsn", dsn)
+    assert code == chromie.EXIT_USAGE and "cannot connect: " in err
+    assert "127.0.0.1" in err and "malformed" not in err and "cret" not in err
+
+
+# --- output that cannot be written ---------------------------------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _spawn(dsn: str, *argv: str, stdout: int = subprocess.PIPE, **variables: str) -> subprocess.CompletedProcess[bytes]:
+    """`chromie` in a process of its own; the connection string goes through the environment."""
+    environ = {**os.environ, chromie.ENV_DSN: dsn, **variables}
+    command = [sys.executable, "-m", "caverns_of_time.chromie", *argv]
+    return subprocess.run(command, cwd=REPO_ROOT, env=environ, stdout=stdout, stderr=subprocess.PIPE, timeout=60)
+
+
+def _spawn_into_a_closed_pipe(dsn: str, *argv: str, **variables: str) -> subprocess.CompletedProcess[bytes]:
+    """`_spawn` with stdout a pipe whose reader is already gone."""
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        return _spawn(dsn, *argv, stdout=writer, **variables)
+    finally:
+        os.close(writer)
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "cp1252", "latin-1"])
+def test_an_output_encoding_without_the_icons_does_not_fail_a_command(
+    encoding: str, ledger_conn: Any, db_dsn: str, tmp_path: Path
+) -> None:
+    installed = _spawn(db_dsn, "install", PYTHONIOENCODING=encoding)
+    assert (installed.returncode, installed.stderr) == (0, b"")
+    applied = _spawn(db_dsn, "apply", str(_changeset_directory(tmp_path)), "--yes", PYTHONIOENCODING=encoding)
+    assert (applied.returncode, applied.stderr) == (0, b"")
+    assert rb"\u2705 Apply complete" in applied.stdout
+    assert [e.label for e in nozdormu.history(ledger_conn, changeset="app")] == ["2_table", "1_schema"]
+
+
+@pytest.mark.parametrize("unbuffered", ["", "1"], ids=["buffered", "unbuffered"])
+def test_a_closed_stdout_pipe_does_not_stop_or_fail_a_command(
+    unbuffered: str, ledger_conn: Any, db_dsn: str, tmp_path: Path
+) -> None:
+    nozdormu.install(ledger_conn)
+    directory = str(_changeset_directory(tmp_path))
+    for argv in (("apply", directory, "--yes"), ("log",), ("--help",), ("--version",)):
+        run = _spawn_into_a_closed_pipe(db_dsn, *argv, PYTHONUNBUFFERED=unbuffered)
+        assert (run.returncode, run.stderr) == (0, b""), argv
+    assert [e.label for e in nozdormu.history(ledger_conn, changeset="app")] == ["2_table", "1_schema"]
+
+
+@pytest.mark.parametrize("unbuffered", ["", "1"], ids=["buffered", "unbuffered"])
+def test_a_finding_still_exits_1_with_a_closed_stdout_pipe(
+    unbuffered: str, ledger_conn: Any, db_dsn: str, tmp_path: Path
+) -> None:
+    nozdormu.install(ledger_conn)
+    directory = str(_changeset_directory(tmp_path))
+    run = _spawn_into_a_closed_pipe(db_dsn, "status", directory, PYTHONUNBUFFERED=unbuffered)
+    assert run.returncode == chromie.EXIT_FINDING
+    assert run.stderr.decode().startswith("❌ 2 of 2 steps")
+    assert b"BrokenPipe" not in run.stderr
+
+
+def test_a_usage_error_still_exits_2_with_both_pipes_closed() -> None:
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        command = [sys.executable, "-m", "caverns_of_time.chromie", "no-such-command"]
+        run = subprocess.run(command, cwd=REPO_ROOT, stdout=writer, stderr=writer, timeout=60)
+    finally:
+        os.close(writer)
+    assert run.returncode == chromie.EXIT_USAGE
+
+
+def test_a_stdout_closed_by_the_shell_does_not_fail_a_command(ledger_conn: Any, db_dsn: str) -> None:
+    nozdormu.install(ledger_conn)
+    command = ["sh", "-c", 'exec "$0" -m caverns_of_time.chromie show 1 >&-', sys.executable]
+    environ = {**os.environ, chromie.ENV_DSN: db_dsn}
+    run = subprocess.run(command, cwd=REPO_ROOT, env=environ, stderr=subprocess.PIPE, timeout=60)
+    assert (run.returncode, run.stderr) == (0, b"")
+
+
+def test_show_refuses_sql_that_stdout_cannot_encode_and_writes_nothing(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path
+) -> None:
+    nozdormu.install(ledger_conn)
+    changeset = Changeset("app", [Step("snow", "SELECT '\u2603'")])
+    nozdormu.apply(ledger_conn, changeset, acknowledge=["snow"])
+    version = str(nozdormu.history(ledger_conn, changeset="app")[0].version)
+    run = _spawn(db_dsn, "show", version, PYTHONIOENCODING="ascii")
+    assert (run.returncode, run.stdout) == (chromie.EXIT_USAGE, b"")
+    assert b"PYTHONIOENCODING=utf-8" in run.stderr and b"--format json" in run.stderr
+    run = _spawn(db_dsn, "show", version, PYTHONIOENCODING="utf-8")
+    assert (run.returncode, run.stdout) == (0, "SELECT '\u2603'\n".encode())
+
+
+@pytest.mark.parametrize("stream", ["closed by the shell", "broken pipe"])
+def test_confirm_answers_no_when_the_question_cannot_be_written(stream: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\ny\n"))
+    if stream == "closed by the shell":
+        monkeypatch.setattr(sys, "stderr", None)
+        assert console.confirm("Go on?") is False
+        return
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "w") as broken:
+        monkeypatch.setattr(sys, "stderr", broken)
+        assert console.confirm("Go on?") is False
+        assert console.confirm("Go on?") is False  # also once the stream is known to be lost
+
+
+# --- baseline --dry-run and its dump -------------------------------------------------------
+
+
+@pytest.mark.parametrize("output", ["text", "json"])
+@pytest.mark.parametrize(
+    "content",
+    [None, b"PGDMP\x01", b"COPY nozdormu_test.users (id) FROM stdin;\n1\n\\.\n"],
+    ids=["missing", "custom format", "data"],
+)
+def test_baseline_dry_run_refuses_a_dump_the_real_run_would_refuse(
+    content: bytes | None, output: str, ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: Any
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    before = _ledger_count(ledger_conn)
+    dump = tmp_path / "dump.sql"
+    if content is not None:
+        dump.write_bytes(content)
+    argv = ("--dump", str(dump), "--format", output)
+    dry = _baseline(capsys, db_dsn, directory, "--dry-run", *argv, yes=False)
+    real = _baseline(capsys, db_dsn, directory, *argv)
+    assert dry == real
+    assert dry[:2] == (chromie.EXIT_USAGE, "") and "dump.sql" in dry[2]
+    assert _ledger_count(ledger_conn) == before
+
+
+def test_baseline_dry_run_with_a_usable_dump_records_nothing(
+    ledger_conn: Any, db_dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _changeset_directory(tmp_path)
+    nozdormu.install(ledger_conn)
+    before = _ledger_count(ledger_conn)
+    dump = write_dump(tmp_path)
+    code, out, err = _baseline(capsys, db_dsn, directory, "--dry-run", "--dump", str(dump), yes=False)
+    assert (code, err) == (0, "") and f"Schema dump kept: {dump}" in out
+    assert _ledger_count(ledger_conn) == before
+
+
+# --- the user's error handler, streams that fail and embedding callers ---------------------
+
+
+@pytest.mark.parametrize(
+    ("handler", "code", "shown"),
+    [
+        ("replace", 0, b"SELECT '?'\n"),
+        ("backslashreplace", 0, b"SELECT '\\u2603'\n"),
+        ("surrogateescape", 2, b""),
+        ("strict", 2, b""),
+    ],
+)
+def test_show_respects_the_error_handler_the_user_chose(
+    handler: str, code: int, shown: bytes, ledger_conn: Any, db_dsn: str
+) -> None:
+    nozdormu.install(ledger_conn)
+    changeset = Changeset("app", [Step("snow", "SELECT '\u2603'")])
+    nozdormu.apply(ledger_conn, changeset, acknowledge=["snow"])
+    version = str(nozdormu.history(ledger_conn, changeset="app")[0].version)
+    run = _spawn(db_dsn, "show", version, PYTHONIOENCODING=f"ascii:{handler}")
+    assert (run.returncode, run.stdout) == (code, shown)
+
+
+@pytest.mark.parametrize(("handler", "icon"), [("replace", b"?? "), ("surrogateescape", rb"\u2139")])
+def test_an_icon_is_escaped_only_where_the_handler_would_refuse_it(
+    handler: str, icon: bytes, ledger_conn: Any, db_dsn: str
+) -> None:
+    nozdormu.install(ledger_conn)
+    run = _spawn(db_dsn, "install", PYTHONIOENCODING=f"ascii:{handler}")
+    assert (run.returncode, run.stderr) == (0, b"")
+    assert run.stdout.startswith(icon)
+
+
+def _spawn_onto_a_full_disk(dsn: str, stream: str, *argv: str, unbuffered: str) -> subprocess.CompletedProcess[bytes]:
+    """`_spawn` with *stream* (`stdout` or `stderr`) on `/dev/full`, where every write fails for want of space."""
+    environ = {**os.environ, chromie.ENV_DSN: dsn, "PYTHONUNBUFFERED": unbuffered}
+    command = [sys.executable, "-m", "caverns_of_time.chromie", *argv]
+    with open("/dev/full", "wb") as full:
+        streams: dict[str, Any] = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, stream: full}
+        return subprocess.run(command, cwd=REPO_ROOT, env=environ, timeout=60, **streams)
+
+
+@pytest.mark.parametrize("unbuffered", ["", "1"], ids=["buffered", "unbuffered"])
+def test_a_full_disk_behind_stderr_keeps_the_exit_code(unbuffered: str, ledger_conn: Any, db_dsn: str) -> None:
+    nozdormu.install(ledger_conn)
+    for dsn, argv in ((db_dsn, ("show", "9999")), ("", ("log",)), (db_dsn, ("no-such-command",))):
+        run = _spawn_onto_a_full_disk(dsn, "stderr", *argv, unbuffered=unbuffered)
+        assert (run.returncode, run.stdout) == (chromie.EXIT_USAGE, b""), argv
+
+
+@pytest.mark.parametrize(
+    ("unbuffered", "command"),
+    [("", "log"), ("1", "log"), ("", "--help"), ("", "show")],
+    ids=["buffered", "unbuffered", "help", "show"],
+)
+def test_a_full_disk_behind_stdout_exits_2_with_one_error_line(
+    unbuffered: str, command: str, ledger_conn: Any, db_dsn: str
+) -> None:
+    nozdormu.install(ledger_conn)
+    argv = (command, "1") if command == "show" else (command,)
+    run = _spawn_onto_a_full_disk(db_dsn, "stdout", *argv, unbuffered=unbuffered)
+    assert run.returncode == chromie.EXIT_USAGE
+    lines = run.stderr.decode().splitlines()
+    assert len(lines) == 1 and lines[0].startswith("❌ OSError: ")
+
+
+class _Failing:
+    """A stream of an embedding caller whose writes raise *error*; it has no `flush` and no `fileno`."""
+
+    def __init__(self, error: OSError) -> None:
+        self.error = error
+
+    def write(self, value: str) -> int:
+        raise self.error
+
+
+class _FailingText(io.StringIO):
+    """The same as a text stream, whose `fileno` raises `UnsupportedOperation`."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__()
+        self.error = error
+
+    def write(self, value: str) -> int:
+        raise self.error
+
+
+@pytest.mark.parametrize("kind", [_Failing, _FailingText])
+def test_a_failed_write_is_raised_only_for_stdout_and_a_real_error(
+    kind: type[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for error in (BrokenPipeError(), ConnectionResetError()):
+        monkeypatch.setattr(sys, "stdout", kind(error))
+        console.info("lost")
+    monkeypatch.setattr(sys, "stderr", kind(OSError(errno.ENOSPC, "full")))
+    console.error("lost")
+    monkeypatch.setattr(sys, "stdout", kind(OSError(errno.EIO, "broken disk")))
+    with pytest.raises(OSError, match="broken disk"):
+        console.info("not lost quietly")
+    console.info("the stream is lost now")
+
+
+@pytest.mark.parametrize("name", ["stdout", "stderr"])
+def test_a_closed_stream_counts_as_absent(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    closed = io.StringIO()
+    closed.close()
+    monkeypatch.setattr(sys, name, closed)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
+    console.info("note")
+    console.error("broken")
+    console.text("SELECT 1")
+    assert console.confirm("Go on?") is (name == "stdout")
+    argv = ["--version"] if name == "stdout" else ["no-such-command"]
+    with pytest.raises(SystemExit) as raised:
+        chromie.main(argv)
+    assert raised.value.code == (0 if name == "stdout" else chromie.EXIT_USAGE)
+    assert getattr(sys, name) is closed
+
+
+class _WriteOnly:
+    """A stream with `write` alone."""
+
+    def __init__(self) -> None:
+        self.written = ""
+
+    def write(self, value: str) -> int:
+        self.written += value
+        return len(value)
+
+
+def test_a_stream_without_flush_is_not_flushed(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = _WriteOnly()
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.delenv(chromie.ENV_DSN, raising=False)
+    assert chromie.main(["log"]) == chromie.EXIT_USAGE
+
+
+@pytest.mark.parametrize("handler", ["strict", "surrogateescape", "replace"])
+@pytest.mark.parametrize("argv", [["--version"], ["log"]], ids=["system exit", "return"])
+def test_main_gives_the_callers_stdout_its_error_handler_back(
+    handler: str, argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="utf-8", errors=handler)
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.delenv(chromie.ENV_DSN, raising=False)
+    if argv == ["log"]:
+        assert chromie.main(argv) == chromie.EXIT_USAGE
+    else:
+        with pytest.raises(SystemExit):
+            chromie.main(argv)
+        assert raw.getvalue().startswith(b"chromie ")  # flushed
+    assert stream.errors == handler
+
+
+def test_a_dead_pipe_holding_the_callers_text_does_not_stop_the_command(
+    ledger_conn: Any, db_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read, write = os.pipe()
+    os.close(read)
+    closed = io.StringIO()
+    closed.close()
+    with open(write, "w", encoding="utf-8") as stream:
+        stream.write("the caller's own, not yet flushed")
+        monkeypatch.setattr(sys, "stdout", stream)
+        monkeypatch.setattr(sys, "stderr", closed)
+        assert chromie.main(["install", "--dsn", db_dsn]) == 0
+        assert (sys.stdout, sys.stderr) == (stream, closed)
+    assert nozdormu.history(ledger_conn)
+
+
+class _GonePipe(io.RawIOBase):
+    """A raw stream without a descriptor whose reader is gone, so every write keeps failing, as a socket's does."""
+
+    gone = True
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        if self.gone:
+            raise BrokenPipeError
+        return len(data)
+
+
+def test_a_lost_stream_that_keeps_failing_does_not_change_the_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _GonePipe()
+    stream = io.TextIOWrapper(io.BufferedWriter(raw), encoding="utf-8")
+    monkeypatch.setattr(sys, "stdout", stream)
+    try:
+        with pytest.raises(SystemExit) as raised:
+            chromie.main(["--version"])
+        assert raised.value.code == 0
+    finally:
+        raw.gone = False  # so that closing the stream does not fail

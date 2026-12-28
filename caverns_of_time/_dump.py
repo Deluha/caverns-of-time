@@ -4,7 +4,8 @@ storing it.
 Input: a dump file's path or its text. Output: the dump as text, the statements in it that no restore may run, the
 text a restore runs, the dump's checksum and its row in `caverns.schema_dump`. Only `record` touches a database (the
 cursor it is given); the statements are read with the lexer of `_sql`. Not public: Nozdormu's `baseline` and
-Timewalking's `record_dump` store the dump and Timewalking restores it. Contract: `caverns_of_time/README.md`.
+Timewalking's `record_dump` store the dump, Chromie's `baseline --dry-run` loads it to refuse what the real run would,
+and Timewalking restores it. Contract: `caverns_of_time/README.md`.
 """
 
 from __future__ import annotations

@@ -4,6 +4,19 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
 
 ## v0.1.1 — in development
 
+### Phase 12 — CLI, Timewalking and release
+
+- When a connection fails and `--dsn`, `--scratch-dsn`, `CAVERNS_DSN` or `CAVERNS_SCRATCH_DSN` looks malformed,
+  `chromie` prints a fixed message instead of the driver's, which could quote the password. Not every misreading is
+  detected: see `caverns_of_time/README.md`.
+- A stdout encoding without the icons (a non-UTF-8 terminal or redirect) or a closed pipe (`chromie log | head -1`) no
+  longer stops a command or turns its exit code into 2 or 120. `chromie show` still writes nothing and exits 2 when
+  stdout cannot encode the SQL, and now says what to set. An error handler you chose (`PYTHONIOENCODING`) is kept.
+- Output that cannot be written (a full disk) exits 2 when it is stdout; on stderr it is dropped and the command keeps
+  its exit code.
+- `chromie baseline --dry-run` now loads the `--dump` file. **Upgrade:** a dry run with a missing or unusable dump,
+  which exited 0, now exits 2 with the real run's message.
+
 ### Phase 11 — Epochs and drift reads
 
 - `snapshot` now locks every registered table (`ACCESS SHARE`) before its first read, so a `TRUNCATE`, a table rename

@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, TypeVar
 
-from caverns_of_time import __version__, console, epochs, infinite, murozond, nozdormu, timewalking
+from caverns_of_time import __version__, _dump, console, epochs, infinite, murozond, nozdormu, timewalking
 from caverns_of_time._connection import DEFAULT_LOCK_TIMEOUT, recorded_error
 from caverns_of_time.errors import (
     CavernsError,
@@ -41,6 +41,16 @@ EXIT_USAGE = 2
 DEFAULT_LIMIT = 20
 _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 _DEFAULT_SCHEMAS = "every schema but pg_*, information_schema and caverns"
+_URI_SCHEMES = ("postgresql://", "postgres://")
+# In an option but `password` and `options`, a sign that libpq read something else into it, a password perhaps. A
+# user name may be an email address, so there a `:` (a password that was not split off) is a sign and an `@` is not.
+_MISREAD_MARKS = ("=", "@", ";", "&", "://")
+_USER_MISREAD_MARKS = ("=", ":", ";", "&", "://")
+# Said in place of the driver's message when that may quote part of the connection string, a password included.
+_MALFORMED_DSN = (
+    "the connection string is malformed or could not be read safely: percent-encode special characters in a URI's"
+    " user name or password, and quote a value with spaces in the key=value form"
+)
 
 # Shared by every subcommand: each passes `parents=[_common]`.
 _common = argparse.ArgumentParser(add_help=False)
@@ -237,10 +247,45 @@ def resolve_dsn(argument: str | None, environ: Mapping[str, str], variable: str 
     return argument or environ.get(variable) or None
 
 
-def connect(dsn: str, *, target: str | None = None) -> _ClosableConnection:
-    """Open a psycopg 3 connection (autocommit off); the message never contains the connection string.
+def _may_quote_dsn(dsn: str) -> bool:
+    """Whether the driver's message about a failed connection to *dsn* may hold part of a password.
 
-    *target* names the database in the failure message when it is not the main one (the scratch database).
+    True when libpq cannot parse it, when an option other than `password` and `options` holds a `_MISREAD_MARKS`
+    entry (`user`: a `_USER_MISREAD_MARKS` entry), when a URI has an `@` that may not end the user and password, and
+    when a port is not a number up to 65535. A needless True only costs a less specific message; some misreadings pass
+    (`caverns_of_time/README.md`).
+    """
+    from psycopg import ProgrammingError
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        options = conninfo_to_dict(dsn)
+    except ProgrammingError:
+        return True
+    if any(
+        mark in str(value)
+        for name, value in options.items()
+        if name not in ("password", "options")
+        for mark in (_USER_MISREAD_MARKS if name == "user" else _MISREAD_MARKS)
+    ):
+        return True
+    if dsn.startswith(_URI_SCHEMES):
+        rest = dsn.partition("://")[2]
+        if rest.count("@") > 1 or "@" in rest.partition("/")[2]:
+            return True
+    # The length is tested before `int`, which refuses very long digit strings.
+    return any(
+        entry and not (len(entry) <= 5 and entry.isascii() and entry.isdigit() and int(entry) <= 65535)
+        for entry in str(options.get("port") or "").split(",")
+    )
+
+
+def connect(dsn: str, *, target: str | None = None) -> _ClosableConnection:
+    """Open a psycopg 3 connection (autocommit off).
+
+    The failure message is the driver's, or `_MALFORMED_DSN` where that may hold part of a password (`_may_quote_dsn`,
+    which does not detect every misreading). *target* names the database in it when it is not the main one (the
+    scratch database).
     """
     try:
         import psycopg
@@ -248,8 +293,9 @@ def connect(dsn: str, *, target: str | None = None) -> _ClosableConnection:
         raise UsageError("chromie needs the cli extra: pip install 'caverns-of-time[cli]'") from exc
     try:
         return psycopg.connect(dsn)
-    except psycopg.Error as exc:
-        raise UsageError(f"cannot connect{f' to {target}' if target else ''}: {exc}") from None
+    except (psycopg.Error, UnicodeError) as exc:  # UnicodeError: a byte that is not UTF-8
+        reason = _MALFORMED_DSN if isinstance(exc, UnicodeError) or _may_quote_dsn(dsn) else str(exc)
+        raise UsageError(f"cannot connect{f' to {target}' if target else ''}: {reason}") from None
 
 
 def _utc(moment: datetime) -> str:
@@ -421,7 +467,9 @@ def _baseline_labels(changeset: nozdormu.Changeset, through: str | None) -> list
 
 
 def _baseline_dry_run(args: argparse.Namespace, name: str, labels: Sequence[str], schemas: str) -> int:
-    """Report what `baseline` would record, record nothing."""
+    """Report what `baseline` would record, record nothing; an unusable dump is refused as the real run does."""
+    if args.dump is not None:
+        _dump.load(args.dump)
     if args.format == "json":
         dump = None if args.dump is None else str(args.dump)
         console.emit_json({"changeset": name, "steps": labels, "schemas": args.schemas, "dump": dump})
@@ -851,12 +899,29 @@ def _show(args: argparse.Namespace, connection: Connection) -> int:
             }
         )
     else:
-        console.text(shown.sql)
+        try:
+            console.text(shown.sql)
+        except UnicodeEncodeError:
+            console.error(
+                "stdout's encoding cannot write this SQL, so nothing was written: set PYTHONIOENCODING=utf-8"
+                " or use --format json."
+            )
+            return EXIT_USAGE
     return EXIT_OK
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line and return the exit code."""
+    try:
+        with console.guarded_output():
+            return _dispatch(argv)
+    except OSError as exc:  # output that cannot be written (a full disk, say), at a write or at the flush on exit
+        console.error(f"{type(exc).__name__}: {exc}")
+        return EXIT_USAGE
+
+
+def _dispatch(argv: Sequence[str] | None) -> int:
+    """Parse the command line, connect and run the command; its exit code."""
     logging.basicConfig(level=logging.WARNING, format="%(message)s")
     args = build_parser().parse_args(argv)
     dsn = resolve_dsn(args.dsn, os.environ)
