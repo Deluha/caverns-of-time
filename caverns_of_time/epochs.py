@@ -25,11 +25,13 @@ from caverns_of_time._connection import (
     check_writable,
     exists,
     lock,
+    milliseconds,
     pin_output_settings,
     pin_search_path,
     read_only,
     session_lock,
     set_lock_timeout,
+    sqlstate,
     transaction,
     validate_limit,
     validate_lock_timeout,
@@ -110,6 +112,18 @@ _INSERT_EPOCH_SQL = (
     "INSERT INTO caverns.epoch (name, ledger_version, caverns_version) SELECT %s, max(version), %s FROM caverns.ledger"
     " RETURNING epoch, name, ledger_version, taken_at, taken_by, caverns_version"
 )
+# The statements the copying transaction opens with, composed by `format` in the transaction before it (hard rule 3).
+_LOCK_TIMEOUT_TEMPLATE = "SET LOCAL lock_timeout = %L"
+_LOCK_TEMPLATE = "LOCK TABLE %I.%I IN ACCESS SHARE MODE"
+_COMPOSE_LOCK_TIMEOUT_SQL = "SELECT format(%s::text, %s::text)"
+_COMPOSE_LOCKS_SQL = (
+    "SELECT format(%s::text, t.schema_name, t.table_name)"
+    " FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY AS t (schema_name, table_name, position)"
+    " ORDER BY t.position"
+)
+# What `LOCK TABLE` answers for a registered name that is no longer a table: no such relation, no such schema, a
+# relation of a kind that cannot be locked (a sequence, an index, a materialized view).
+_NOT_LOCKABLE = frozenset({"42P01", "3F000", "42809"})
 # NOTE: hard rule 3 forbids composing a statement in Python, so PostgreSQL composes the copy and the key-size read:
 # each template is bound as a value to `format`, which quotes the identifiers (%I) and the literals (%L). Their shared
 # `source` reads the source rows, each with its key (a jsonb object of the key columns' values) computed once; its
@@ -579,44 +593,20 @@ def _check_key_size(cursor: Cursor, tracked_table: TrackedTable, limit: int) -> 
         )
 
 
-def snapshot(
-    connection: Connection,
-    name: str,
-    *,
-    lock_timeout: float | None = DEFAULT_LOCK_TIMEOUT,
-    max_bytes: int | None = DEFAULT_MAX_BYTES,
-) -> Epoch:
-    """Copy every registered table into a new epoch called *name*, tagged with the latest ledger version.
+def _missing(tracked_table: TrackedTable) -> EpochRefused:
+    return EpochRefused(f"{tracked_table.schema}.{tracked_table.table} is registered but does not exist")
 
-    The tables are read in one REPEATABLE READ transaction that starts after Caverns' advisory lock is held, so
-    the copy is one consistent view, its values printed under pinned settings (UTC, `postgres` interval style,
-    `extra_float_digits` 1, hex bytea, `ISO, MDY` dates, `C` money) whatever the session's; a refusal writes
-    nothing. Raises `ChangesetError` for a bad *name*, `LedgerNotInstalled` before `install()` and `EpochRefused`
-    for a name that is taken (a deleted epoch's too), no registered table, a registered table or key column that no
-    longer exists, a table with row-level security the current role does not bypass (it owns the table without
-    `FORCE`, has `BYPASSRLS` or is a superuser), a key with duplicates or nulls and a key too large for an index
-    entry; each refusal comes before any row is copied.
 
-    *max_bytes* (None: no limit; else a positive integer) bounds the estimate of the registered tables' size
-    (`pg_table_size`, logged at INFO): a larger one raises `EpochRefused`. `ChangesetError` for a bad one.
+def _prepare_snapshot(
+    connection: Connection, name: str, lock_timeout: float | None
+) -> tuple[list[TrackedTable], str | None, list[str]]:
+    """What the copying transaction needs before it starts, read in a read-only transaction of its own.
 
-    *lock_timeout* is the seconds the call waits for Caverns' advisory lock (a timeout raises `CavernsError`) and,
-    in the copying transaction, for the lock on each source table (a timeout there raises the driver's error, after
-    the rollback); None keeps the session's own `lock_timeout`, a number must be positive.
-
-    A standby or a read-only session is refused with `CavernsError`. When the epoch is committed but releasing the
-    session-level advisory lock fails (or the lock was not held: a transaction-mode pooler), `CavernsError` says so;
-    the epoch stands.
+    The registered tables (refusing a database without the epoch tables, a taken *name* and an empty registry), the
+    statement that sets *lock_timeout* (None for None) and one `LOCK TABLE` statement per table, in the same order.
+    The advisory lock the caller holds keeps the registry and the names as read until the copy is committed.
     """
-    check_connection(connection)
-    check_writable(connection)
-    validate_name("epoch name", name)
-    validate_lock_timeout(lock_timeout)
-    _validate_max_bytes(max_bytes)
-    with (
-        session_lock(connection, committed=f"epoch {name!r} was committed", lock_timeout=lock_timeout),
-        transaction(connection, repeatable_read=True) as cursor,
-    ):
+    with read_only(connection) as cursor:
         set_lock_timeout(cursor, lock_timeout)
         _require_installed(cursor)
         pin_output_settings(cursor)  # first: a driver reads a timestamptz only in an ISO `DateStyle`
@@ -628,30 +618,99 @@ def snapshot(
         registered = [_tracked_table(row) for row in cursor.fetchall()]
         if not registered:
             raise EpochRefused("no table is registered: call register() first")
-        pin_search_path(cursor)
-        cursor.execute(_PIN_ROW_SECURITY_SQL)
-        cursor.execute(_INSERT_EPOCH_SQL, (name, __version__))
-        created = cursor.fetchone()
-        assert created is not None  # an INSERT ... RETURNING always returns its row
-        columns_of: dict[tuple[str, str], list[Column]] = {}
-        for tracked_table in registered:
-            schema, table = tracked_table.schema, tracked_table.table
-            live = _live_columns(cursor, schema, table)
-            if not live:
-                raise EpochRefused(f"{schema}.{table} is registered but does not exist")
-            _check_key(schema, table, tracked_table.key, live)
-            _check_row_security(cursor, schema, table)
-            columns_of[(schema, table)] = live
-        _check_size(cursor, name, registered, max_bytes)
-        entry_limit = _btree_entry_limit(cursor)
-        for tracked_table in registered:
-            _check_key_size(cursor, tracked_table, entry_limit)
-        for tracked_table in registered:
-            schema, table, key = tracked_table.schema, tracked_table.table, tracked_table.key
-            row_count = _copy_rows(cursor, created[0], tracked_table)
-            columns = json.dumps([{"name": c.name, "type": c.type} for c in columns_of[(schema, table)]])
-            cursor.execute(_INSERT_SOURCE_SQL, (created[0], schema, table, list(key), columns, row_count))
-        (taken_epoch,) = _read_epochs(cursor, [(*created, None)])
+        timeout = None
+        if lock_timeout is not None:
+            cursor.execute(_COMPOSE_LOCK_TIMEOUT_SQL, (_LOCK_TIMEOUT_TEMPLATE, f"{milliseconds(lock_timeout)}ms"))
+            composed = cursor.fetchone()
+            assert composed is not None  # a SELECT without FROM returns its row
+            timeout = composed[0]
+        schemas, tables = [t.schema for t in registered], [t.table for t in registered]
+        cursor.execute(_COMPOSE_LOCKS_SQL, (_LOCK_TEMPLATE, schemas, tables))
+        locks = [row[0] for row in cursor.fetchall()]
+    return registered, timeout, locks
+
+
+def _lock_tables(cursor: Cursor, registered: Sequence[TrackedTable], locks: Sequence[str]) -> None:
+    """Run each table's `LOCK TABLE`; a registered name that is no table any more is refused as missing."""
+    for tracked_table, statement in zip(registered, locks, strict=True):
+        try:
+            cursor.execute(statement)
+        except Exception as error:
+            if sqlstate(error) in _NOT_LOCKABLE:
+                raise _missing(tracked_table) from error
+            raise
+
+
+def snapshot(
+    connection: Connection,
+    name: str,
+    *,
+    lock_timeout: float | None = DEFAULT_LOCK_TIMEOUT,
+    max_bytes: int | None = DEFAULT_MAX_BYTES,
+) -> Epoch:
+    """Copy every registered table into a new epoch called *name*, tagged with the latest ledger version.
+
+    The tables are read in one REPEATABLE READ transaction that starts after Caverns' advisory lock is held and
+    locks every registered table `ACCESS SHARE` before its first read, so the copy is one consistent view that no
+    concurrent `TRUNCATE`, table rename or column drop can corrupt: such a change either commits before the lock is
+    granted (and the epoch holds what it left) or waits until the epoch is committed. A schema rename does not wait.
+    Its values are printed under pinned settings (UTC, `postgres` interval style, `extra_float_digits` 1, hex bytea,
+    `ISO, MDY` dates, `C` money) whatever the session's; a refusal writes nothing. Raises `ChangesetError` for a bad
+    *name*, `LedgerNotInstalled` before `install()` and `EpochRefused` for a name that is taken (a deleted epoch's
+    too), no registered table, a registered table or key column that no longer exists, a table with row-level security
+    the current role does not bypass (it owns the table without `FORCE`, has `BYPASSRLS` or is a superuser), a key
+    with duplicates or nulls and a key too large for an index entry; each refusal comes before any row is copied.
+
+    *max_bytes* (None: no limit; else a positive integer) bounds the estimate of the registered tables' size
+    (`pg_table_size`, logged at INFO): a larger one raises `EpochRefused`. `ChangesetError` for a bad one.
+
+    *lock_timeout* is the seconds the call waits for Caverns' advisory lock (a timeout raises `CavernsError`) and,
+    in the copying transaction, for each lock on a source table (a timeout there raises the driver's error, after
+    the rollback); None keeps the session's own `lock_timeout`, a number must be positive.
+
+    A standby or a read-only session is refused with `CavernsError`. When the epoch is committed but releasing the
+    session-level advisory lock fails (or the lock was not held: a transaction-mode pooler), `CavernsError` says so;
+    the epoch stands.
+    """
+    check_connection(connection)
+    check_writable(connection)
+    validate_name("epoch name", name)
+    validate_lock_timeout(lock_timeout)
+    _validate_max_bytes(max_bytes)
+    with session_lock(connection, committed=f"epoch {name!r} was committed", lock_timeout=lock_timeout):
+        registered, timeout, locks = _prepare_snapshot(connection, name, lock_timeout)
+        with transaction(connection, repeatable_read=True) as cursor:
+            # The locks come first: the first ordinary statement (any SELECT) fixes the transaction's snapshot, and a
+            # TRUNCATE, rename or column drop committed between that snapshot and a table's lock would copy the table
+            # as empty or wrongly. `SET TRANSACTION`, `SET LOCAL` and `LOCK TABLE` take no snapshot.
+            if timeout is not None:
+                cursor.execute(timeout)
+            _lock_tables(cursor, registered, locks)
+            pin_output_settings(cursor)
+            pin_search_path(cursor)
+            cursor.execute(_PIN_ROW_SECURITY_SQL)
+            cursor.execute(_INSERT_EPOCH_SQL, (name, __version__))
+            created = cursor.fetchone()
+            assert created is not None  # an INSERT ... RETURNING always returns its row
+            columns_of: dict[tuple[str, str], list[Column]] = {}
+            for tracked_table in registered:
+                schema, table = tracked_table.schema, tracked_table.table
+                live = _live_columns(cursor, schema, table)
+                if not live:
+                    raise _missing(tracked_table)
+                _check_key(schema, table, tracked_table.key, live)
+                _check_row_security(cursor, schema, table)
+                columns_of[(schema, table)] = live
+            _check_size(cursor, name, registered, max_bytes)
+            entry_limit = _btree_entry_limit(cursor)
+            for tracked_table in registered:
+                _check_key_size(cursor, tracked_table, entry_limit)
+            for tracked_table in registered:
+                schema, table, key = tracked_table.schema, tracked_table.table, tracked_table.key
+                row_count = _copy_rows(cursor, created[0], tracked_table)
+                columns = json.dumps([{"name": c.name, "type": c.type} for c in columns_of[(schema, table)]])
+                cursor.execute(_INSERT_SOURCE_SQL, (created[0], schema, table, list(key), columns, row_count))
+            (taken_epoch,) = _read_epochs(cursor, [(*created, None)])
     rows = sum(table.row_count for table in taken_epoch.tables)
     _log.info(
         "took epoch %s at ledger version %s: %s rows in %s tables",

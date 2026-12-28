@@ -551,9 +551,15 @@ already taken keep the table's rows. The registry is mutable configuration, so i
 `caverns.epoch` (the name, the latest ledger version, the time, the user, the Caverns version), a row of
 `epoch_source` per table (its key, its `columns` as a JSON list of name and type in column order, its row count) and
 a row of `epoch_row` per source row (the key as a JSON object of the key columns' values, the row as `to_jsonb`
-of it). It takes Caverns' advisory lock at session level and commits, then opens a REPEATABLE READ transaction, so
-the snapshot is taken after the lock is held (a lock statement inside that transaction would take the snapshot
-before the lock is held) and all tables are read in one consistent view; the lock is released when the call ends. The epoch name
+of it). It takes Caverns' advisory lock at session level and commits, reads the registry in a short read-only
+transaction, then opens a REPEATABLE READ transaction that first locks every registered table `ACCESS SHARE`
+(`LOCK TABLE`, ordered by schema and table; partitions and inheritance children with their parent) and only then
+reads. The transaction's snapshot is taken by its first ordinary statement (`SET TRANSACTION`, `SET LOCAL` and
+`LOCK TABLE` take none), so it is taken after every lock is held and all tables are read in one consistent view: a
+`TRUNCATE`, a table rename or a column drop that commits before the lock is granted is what the epoch holds, and one
+that comes later waits until the snapshot ends. A role needs `SELECT` on each registered table as a whole (and
+`USAGE` on its schema): a role with column-level grants only is refused (`42501`). The advisory lock is released when
+the call ends. The epoch name
 follows the label rules and is unique for good: a deleted epoch keeps its name. A refusal rolls everything back,
 so nothing is written: no registered table, a name taken, a registered table or key column that no longer exists,
 a key with duplicates or with nulls (nulls are checked first, so two rows with a null key report nulls, not duplicates;
@@ -586,12 +592,14 @@ advisory lock failed (<reason>): Caverns needs a direct connection or a session-
 one". The epoch is committed and stands. The session-level lock needs a connection that stays one session: connect
 directly or through a session-mode pooler. `lock_timeout` (as for `apply`: seconds, default `5.0`, `None` keeps the
 session's own) bounds the wait for Caverns' advisory lock, where a timeout raises `CavernsError`, and, set at the
-start of the REPEATABLE READ transaction, the wait for each source table's lock: a timeout there rolls the copy
-back and raises the driver's own error (SQLSTATE `55P03`), untranslated. **The cost of the long transaction:** the
+start of the REPEATABLE READ transaction, the wait for each source table's lock (each on its own, not their sum): a
+timeout there rolls the copy back and raises the driver's own error (SQLSTATE `55P03`), untranslated. A registered
+name that is no longer a table is refused as not existing. **The cost of the long transaction:** the
 copy is one REPEATABLE READ transaction for as long as the copy takes, so it holds back vacuum's horizon (dead rows
-the whole database produces meanwhile are not reclaimed) and holds an `AccessShare` lock on every registered table
-(blocking DDL that needs a stronger lock, such as `ALTER TABLE` or `TRUNCATE`, until it ends). Schedule a large
-snapshot for a quiet period; copying in batches is not supported yet. `catalog(connection, *, limit=None)` lists the epochs
+the whole database produces meanwhile are not reclaimed) and holds an `AccessShare` lock on every registered
+table, so a schema change on any of them that needs `ACCESS EXCLUSIVE` (most `ALTER TABLE` forms, a table rename,
+`DROP TABLE`, `TRUNCATE`) waits from the start of the snapshot to its end, and later queries on that table queue
+behind the waiting change. Schedule a large snapshot for a quiet period; copying in batches is not supported yet. `catalog(connection, *, limit=None)` lists the epochs
 newest first, deleted ones included, each with its tables.
 
 **Epochs, as of.** `as_of(connection, epoch, schema, table, *, limit=None)` reads one table of an epoch back: the
@@ -1101,7 +1109,8 @@ also with `--format json`):
   label-style name, unique for good). Raises `ChangesetError` for a bad name, `lock_timeout` or `max_bytes`, `CavernsError` when Caverns' lock times out, `LedgerNotInstalled` and `EpochRefused`
   (no registered table, a name taken, a registered table or key column that is gone, a table with row-level security
   the role does not bypass, a size above `max_bytes`, a key too large for an index entry, a key with duplicates or
-  nulls); a refusal writes nothing. Logs `snapshot NAME: about N bytes in M tables`, then `took epoch NAME at ledger version V: N rows in M tables`.
+  nulls); a refusal writes nothing. The role needs table-level `SELECT` on each registered table: a role with
+  column-level grants only is refused (`42501`, the driver's error). Logs `snapshot NAME: about N bytes in M tables`, then `took epoch NAME at ledger version V: N rows in M tables`.
 - `epochs.catalog(connection, *, limit=None) -> list[Epoch]`: the epochs newest first, deleted ones included, at
   most *limit* (None: all) in one read-only transaction that writes nothing. Raises `ChangesetError` for a *limit*
   that is not a positive integer up to 9223372036854775807 and `LedgerNotInstalled`.
@@ -1173,6 +1182,11 @@ also with `--format json`):
 - Steps and checks run under the session's `search_path`, not a pinned one: schema-qualify them.
 - A snapshot copies in one REPEATABLE READ transaction, so a very large table needs a quiet period and a
   `max_bytes` to match; copying in batches is not supported yet.
+- `ALTER TABLE ... ATTACH PARTITION` and `ALTER TABLE ... INHERIT` do not wait for a snapshot (an attach to a parent
+  with a `DEFAULT` partition does): a child added while it runs is not locked with the others, and whether the epoch
+  holds its rows depends on when it was added.
+- `ALTER SCHEMA ... RENAME` does not wait for a snapshot: if another schema with the same table names takes its place
+  meanwhile, the epoch can hold the new tables' rows or none. Do not swap schemas during a snapshot.
 - Murozond reads keywords, not a parse tree, and guards against mistakes, not SQL written to hide a statement from it:
   a construct it does not model is read by its leading keywords, and a `DO` block, a function body and dynamic SQL
   are never read. Other statements that change name resolution (for example a `GRANT` on a schema earlier in the

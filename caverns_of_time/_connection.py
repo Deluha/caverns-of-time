@@ -38,6 +38,7 @@ __all__ = [
     "check_writable",
     "exists",
     "lock",
+    "milliseconds",
     "names",
     "pin_definition_settings",
     "pin_output_settings",
@@ -269,14 +270,15 @@ def recorded_error(error: Exception) -> str:
     return lines[0].strip() if lines and lines[0].strip() else type(error).__name__
 
 
-def _milliseconds(seconds: float) -> int:
+def milliseconds(seconds: float) -> int:
+    """*seconds* as the whole milliseconds `lock_timeout` takes."""
     return round(seconds * MILLISECONDS)
 
 
 def set_lock_timeout(cursor: Cursor, seconds: float | None) -> None:
     """Bound every lock wait of the transaction to *seconds*; None leaves the session's own setting."""
     if seconds is not None:
-        cursor.execute(_LOCK_TIMEOUT_SQL, (f"{_milliseconds(seconds)}ms",))
+        cursor.execute(_LOCK_TIMEOUT_SQL, (f"{milliseconds(seconds)}ms",))
 
 
 def _poll_advisory_lock(cursor: Cursor, attempt: Callable[[], bool], lock_timeout: float | None) -> None:
@@ -389,7 +391,7 @@ def autocommit(connection: Connection, *, lock_timeout: float | None) -> Iterato
                 cur.execute(_CURRENT_LOCK_TIMEOUT_SQL)
                 row = cur.fetchone()
                 saved = row[0] if row else None
-                cur.execute(_SESSION_LOCK_TIMEOUT_SQL, (f"{_milliseconds(lock_timeout)}ms",))
+                cur.execute(_SESSION_LOCK_TIMEOUT_SQL, (f"{milliseconds(lock_timeout)}ms",))
             try:
                 yield cur
             except BaseException:

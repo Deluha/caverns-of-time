@@ -55,7 +55,7 @@ the checksum, the fingerprint format or the epoch layout. Scope approved by the 
 | Phase | Status | Pull request |
 |---|---|---|
 | 9 — Guard and SQL reading | Merged | [#14](https://github.com/Deluha/caverns-of-time/pull/14) |
-| 10 — Ledger and concurrency | In review | [#19](https://github.com/Deluha/caverns-of-time/pull/19) |
+| 10 — Ledger and concurrency | Merged | [#19](https://github.com/Deluha/caverns-of-time/pull/19) |
 | 11 — Epochs and drift reads | Planned | |
 | 12 — CLI, Timewalking and release | Planned | |
 
@@ -69,7 +69,7 @@ the checksum, the fingerprint format or the epoch layout. Scope approved by the 
 | P4 | 10 | Lock for a run | `apply` holds one session lock for the whole run, polled in short transactions. No run identifier is needed; a second runner may time out during a long run. Transaction-mode poolers are already unsupported. |
 | P5 | 10 | `ROLLBACK` in a step | Refused; `ROLLBACK TO SAVEPOINT` stays allowed. `BEGIN` and `COMMIT` are documented in v0.1.1; refusing them is proposed for v0.2. |
 | P6 | 10, 12 | Byte-order mark | Ignored wherever the SQL is read or run: the guard, the `no-transaction` marker, the dump check and the execution. The checksum and the stored text keep it: removing it on load would turn a baselined file into a `conflict`. |
-| P7 | 11 | Snapshot locks | Every registered table is locked in `ACCESS SHARE` for the whole copy, so a schema change on any of them waits longer. |
+| P7 | 11 | Snapshot locks | Every registered table is locked in `ACCESS SHARE` for the whole copy, so a change that needs `ACCESS EXCLUSIVE` on any of them waits longer. `LOCK TABLE` needs table-level `SELECT`, so a role with column-level grants only is now refused: an exception to P1 (decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify). A schema rename and most `ATTACH PARTITION` do not wait: documented as limitations, no new refusal (same delegation). |
 | P8 | 11 | Size limit | `max_bytes` counts inheritance children, which can refuse a snapshot that passed before: an explicit exception to P1. Raising `max_bytes` is the way out. |
 | P9 | 12 | Rebuild settings | Session settings are reset after each ledger row that has a fingerprint, which marks the end of a run; within a run they carry over, as in a live run. A run that stored no fingerprint (for example, after a lost connection) is documented as a limitation. |
 | P10 | 12 | Dry run | `baseline --dry-run` with a missing dump exits 2, as the real run does. |

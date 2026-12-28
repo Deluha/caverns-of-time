@@ -4,6 +4,15 @@ What shipped, newest first. What is planned: `ROADMAP.md`.
 
 ## v0.1.1 — in development
 
+### Phase 11 — Epochs and drift reads
+
+- `snapshot` now locks every registered table (`ACCESS SHARE`) before its first read, so a `TRUNCATE`, a table rename
+  or a column drop committed by another session during a snapshot can no longer leave a table empty, mixed or failing in
+  the epoch. **Upgrade:** a schema change on any registered table that needs `ACCESS EXCLUSIVE` (most `ALTER TABLE`
+  forms, a table rename, `DROP TABLE`, `TRUNCATE`) now waits from the start of a snapshot to its end (and later
+  queries on that table queue behind it), and a role needs table-level `SELECT` on each registered table: a role with
+  column-level grants only, which v0.1.0 accepted, is now refused (`42501`).
+
 ### Phase 10 — Ledger and concurrency
 
 - `install` now refuses, with nothing written, a `caverns.ledger` whose append-only triggers are missing, disabled or

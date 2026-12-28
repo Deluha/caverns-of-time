@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -1106,16 +1107,19 @@ def test_snapshot_gives_up_waiting_for_caverns_lock_with_a_caverns_error(ledger_
     assert snapshot(ledger_conn, "late", lock_timeout=0.2).name == "late"
 
 
+@pytest.mark.parametrize("option", [0.2, None])
 def test_snapshot_gives_up_waiting_for_a_source_table_with_the_drivers_error(
-    ledger_conn: Any, second_conn: Any
+    ledger_conn: Any, second_conn: Any, option: float | None
 ) -> None:
     _installed_with_tables(ledger_conn, ONE)
     register(ledger_conn, SCHEMA, "one")
+    if option is None:  # the session's own bounds the wait
+        _execute(ledger_conn, "SET lock_timeout = '200ms'")
     with second_conn.cursor() as cursor:
         cursor.execute(f"LOCK TABLE {SCHEMA}.one IN ACCESS EXCLUSIVE MODE")
     try:
         with pytest.raises(DRIVER_ERRORS) as refused:
-            snapshot(ledger_conn, "blocked", lock_timeout=0.2)
+            snapshot(ledger_conn, "blocked", lock_timeout=option)
     finally:
         second_conn.rollback()
     assert _connection.sqlstate(refused.value) == "55P03"
@@ -1133,15 +1137,15 @@ def test_snapshot_sets_the_lock_timeout_in_its_transaction_only(
     _installed_with_tables(ledger_conn, ONE)
     register(ledger_conn, SCHEMA, "one")
     _execute(ledger_conn, "SET lock_timeout = '7s'")
-    original = _connection.set_lock_timeout
+    original = epochs._copy_rows
     observed: list[str] = []
 
-    def watch(cursor: Any, seconds: float | None) -> None:
-        original(cursor, seconds)
+    def watch(cursor: Any, epoch: int, tracked_table: Any) -> int:
         cursor.execute("SELECT current_setting('lock_timeout')")
         observed.append(cursor.fetchone()[0])
+        return original(cursor, epoch, tracked_table)
 
-    monkeypatch.setattr(epochs, "set_lock_timeout", watch)
+    monkeypatch.setattr(epochs, "_copy_rows", watch)
     if option == "default":
         snapshot(ledger_conn, "a")
     else:
@@ -1156,6 +1160,200 @@ def test_snapshot_refuses_a_lock_timeout_that_is_not_valid(ledger_conn: Any) -> 
         with pytest.raises(ChangesetError, match="lock_timeout"):
             snapshot(ledger_conn, "a", lock_timeout=value)  # type: ignore[arg-type]
     _assert_idle(ledger_conn)
+
+
+# --- the source tables' locks ----------------------------------------------------------------
+
+HELD = (
+    f"CREATE TABLE {SCHEMA}.held (id int PRIMARY KEY, name text)",
+    f"INSERT INTO {SCHEMA}.held VALUES (1, 'x'), (2, 'y')",
+)
+HELD_ROWS = ({"id": 1, "name": "x"}, {"id": 2, "name": "y"})
+RENAME = (
+    f"ALTER TABLE {SCHEMA}.held RENAME TO moved",
+    f"CREATE TABLE {SCHEMA}.held (id int PRIMARY KEY, name text)",
+)
+WAITING_FOR = "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = %s::regclass"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [(f"TRUNCATE {SCHEMA}.held",), RENAME, (f"ALTER TABLE {SCHEMA}.held DROP COLUMN name",)],
+    ids=["truncate", "rename", "drop_column"],
+)
+def test_a_change_during_the_snapshot_waits_and_the_epoch_holds_the_table(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch, change: tuple[str, ...]
+) -> None:
+    _installed_with_tables(ledger_conn, ONE, *HELD)
+    register(ledger_conn, SCHEMA, "held")
+    register(ledger_conn, SCHEMA, "one")
+    original = epochs._live_columns
+    outcomes: list[str | None] = []
+
+    def change_then_read(cursor: Any, schema: str, table: str) -> Any:
+        """At the first catalog read of the copying transaction, before any row is read, try the change."""
+        if not outcomes:
+            try:
+                _execute(second_conn, "SET LOCAL lock_timeout = '200ms'", *change)
+                outcomes.append(None)
+            except DRIVER_ERRORS as error:
+                second_conn.rollback()
+                outcomes.append(_connection.sqlstate(error))
+        return original(cursor, schema, table)
+
+    monkeypatch.setattr(epochs, "_live_columns", change_then_read)
+    snapshot(ledger_conn, "during")
+    assert as_of(ledger_conn, "during", SCHEMA, "held").rows == HELD_ROWS
+    assert outcomes == ["55P03"]  # the change could not take its lock
+    _execute(second_conn, *change)  # it can once the snapshot is committed
+
+
+@pytest.mark.parametrize(
+    ("change", "rows"),
+    [
+        (
+            (f"TRUNCATE {SCHEMA}.held", f"INSERT INTO {SCHEMA}.held VALUES (3, 'z')"),
+            ({"id": 3, "name": "z"},),
+        ),
+        ((f"ALTER TABLE {SCHEMA}.held DROP COLUMN name",), ({"id": 1}, {"id": 2})),
+        ((*RENAME, f"INSERT INTO {SCHEMA}.held VALUES (4, 'new')"), ({"id": 4, "name": "new"},)),
+    ],
+    ids=["truncate", "drop_column", "rename"],
+)
+def test_a_change_committed_before_the_lock_is_granted_is_what_the_epoch_holds(
+    ledger_conn: Any, second_conn: Any, change: tuple[str, ...], rows: tuple[dict[str, Any], ...]
+) -> None:
+    _installed_with_tables(ledger_conn, *HELD)
+    register(ledger_conn, SCHEMA, "held")
+    result: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            result["epoch"] = snapshot(ledger_conn, "after", lock_timeout=WAIT_SECONDS)
+        except BaseException as error:  # reported by the assertions below
+            result["error"] = error
+
+    runner = threading.Thread(target=run, daemon=True)
+    try:
+        with second_conn.cursor() as cursor:
+            cursor.execute(f"LOCK TABLE {SCHEMA}.held IN ACCESS EXCLUSIVE MODE")
+            runner.start()
+            deadline = time.monotonic() + WAIT_SECONDS
+            while True:  # pg_locks is read live, also inside this transaction
+                cursor.execute(WAITING_FOR, (f"{SCHEMA}.held",))
+                if cursor.fetchone()[0]:
+                    break
+                assert runner.is_alive() and time.monotonic() < deadline, result
+                time.sleep(0.01)
+            for statement in change:
+                cursor.execute(statement)
+        second_conn.commit()
+    finally:
+        second_conn.rollback()
+        runner.join(WAIT_SECONDS)
+    assert not runner.is_alive()
+    assert "error" not in result, result
+    assert as_of(ledger_conn, "after", SCHEMA, "held").rows == rows
+    (table,) = result["epoch"].tables
+    assert [column.name for column in table.columns] == list(rows[0])
+    assert table.row_count == len(rows)
+
+
+class _WatchedCursor:
+    """A cursor that calls *before* with each statement it is about to run."""
+
+    def __init__(self, cursor: Any, before: Callable[[str], None]) -> None:
+        self._cursor = cursor
+        self._before = before
+
+    def execute(self, query: str, params: Any = None) -> Any:
+        self._before(query)
+        return self._cursor.execute(query, params)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+HOSTILE_SCHEMA = 'Ho"st; %s %I'
+HOSTILE_TABLES = ['a"; DROP TABLE x; --', "100% %L", "Sp ace", "zz_last"]
+GRANTED_LOCKS = (
+    "SELECT count(*) FROM pg_locks WHERE pid = %s AND granted AND mode = 'AccessShareLock'"
+    " AND relation = format('%%I.%%I', %s::text, %s::text)::regclass"
+)
+
+
+def test_every_registered_table_is_locked_before_the_first_read(
+    ledger_conn: Any, second_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = [(HOSTILE_SCHEMA, table) for table in HOSTILE_TABLES] + [(SCHEMA, "parts")]
+    try:
+        _installed_with_tables(
+            ledger_conn,
+            f"CREATE SCHEMA {_quoted(HOSTILE_SCHEMA)}",
+            *(f"CREATE TABLE {_quoted(HOSTILE_SCHEMA)}.{_quoted(t)} (id int PRIMARY KEY)" for t in HOSTILE_TABLES),
+            f"CREATE TABLE {SCHEMA}.parts (id int PRIMARY KEY) PARTITION BY RANGE (id)",
+            f"CREATE TABLE {SCHEMA}.parts_low PARTITION OF {SCHEMA}.parts FOR VALUES FROM (0) TO (10)",
+        )
+        for schema, table in names:
+            register(ledger_conn, schema, table)
+        ((pid,),) = _query(ledger_conn, "SELECT pg_backend_pid()")
+        original = epochs.transaction
+        before_first_read: list[str] = []
+        held: list[tuple[str, int]] = []
+
+        def at_the_first_read(statement: str) -> None:
+            if held:
+                return
+            if statement.startswith(("SET LOCAL ", "LOCK TABLE ")):  # neither takes the snapshot
+                before_first_read.append(statement)
+                return
+            for schema, table in [*names, (SCHEMA, "parts_low")]:
+                ((count,),) = _query(second_conn, GRANTED_LOCKS, (pid, schema, table))
+                held.append((table, count))
+
+        @contextmanager
+        def watched(connection: Any, **options: Any) -> Iterator[Any]:
+            with original(connection, **options) as cursor:
+                yield _WatchedCursor(cursor, at_the_first_read)
+
+        monkeypatch.setattr(epochs, "transaction", watched)
+        taken = snapshot(ledger_conn, "locked")
+        assert held == [(table, 1) for _, table in [*names, (SCHEMA, "parts_low")]]
+        assert [s.split()[0] for s in before_first_read] == ["SET"] + ["LOCK"] * len(names)
+        assert len(taken.tables) == len(names)
+    finally:
+        ledger_conn.rollback()
+        _execute(ledger_conn, f"DROP SCHEMA IF EXISTS {_quoted(HOSTILE_SCHEMA)} CASCADE")
+
+
+@pytest.mark.parametrize(
+    ("change", "missing"),
+    [
+        ((f"DROP TABLE {SCHEMA}.zz",), "zz"),
+        ((f"DROP SCHEMA {SCHEMA} CASCADE",), "one"),
+        ((f"DROP TABLE {SCHEMA}.zz", f"CREATE VIEW {SCHEMA}.zz AS SELECT 1 AS id"), "zz"),
+        ((f"DROP TABLE {SCHEMA}.zz", f"CREATE MATERIALIZED VIEW {SCHEMA}.zz AS SELECT 1 AS id"), "zz"),
+        ((f"DROP TABLE {SCHEMA}.zz", f"CREATE SEQUENCE {SCHEMA}.zz"), "zz"),
+        ((f"DROP TABLE {SCHEMA}.zz", f"CREATE INDEX zz ON {SCHEMA}.one (id)"), "zz"),
+    ],
+    ids=["table", "schema", "view", "materialized_view", "sequence", "index"],
+)
+def test_snapshot_refuses_a_registered_name_that_is_no_longer_a_table(
+    ledger_conn: Any, second_conn: Any, change: tuple[str, ...], missing: str
+) -> None:
+    _installed_with_tables(ledger_conn, ONE, f"CREATE TABLE {SCHEMA}.zz (id int PRIMARY KEY)")
+    register(ledger_conn, SCHEMA, "one")
+    register(ledger_conn, SCHEMA, "zz")
+    _execute(ledger_conn, *change)
+    with pytest.raises(EpochRefused, match=rf"^{SCHEMA}\.{missing} is registered but does not exist$"):
+        snapshot(ledger_conn, "gone")
+    _nothing_written(ledger_conn)
+    if missing == "zz":  # the lock taken on `one` before the refusal is gone
+        _execute(second_conn, "SET LOCAL lock_timeout = '200ms'", f"TRUNCATE {SCHEMA}.one")
 
 
 def test_session_lock_is_held_in_the_block_and_released_after_it(ledger_conn: Any) -> None:
