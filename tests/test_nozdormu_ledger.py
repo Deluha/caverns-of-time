@@ -946,6 +946,62 @@ def test_a_commit_in_a_step_keeps_what_ran_before_it(ledger_conn: Any, control: 
     assert _query(ledger_conn, APP_ROWS)[-1] == ("split", "failed")
 
 
+def test_a_plain_commit_in_the_last_step_is_false_drift_on_psycopg2_only(ledger_conn: Any) -> None:
+    """psycopg2 sends no new BEGIN after it, so the fingerprint is read without its pinned `search_path`."""
+    install(ledger_conn)
+    apply(ledger_conn, Changeset("app", [SCHEMA]))
+    _execute(ledger_conn, "SET search_path = nozdormu_test")  # an unpinned reading now drops the schema's name
+    split = Step("split", "CREATE TABLE nozdormu_test.users (id serial); COMMIT")
+    apply(ledger_conn, Changeset("app", [SCHEMA, split]), acknowledge=["split"])
+    later = Changeset("app", [SCHEMA, split, NOOP])
+    if isinstance(ledger_conn, psycopg2.extensions.connection):
+        with pytest.raises(DriftRefused) as refused:
+            apply(ledger_conn, later)
+        assert [(d.change, d.kind, d.name) for d in refused.value.differences] == [
+            ("changed", "column", "nozdormu_test.users.id")
+        ]
+        assert [e.label for e in apply(ledger_conn, later, on_drift="warn")] == ["noop"]
+    else:
+        assert [e.label for e in apply(ledger_conn, later)] == ["noop"]
+    # Either way, the fingerprint stored by now is a correct one.
+    assert [e.label for e in apply(ledger_conn, Changeset("app", [SCHEMA, split, NOOP, TABLE]))] == ["table"]
+
+
+# Fails the write that follows an `applied` row, the acknowledgement, and lets a `failed` row's through.
+REJECT_AN_APPLIED_ACKNOWLEDGEMENT_SQL = """
+    CREATE SCHEMA nozdormu_test;
+    CREATE FUNCTION nozdormu_test.reject() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF EXISTS (SELECT FROM caverns.ledger WHERE version = NEW.version AND outcome = 'applied') THEN
+            RAISE EXCEPTION 'rejected';
+        END IF;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER reject BEFORE INSERT ON caverns.acknowledgement
+        FOR EACH ROW EXECUTE FUNCTION nozdormu_test.reject();
+"""
+
+
+def test_a_plain_commit_keeps_the_applied_row_of_a_failed_recording_on_psycopg2_only(ledger_conn: Any) -> None:
+    """psycopg2 sends no new BEGIN after it, so the ledger row commits before the write that fails."""
+    install(ledger_conn)
+    _execute(ledger_conn, REJECT_AN_APPLIED_ACKNOWLEDGEMENT_SQL)
+    split = Step("split", "CREATE TABLE nozdormu_test.a (); COMMIT")
+    changeset = Changeset("app", [split])
+    with pytest.raises(StepFailed) as failed:
+        apply(ledger_conn, changeset, acknowledge=["split"])
+    _assert_idle(ledger_conn)
+    assert "rejected" in str(failed.value.__cause__)
+    assert _exists(ledger_conn, "nozdormu_test.a")
+    if isinstance(ledger_conn, psycopg2.extensions.connection):
+        assert _query(ledger_conn, APP_ROWS) == [("split", "applied"), ("split", "failed")]
+        assert _statuses(ledger_conn, changeset) == {"split": Status.APPLIED}
+        assert apply(ledger_conn, changeset) == []
+    else:
+        assert _query(ledger_conn, APP_ROWS) == [("split", "failed")]
+        assert _statuses(ledger_conn, changeset) == {"split": Status.PENDING}
+
+
 def test_apply_refuses_to_reapply_a_recorded_step_it_cannot_run(ledger_conn: Any) -> None:
     install(ledger_conn)
     step = Step("bad", "ROLLBACK")
@@ -1237,27 +1293,6 @@ BAD = Step(
     check="SELECT to_regclass('nozdormu_test.bad') IS NOT NULL",
 )
 LATER = Step("later", "CREATE TABLE nozdormu_test.later (id int)")
-
-
-def test_a_plain_commit_in_the_last_step_is_false_drift_on_psycopg2_only(ledger_conn: Any) -> None:
-    """psycopg2 sends no new BEGIN after it, so the fingerprint is read without its pinned `search_path`."""
-    install(ledger_conn)
-    apply(ledger_conn, Changeset("app", [SCHEMA]))
-    _execute(ledger_conn, "SET search_path = nozdormu_test")  # an unpinned reading now drops the schema's name
-    split = Step("split", "CREATE TABLE nozdormu_test.users (id serial); COMMIT")
-    apply(ledger_conn, Changeset("app", [SCHEMA, split]), acknowledge=["split"])
-    later = Changeset("app", [SCHEMA, split, NOOP])
-    if isinstance(ledger_conn, psycopg2.extensions.connection):
-        with pytest.raises(DriftRefused) as refused:
-            apply(ledger_conn, later)
-        assert [(d.change, d.kind, d.name) for d in refused.value.differences] == [
-            ("changed", "column", "nozdormu_test.users.id")
-        ]
-        assert [e.label for e in apply(ledger_conn, later, on_drift="warn")] == ["noop"]
-    else:
-        assert [e.label for e in apply(ledger_conn, later)] == ["noop"]
-    # Either way, the fingerprint stored by now is a correct one.
-    assert [e.label for e in apply(ledger_conn, Changeset("app", [SCHEMA, split, NOOP, TABLE]))] == ["table"]
 
 
 FAILING = Changeset("app", [SCHEMA, BAD, LATER])
@@ -2767,7 +2802,9 @@ def test_a_waiting_runner_does_not_deadlock_with_create_index_concurrently(
         _wait_until_blocked(second_conn, "%CREATE INDEX CONCURRENTLY%", outcome)
         threads.append(_start("waiter", lambda: waiter(second_conn), outcome))
         # Until a try is refused or the waiter ends; asserted below, after the outcomes, which say more about a failure.
-        deadline = time.monotonic() + WAIT_SECONDS
+        # Well under both runners' `lock_timeout` (the holder's WAIT_SECONDS, `baseline`'s default of 5 s): a waiter
+        # that waits in the server instead must meet the deadlock here, not give up with a lock timeout first.
+        deadline = time.monotonic() + WAIT_SECONDS / 4
         while not refused.wait(0.02) and threads[-1].is_alive() and time.monotonic() < deadline:
             pass
     finally:

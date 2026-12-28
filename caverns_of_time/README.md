@@ -303,7 +303,9 @@ step opens a transaction again (`AND CHAIN`, `BEGIN`), what Caverns writes for t
   Check that the listed differences are only these, then run that `apply` once with `on_drift="warn"`
   (`chromie apply --on-drift warn`): it records them in `caverns.drift` and stores a correct fingerprint (unless its
   last step again holds such a `COMMIT`). A run with nothing to write stores none, and a later step without `COMMIT`
-  is refused like any other until then.
+  is refused like any other until then. `infinite.drift` reports the same false difference until a correct
+  fingerprint is stored. The wrong one stays stored at its ledger version, the `warn` run included, so `timewalk` to
+  that version reports the difference too.
 
 Split such SQL into several steps instead: each commits with its own row. Refusing transaction control is proposed for
 a later release (`ROADMAP.md`).
