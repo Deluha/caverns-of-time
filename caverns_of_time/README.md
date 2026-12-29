@@ -733,7 +733,7 @@ compares nothing and leaves the run's settings on the scratch session, as a fail
 - `temp_buffers`, temporary tables and prepared statements a step left stay for the later runs.
 - Runs applied on one connection (a library caller of `apply`) where a later run relied on an earlier run's `SET`
   rebuild differently, usually shown as differences or a `TimewalkFailed`. Way out: set the value on the scratch session
-  before `timewalk`, since that is the state restored.
+  and commit it before `timewalk` (an uncommitted `SET` is rolled back), since that is the state restored.
 - A step that changes a session default (`ALTER ROLE ... SET`, `ALTER DATABASE ... SET`) reaches the next live session
   but not the scratch session, which is already open.
 

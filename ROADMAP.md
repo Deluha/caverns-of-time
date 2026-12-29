@@ -3,8 +3,8 @@
 The planned scope of the next release. `RELEASE_NOTES.md` records what shipped; this file records
 what is planned. A release's section leaves this file in the release's last phase. Owner decisions are dated.
 
-v0.1.0 shipped on 2026-12-09 and v0.2.0 is prepared (`RELEASE_NOTES.md`); their decisions are in the git history of
-this file. No next release scope is approved yet: the candidates are below.
+v0.1.0 shipped on 2026-12-09 (its decisions are in the git history of this file) and v0.2.0 is prepared
+(`RELEASE_NOTES.md`; its decisions are below). No next release scope is approved yet: the candidates are below.
 
 ## Scope rules (owner decisions, 2026-11-22)
 
@@ -45,9 +45,10 @@ is merged. Kick-off prompt: "Implement Phase N of `ROADMAP.md` following its Run
 6. **Stay in scope.** The scope rules bind every phase. A phase that finds an agreed item infeasible, or
    needs something not listed here, stops and asks the owner; it never narrows or widens scope itself.
 
-## v0.2.0 — for the owner to ratify
+## v0.2.0 — decisions ratified by the owner
 
-Each item was decided by the session under the owner's delegation, 2026-12-28; for the owner to ratify.
+Each item was decided by the session under the owner's delegation, 2026-12-28, and accepted by the owner as
+recommended, 2026-12-29.
 
 - Snapshot locks: `LOCK TABLE` needs table-level `SELECT` on each registered table, so a role with column-level
   grants only, which v0.1.0 accepted, is now refused.
@@ -64,8 +65,8 @@ Each item was decided by the session under the owner's delegation, 2026-12-28; f
   (documented).
 
 Numbering the release v0.2.0 keeps the promise of `README.md`, "Stability", that a patch release never breaks the
-public surface. Open question for the owner: the same table promises a deprecation warning for one minor release first,
-and these refusals had none.
+public surface. The same table promises a deprecation warning for one minor release first; these refusals had none, and
+`RELEASE_NOTES.md` says so.
 
 ## Next release — candidates (scope not approved)
 
