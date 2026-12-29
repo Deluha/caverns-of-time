@@ -2,11 +2,48 @@
 
 What shipped, newest first. What is planned: `ROADMAP.md`.
 
-## v0.1.1 — 2026-12-28
+## v0.2.0 — 2026-12-30
 
 Corrections that make v0.1.0 do what its documentation says: no new command or parameter, and no change to the ledger
-schema, checksum, fingerprint format or epoch layout. It can refuse some things v0.1.0 accepted, marked **Upgrade**.
-To upgrade, replace the package on every runner together; `install()` has no new own step to apply.
+schema, checksum, fingerprint format or epoch layout. It is a minor release because it refuses some things v0.1.0
+accepted, marked **Upgrade**. To upgrade, replace the package on every runner together; `install()` has no new own step
+to apply. A pin such as `~=0.1.0` or `<0.2` must be raised by hand.
+
+No deprecation warning was given: v0.1.0 did not announce these refusals, although `README.md`, "Stability", promises a
+warning for at least one minor release first. This release is an exception to that rule; read the table below before
+upgrading.
+
+### Upgrade — what is refused now, and what to do
+
+An index, most likely first; the detail is in the phase notes below.
+
+| Refused now (v0.1.0 accepted it) | What to do | Phase |
+|---|---|---|
+| A step to run that Murozond now rates risky: destructive, lock hazard or unknown (`ADD COLUMN ... ARRAY[...] UNIQUE` too) | Name it: `--acknowledge LABEL`, or `acknowledge` in `apply` | 9, 10 |
+| `acknowledge` naming a step now rated `safe` | Drop that label | 9, 10 |
+| `reapply`, `accept` or `acknowledge` naming a step another runner applied meanwhile | Drop that label and run again | 10 |
+| `snapshot` by a role with only column-level grants on a registered table (`42501`) | `GRANT SELECT ON <table>` | 11 |
+| A step to run with its own `ROLLBACK` or `ABORT` | Rewrite the step | 10 |
+| A check with several statements (accepted on psycopg2) | Rewrite it as one statement | 10 |
+| `snapshot` above `max_bytes` once inheritance children are counted | Raise `max_bytes` | 11 |
+| `baseline --dry-run` with a missing or unusable dump | Pass a usable `--dump` file | 12 |
+| `baseline --dump` or `record_dump` with `COMMIT`, `END`, `ROLLBACK`, `ABORT` or `PREPARE TRANSACTION` | Remove the statement from the file | 12 |
+| `install` on a ledger with a missing, disabled or replica-only trigger | Check the rows, restore the triggers | 10 |
+| A baselined file holding only a byte-order mark, or several statements under a no-transaction line the mark hid | Add a comment, or delete that line (not just the mark); then `accept` | 10 |
+
+Other changes: none refuses what worked in v0.1.0, but some can end a run with an error.
+
+- Waits: a schema change needing `ACCESS EXCLUSIVE` on a registered table waits for a running snapshot, and a second
+  runner or other write by Caverns waits for the whole run; its `lock_timeout` (5 s) can end that wait with an error.
+- Exception types: code that caught the driver's error must catch `StepFailed` (a failure writing the ledger row or at
+  commit) or `EpochRefused` (a value `snapshot` cannot store); `chromie apply` exits 1 for the former, not 2.
+- `timewalk` resets session settings, user and role between runs: if a later run relied on an earlier run's `SET`, set
+  that value on the scratch session first and commit it, or the rebuild differs or fails.
+- A step with `COPY ... FROM STDIN` or `TO STDOUT`, which always failed, is now refused before anything runs.
+- A run ends with `CavernsError`, its rows committed, when a transactional step calls `pg_advisory_unlock_all()`, or
+  possibly behind a transaction-mode pooler (unsupported: connect directly or through a session-mode pooler). Remove
+  the call before the step runs; once the step is recorded, leave its file as it is.
+- A step already recorded with a `ROLLBACK` is not re-checked: compare the database with what it should have made.
 
 ### Phase 12 — CLI, Timewalking and release
 
@@ -29,7 +66,7 @@ To upgrade, replace the package on every runner together; `install()` has no new
   row that has a fingerprint, the scratch session's settings, user and role are put back. Limits: the package README,
   "Timewalking". **Upgrade:** the replay assumes one session per run, as the CLI gives; where runs applied on one
   connection relied on an earlier run's `SET`, the rebuild now differs or fails: set the value on the scratch session
-  before `timewalk`. A reset the database rejects is a `TimewalkFailed`. `temp_buffers` is not put back.
+  and commit it before `timewalk`. A reset the database rejects is a `TimewalkFailed`. `temp_buffers` is not put back.
 - A baseline dump with `COMMIT`, `END`, `ROLLBACK`, `ABORT` or `PREPARE TRANSACTION` is refused: what ran before it
   stayed on the scratch database when the restore failed. **Upgrade:** `baseline --dump` and `record_dump` now refuse
   such a file; remove the statement (a schema-only `pg_dump` writes none). A dump already stored is restored as before.

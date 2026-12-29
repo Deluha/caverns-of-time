@@ -13,7 +13,7 @@ a fix or mitigation will be coordinated before any public disclosure.
 
 ## Supported versions
 
-The latest release of the current minor line (0.1.x) is supported; fixes ship in a new patch release.
+The latest release of the current minor line (0.2.x) is supported; fixes ship in a new patch release.
 
 ## Credentials model
 

@@ -10,7 +10,7 @@ For a project that already has a PostgreSQL database and its own migration files
 ## Install
 
 ```bash
-pip install "caverns-of-time[cli]==0.1.1"
+pip install "caverns-of-time[cli]==0.2.0"
 ```
 
 Python 3.11 or newer; PostgreSQL 18 is the tested version. The library alone (no extra) imports no driver:
@@ -127,7 +127,7 @@ environment or a refusal (`apply` refuses on drift by default).
 ## Epochs (later)
 
 Optional and not needed at adoption. Epochs snapshot opted-in tables at a ledger version; see
-`caverns_of_time/README.md` for `epochs.register` and `epochs.snapshot`. Version 0.1 has no CLI command to
+`caverns_of_time/README.md` for `epochs.register` and `epochs.snapshot`. There is no CLI command to
 register or snapshot; use the library.
 
 ## See also
